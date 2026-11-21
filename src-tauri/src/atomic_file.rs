@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,37 @@ pub fn write(path: &Path, bytes: &[u8]) -> AppResult<()> {
     temporary
         .persist(path)
         .map_err(|error| AppError::Storage(error.error.to_string()))?;
+    sync_directory(parent)
+}
+
+/// Atomically replace a user-visible working-tree file without changing the
+/// user's directory/file permissions (unlike the private vault writer above).
+#[allow(dead_code)] // Public within the Rust crate for non-streaming Drive payloads and tests.
+pub fn write_user_file(path: &Path, bytes: &[u8]) -> AppResult<()> {
+    write_user_stream(path, &mut std::io::Cursor::new(bytes))
+}
+
+/// Streaming counterpart to `write_user_file`.
+pub fn write_user_stream<R: Read>(path: &Path, reader: &mut R) -> AppResult<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| AppError::Storage("user file has no parent".into()))?;
+    std::fs::create_dir_all(parent).map_err(|e| AppError::Storage(e.to_string()))?;
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| AppError::Storage(e.to_string()))?;
+    std::io::copy(reader, &mut temporary).map_err(|e| AppError::Storage(e.to_string()))?;
+    #[cfg(unix)]
+    temporary
+        .as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o644))
+        .map_err(|e| AppError::Storage(e.to_string()))?;
+    temporary
+        .as_file_mut()
+        .sync_all()
+        .map_err(|e| AppError::Storage(e.to_string()))?;
+    temporary
+        .persist(path)
+        .map_err(|e| AppError::Storage(e.error.to_string()))?;
     sync_directory(parent)
 }
 

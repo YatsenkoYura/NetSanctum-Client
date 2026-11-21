@@ -270,3 +270,18 @@ export function wakeStatus(): Promise<WakeStatus> {
 export function wakePushPcm(chunkBase64: string): Promise<WakeScores> {
   return invoke("wake_push_pcm", { chunkBase64 });
 }
+
+
+export interface DriveMount { node_origin:string; workspace_id:number; workspace_title:string; local_path:string; base_revision:number; last_synced_at:string|null }
+export interface DriveChange { relative_path:string; action:string; local_sha256:string|null; remote_sha256:string|null; remote_revision:number|null }
+export interface DriveMirrorPreview { files_to_copy:number; folders_to_create:number; files_to_replace:number; folders_to_replace:number; files_to_delete:number; folders_to_delete:number }
+export interface DriveSyncPlan { changes:DriveChange[]; conflicts:DriveChange[]; head_revision:number; local_changes:number; remote_changes:number; snapshot_id:string; mirror_pc_to_server:DriveMirrorPreview; mirror_server_to_pc:DriveMirrorPreview }
+export type DriveMirrorDirection = "server_to_pc" | "pc_to_server";
+export interface DriveMirrorSummary { direction:DriveMirrorDirection; copied_files:number; replaced_files:number; deleted_files:number; created_folders:number; replaced_folders:number; deleted_folders:number; head_revision:number }
+export const listDriveMounts = ():Promise<DriveMount[]> => invoke("list_drive_mounts");
+export const bindDriveWorkspace = (workspaceId:number,workspaceTitle:string,localPath:string):Promise<void> => invoke("bind_drive_workspace",{workspaceId,workspaceTitle,localPath});
+export const unlinkDriveWorkspace = (nodeOrigin:string,workspaceId:number):Promise<void> => invoke("unlink_drive_workspace",{nodeOrigin,workspaceId});
+export const planDriveSync = (nodeOrigin:string,workspaceId:number):Promise<DriveSyncPlan> => invoke("plan_drive_sync",{nodeOrigin,workspaceId});
+
+export function executeDriveSync(nodeOrigin:string,workspaceId:number,resolutions:Record<string,"KeepLocal"|"KeepRemote"|"KeepBoth">):Promise<{pushed:number;pulled:number;deleted:number;head_revision:number}> { return invoke("execute_drive_sync",{nodeOrigin,workspaceId,resolutions}); }
+export const mirrorDriveWorkspace = (nodeOrigin:string,workspaceId:number,direction:DriveMirrorDirection,expectedSnapshot:string):Promise<DriveMirrorSummary> => invoke("mirror_drive_workspace",{nodeOrigin,workspaceId,direction,expectedSnapshot});

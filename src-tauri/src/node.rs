@@ -179,6 +179,85 @@ impl NodeClient {
     /// A ranged GET for continuing a partially written download. Only the
     /// node's answer says whether the range resumed anything: `206` continues
     /// the file at `start`, anything else makes the caller start over.
+    pub async fn post_authenticated_json(
+        &self,
+        node_url: &Url,
+        relative_url: &str,
+        credential: &SessionCredential,
+        body: &serde_json::Value,
+    ) -> AppResult<reqwest::Response> {
+        if !relative_url.starts_with('/') || relative_url.starts_with("//") {
+            return Err(AppError::InvalidPackage(
+                "resource URL must be an absolute path".into(),
+            ));
+        }
+        let url = node_url
+            .join(relative_url)
+            .map_err(|e| AppError::InvalidPackage(e.to_string()))?;
+        if url.origin() != node_url.origin() || url.fragment().is_some() {
+            return Err(AppError::InvalidPackage(
+                "resource URL must remain on the node origin".into(),
+            ));
+        }
+        let request = self
+            .download_client
+            .post(url)
+            .header("Accept", "application/json");
+        let request = match credential {
+            SessionCredential::Bearer(t) => request.bearer_auth(t.as_str()),
+            SessionCredential::Cookie(c) => {
+                request.header(COOKIE, format!("access_token={}", c.as_str()))
+            }
+        };
+        request
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| AppError::Download(safe_network_error(&e)))
+    }
+
+    pub async fn put_authenticated_file(
+        &self,
+        node_url: &Url,
+        relative_url: &str,
+        credential: &SessionCredential,
+        path: &std::path::Path,
+    ) -> AppResult<reqwest::Response> {
+        if !relative_url.starts_with('/') || relative_url.starts_with("//") {
+            return Err(AppError::InvalidPackage(
+                "resource URL must be an absolute path".into(),
+            ));
+        }
+        let url = node_url
+            .join(relative_url)
+            .map_err(|e| AppError::InvalidPackage(e.to_string()))?;
+        if url.origin() != node_url.origin() || url.fragment().is_some() {
+            return Err(AppError::InvalidPackage(
+                "resource URL must remain on the node origin".into(),
+            ));
+        }
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        let stream = tokio_util::io::ReaderStream::new(file);
+        let request = self
+            .download_client
+            .put(url)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/octet-stream");
+        let request = match credential {
+            SessionCredential::Bearer(t) => request.bearer_auth(t.as_str()),
+            SessionCredential::Cookie(c) => {
+                request.header(COOKIE, format!("access_token={}", c.as_str()))
+            }
+        };
+        request
+            .body(reqwest::Body::wrap_stream(stream))
+            .send()
+            .await
+            .map_err(|e| AppError::Download(safe_network_error(&e)))
+    }
+
     pub async fn get_ranged(
         &self,
         node_url: &Url,

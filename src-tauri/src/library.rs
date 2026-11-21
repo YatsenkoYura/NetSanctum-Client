@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use crate::drive_sync::{BaseEntry, DriveKind, LocalEntry};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
@@ -54,6 +55,16 @@ pub struct SavedModule {
     packages: Vec<SavedPackage>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DriveMount {
+    pub node_origin: String,
+    pub workspace_id: i64,
+    pub workspace_title: String,
+    pub local_path: String,
+    pub base_revision: i64,
+    pub last_synced_at: Option<String>,
+}
+
 pub struct Library {
     connection: Mutex<Connection>,
 }
@@ -73,6 +84,176 @@ impl Library {
         Ok(Self {
             connection: Mutex::new(connection),
         })
+    }
+
+    pub fn list_drive_mounts(&self) -> AppResult<Vec<DriveMount>> {
+        let c = self
+            .connection
+            .lock()
+            .map_err(|_| AppError::Internal("library lock poisoned".into()))?;
+        let mut q=c.prepare("SELECT node_origin,workspace_id,workspace_title,local_path,base_revision,last_synced_at FROM drive_mounts ORDER BY workspace_title COLLATE NOCASE").map_err(|e|AppError::Storage(e.to_string()))?;
+        q.query_map([], |r| {
+            Ok(DriveMount {
+                node_origin: r.get(0)?,
+                workspace_id: r.get(1)?,
+                workspace_title: r.get(2)?,
+                local_path: r.get(3)?,
+                base_revision: r.get(4)?,
+                last_synced_at: r.get(5)?,
+            })
+        })
+        .map_err(|e| AppError::Storage(e.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| AppError::Storage(e.to_string()))
+    }
+    pub fn bind_drive_mount(
+        &self,
+        origin: &str,
+        id: i64,
+        title: &str,
+        path: &str,
+    ) -> AppResult<()> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Storage("Drive mount path cannot be empty".into()));
+        }
+        let expanded = if trimmed == "~" {
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from(trimmed))
+        } else if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+        {
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(rest))
+                .unwrap_or_else(|_| PathBuf::from(trimmed))
+        } else {
+            PathBuf::from(trimmed)
+        };
+        if !expanded.exists() {
+            std::fs::create_dir_all(&expanded).map_err(|e| AppError::Storage(e.to_string()))?;
+        }
+        let canonical = expanded
+            .canonicalize()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        if !canonical.is_dir() {
+            return Err(AppError::Storage("Drive mount must be a directory".into()));
+        }
+        let canonical_str = canonical.to_string_lossy().into_owned();
+        let mut c = self
+            .connection
+            .lock()
+            .map_err(|_| AppError::Internal("library lock poisoned".into()))?;
+        let tx = c
+            .transaction()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        let prev: Option<String> = tx
+            .query_row(
+                "SELECT local_path FROM drive_mounts WHERE node_origin=?1 AND workspace_id=?2",
+                params![origin, id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        if prev.as_deref() != Some(canonical_str.as_str()) {
+            tx.execute(
+                "DELETE FROM drive_sync_index WHERE node_origin=?1 AND workspace_id=?2",
+                params![origin, id],
+            )
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+            tx.execute("INSERT INTO drive_mounts(node_origin,workspace_id,workspace_title,local_path,base_revision,last_synced_at) VALUES(?1,?2,?3,?4,0,NULL) ON CONFLICT(node_origin,workspace_id) DO UPDATE SET workspace_title=excluded.workspace_title,local_path=excluded.local_path,base_revision=0,last_synced_at=NULL",params![origin,id,title,canonical_str]).map_err(|e|AppError::Storage(e.to_string()))?;
+        } else {
+            tx.execute("UPDATE drive_mounts SET workspace_title=?3 WHERE node_origin=?1 AND workspace_id=?2",params![origin,id,title]).map_err(|e|AppError::Storage(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| AppError::Storage(e.to_string()))?;
+        Ok(())
+    }
+    pub fn unlink_drive_mount(&self, origin: &str, id: i64) -> AppResult<()> {
+        let mut c = self
+            .connection
+            .lock()
+            .map_err(|_| AppError::Internal("library lock poisoned".into()))?;
+        let tx = c
+            .transaction()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM drive_sync_index WHERE node_origin=?1 AND workspace_id=?2",
+            params![origin, id],
+        )
+        .map_err(|e| AppError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM drive_mounts WHERE node_origin=?1 AND workspace_id=?2",
+            params![origin, id],
+        )
+        .map_err(|e| AppError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| AppError::Storage(e.to_string()))
+    }
+    pub fn drive_index(&self, origin: &str, id: i64) -> AppResult<Vec<BaseEntry>> {
+        let c = self
+            .connection
+            .lock()
+            .map_err(|_| AppError::Internal("library lock poisoned".into()))?;
+        let mut q=c.prepare("SELECT relative_path,kind,base_sha256,base_revision,last_mtime_ms,last_size FROM drive_sync_index WHERE node_origin=?1 AND workspace_id=?2").map_err(|e|AppError::Storage(e.to_string()))?;
+        q.query_map(params![origin, id], |r| {
+            let kind: String = r.get(1)?;
+            Ok(BaseEntry {
+                relative_path: r.get(0)?,
+                kind: if kind == "folder" {
+                    DriveKind::Folder
+                } else {
+                    DriveKind::File
+                },
+                base_sha256: r.get(2)?,
+                base_revision: r.get(3)?,
+                last_mtime_ms: r.get(4)?,
+                last_size: r.get(5)?,
+            })
+        })
+        .map_err(|e| AppError::Storage(e.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| AppError::Storage(e.to_string()))
+    }
+    pub fn update_drive_index(
+        &self,
+        origin: &str,
+        id: i64,
+        revision: i64,
+        remote: &[crate::drive_sync::RemoteEntry],
+        local: &[LocalEntry],
+    ) -> AppResult<()> {
+        let mut c = self
+            .connection
+            .lock()
+            .map_err(|_| AppError::Internal("library lock poisoned".into()))?;
+        let tx = c
+            .transaction()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM drive_sync_index WHERE node_origin=?1 AND workspace_id=?2",
+            params![origin, id],
+        )
+        .map_err(|e| AppError::Storage(e.to_string()))?;
+        for r in remote.iter().filter(|r| !r.is_deleted) {
+            let l = local.iter().find(|l| l.relative_path == r.relative_path);
+            let sha = if matches!(r.kind, DriveKind::File) {
+                r.blob_sha256.as_deref()
+            } else {
+                None
+            };
+            tx.execute("INSERT INTO drive_sync_index(node_origin,workspace_id,relative_path,kind,base_sha256,base_revision,last_mtime_ms,last_size) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![origin,id,r.relative_path,if matches!(r.kind,DriveKind::Folder){"folder"}else{"file"},sha,r.revision,l.and_then(|x|x.mtime_ms),l.map(|x|x.size)]).map_err(|e|AppError::Storage(e.to_string()))?;
+        }
+        let now = format!(
+            "unix:{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        );
+        tx.execute("UPDATE drive_mounts SET base_revision=?3,last_synced_at=?4 WHERE node_origin=?1 AND workspace_id=?2",params![origin,id,revision,now]).map_err(|e|AppError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| AppError::Storage(e.to_string()))
     }
 
     pub fn modules(&self) -> AppResult<Vec<SavedModule>> {
@@ -570,7 +751,7 @@ fn migrate(connection: &Connection) -> AppResult<()> {
     let version: u32 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|error| AppError::Storage(error.to_string()))?;
-    if version > 1 {
+    if version > 2 {
         return Err(AppError::Storage(format!(
             "library schema {version} is newer than this application supports"
         )));
@@ -620,10 +801,28 @@ fn migrate(connection: &Connection) -> AppResult<()> {
             )
             .map_err(|error| AppError::Storage(error.to_string()))?;
     }
+    if version < 2 {
+        connection.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE IF NOT EXISTS drive_mounts (
+               node_origin TEXT NOT NULL, workspace_id INTEGER NOT NULL, workspace_title TEXT NOT NULL,
+               local_path TEXT NOT NULL, base_revision INTEGER NOT NULL DEFAULT 0, last_synced_at TEXT,
+               PRIMARY KEY(node_origin, workspace_id)
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS drive_sync_index (
+               node_origin TEXT NOT NULL, workspace_id INTEGER NOT NULL, relative_path TEXT NOT NULL,
+               kind TEXT NOT NULL CHECK(kind IN ('file','folder')), base_sha256 TEXT,
+               base_revision INTEGER NOT NULL, last_mtime_ms INTEGER, last_size INTEGER,
+               PRIMARY KEY(node_origin, workspace_id, relative_path)
+             ) STRICT;
+             PRAGMA user_version = 2;
+             COMMIT;"
+        ).map_err(|error| AppError::Storage(error.to_string()))?;
+    }
     connection
         .execute_batch(
             "CREATE INDEX IF NOT EXISTS resources_local_path_idx ON resources(local_path);
-             CREATE INDEX IF NOT EXISTS resources_sha256_idx ON resources(sha256);",
+         CREATE INDEX IF NOT EXISTS resources_sha256_idx ON resources(sha256);",
         )
         .map_err(|error| AppError::Storage(error.to_string()))?;
     Ok(())

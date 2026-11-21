@@ -4,6 +4,8 @@ mod atomic_file;
 mod config;
 mod credentials;
 mod downloads;
+mod drive_mirror;
+mod drive_sync;
 mod error;
 mod library;
 #[cfg(target_os = "android")]
@@ -317,6 +319,170 @@ fn reset_connection(app: AppHandle, state: State<'_, AppState>) -> AppResult<Con
     result
 }
 
+#[derive(serde::Deserialize)]
+struct DriveRemoteState {
+    head_revision: i64,
+    nodes: Vec<crate::drive_sync::RemoteEntry>,
+}
+
+#[tauri::command]
+fn list_drive_mounts(state: State<'_, AppState>) -> AppResult<Vec<crate::library::DriveMount>> {
+    state.library().list_drive_mounts()
+}
+
+#[tauri::command]
+fn bind_drive_workspace(
+    state: State<'_, AppState>,
+    workspace_id: i64,
+    workspace_title: String,
+    local_path: String,
+) -> AppResult<()> {
+    let session = state.download_session()?;
+    let origin = session.node_url.origin().ascii_serialization();
+    state
+        .library()
+        .bind_drive_mount(&origin, workspace_id, &workspace_title, &local_path)
+}
+
+#[tauri::command]
+fn unlink_drive_workspace(
+    state: State<'_, AppState>,
+    node_origin: String,
+    workspace_id: i64,
+) -> AppResult<()> {
+    state
+        .library()
+        .unlink_drive_mount(&node_origin, workspace_id)
+}
+
+#[tauri::command]
+async fn plan_drive_sync(
+    state: State<'_, AppState>,
+    node_origin: String,
+    workspace_id: i64,
+) -> AppResult<crate::drive_sync::SyncPlan> {
+    let session = state.download_session()?;
+    if session.node_url.origin().ascii_serialization() != node_origin {
+        return Err(crate::error::AppError::SessionMissing);
+    }
+    let mount = state
+        .library()
+        .list_drive_mounts()?
+        .into_iter()
+        .find(|m| m.node_origin == node_origin && m.workspace_id == workspace_id)
+        .ok_or_else(|| crate::error::AppError::Storage("Drive workspace is not mounted".into()))?;
+    let base = state.library().drive_index(&node_origin, workspace_id)?;
+    // This is an explicit sync preview: hash every local file so a same-size edit
+    // with a preserved mtime cannot make a destructive mirror preview stale.
+    let local = crate::drive_sync::scan_local_dir(std::path::Path::new(&mount.local_path), &[])
+        .map_err(crate::error::AppError::Storage)?;
+    let path = format!("/api/drive/workspaces/{workspace_id}/sync/state?since_revision=0");
+    let response = state
+        .node_client()
+        .get_authenticated(&session.node_url, &path, &session.credential)
+        .await?;
+    if !response.status().is_success() {
+        return Err(crate::error::AppError::NodeUnavailable(format!(
+            "Drive sync state returned HTTP {}",
+            response.status()
+        )));
+    }
+    let remote: DriveRemoteState = response
+        .json()
+        .await
+        .map_err(|e| crate::error::AppError::InvalidNodeResponse(e.to_string()))?;
+    Ok(crate::drive_sync::plan_diff(
+        &base,
+        &local,
+        &remote.nodes,
+        remote.head_revision,
+    ))
+}
+
+#[tauri::command]
+async fn execute_drive_sync(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node_origin: String,
+    workspace_id: i64,
+    resolutions: std::collections::HashMap<String, crate::drive_sync::ConflictResolution>,
+) -> AppResult<crate::drive_sync::SyncSummary> {
+    let session = state.download_session()?;
+    if session.node_url.origin().ascii_serialization() != node_origin {
+        return Err(crate::error::AppError::SessionMissing);
+    }
+    let mount = state
+        .library()
+        .list_drive_mounts()?
+        .into_iter()
+        .find(|m| m.node_origin == node_origin && m.workspace_id == workspace_id)
+        .ok_or_else(|| crate::error::AppError::Storage("Drive workspace is not mounted".into()))?;
+    let _ = app.emit(
+        "drive-sync-status",
+        serde_json::json!({"status":"running","workspace_id":workspace_id}),
+    );
+    let result = crate::drive_sync::execute_workspace_sync(
+        state.node_client(),
+        &session,
+        state.library(),
+        &mount,
+        resolutions,
+    )
+    .await;
+    match &result {
+        Ok(summary) => {
+            let _=app.emit("drive-sync-status",serde_json::json!({"status":"complete","workspace_id":workspace_id,"head_revision":summary.head_revision}));
+        }
+        Err(error) => {
+            let _=app.emit("drive-sync-status",serde_json::json!({"status":"error","workspace_id":workspace_id,"message":error.to_string()}));
+        }
+    }
+    result
+}
+
+#[tauri::command]
+async fn mirror_drive_workspace(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node_origin: String,
+    workspace_id: i64,
+    direction: crate::drive_mirror::MirrorDirection,
+    expected_snapshot: String,
+) -> AppResult<crate::drive_mirror::MirrorSummary> {
+    let session = state.download_session()?;
+    if session.node_url.origin().ascii_serialization() != node_origin {
+        return Err(crate::error::AppError::SessionMissing);
+    }
+    let mount = state
+        .library()
+        .list_drive_mounts()?
+        .into_iter()
+        .find(|m| m.node_origin == node_origin && m.workspace_id == workspace_id)
+        .ok_or_else(|| crate::error::AppError::Storage("Drive workspace is not mounted".into()))?;
+    let _ = app.emit(
+        "drive-sync-status",
+        serde_json::json!({"status":"running","workspace_id":workspace_id,"direction":direction}),
+    );
+    let result = crate::drive_mirror::mirror_workspace(
+        state.node_client(),
+        &session,
+        state.library(),
+        &mount,
+        direction,
+        &expected_snapshot,
+    )
+    .await;
+    match &result {
+        Ok(summary) => {
+            let _=app.emit("drive-sync-status",serde_json::json!({"status":"complete","workspace_id":workspace_id,"direction":summary.direction,"head_revision":summary.head_revision}));
+        }
+        Err(error) => {
+            let _=app.emit("drive-sync-status",serde_json::json!({"status":"error","workspace_id":workspace_id,"message":error.to_string()}));
+        }
+    }
+    result
+}
+
 #[tauri::command]
 fn list_library(state: State<'_, AppState>) -> AppResult<Vec<crate::library::SavedModule>> {
     state.saved_modules()
@@ -561,6 +727,12 @@ pub fn run() {
             disconnect_node,
             reset_connection,
             list_library,
+            list_drive_mounts,
+            bind_drive_workspace,
+            unlink_drive_workspace,
+            plan_drive_sync,
+            execute_drive_sync,
+            mirror_drive_workspace,
             delete_package,
             open_offline,
             open_offline_module,

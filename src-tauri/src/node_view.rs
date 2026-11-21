@@ -37,11 +37,20 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
                 const bridge = new URL("https://desktop.invalid/download-package");
                 bridge.searchParams.set("manifest", manifest.pathname + manifest.search);
                 location.href = bridge.href;
+              }},
+              bindDriveWorkspace(workspaceId, title) {{
+                const id = Number(workspaceId);
+                if (!Number.isSafeInteger(id) || id < 1 || typeof title !== "string") throw new Error("Invalid Drive workspace");
+                const bridge = new URL("https://desktop.invalid/drive-bind");
+                bridge.searchParams.set("workspace", String(id));
+                bridge.searchParams.set("title", title.slice(0, 128));
+                location.href = bridge.href;
               }}
             }}),
             configurable: false,
             writable: false
           }});
+          Object.defineProperty(window, "NetOutpost", {{ value: Object.freeze({{ bindDriveWorkspace: (id, title) => window.__NETSANCTUM_DESKTOP__.bindDriveWorkspace(id, title) }}), configurable: false, writable: false }});
           addEventListener("DOMContentLoaded", () => {{
             document.documentElement.classList.add("has-outpost-bridge");
             window.sendToOutpost = (manifestUrl) => {{
@@ -143,6 +152,15 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
                     .find_map(|(key, value)| (key == "action").then(|| value.into_owned()))
                 {
                     crate::window_chrome::handle_chrome_action(&navigation_app, &action);
+                }
+                return false;
+            }
+            if url.path() == "/drive-bind" {
+                let workspace_id=url.query_pairs().find_map(|(k,v)|(k=="workspace").then(||v.parse::<i64>().ok()).flatten());
+                let title=url.query_pairs().find_map(|(k,v)|(k=="title").then(||v.into_owned()));
+                if let (Some(workspace_id),Some(workspace_title))=(workspace_id,title) {
+                    let _=navigation_app.emit_to("main","drive-bind-requested",serde_json::json!({"workspaceId":workspace_id,"workspaceTitle":workspace_title}));
+                    crate::window_chrome::show_home(&navigation_app);
                 }
                 return false;
             }
