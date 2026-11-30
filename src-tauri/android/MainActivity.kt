@@ -1,5 +1,6 @@
 package dev.netsanctum.desktop
 
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.OnBackPressedCallback
@@ -40,6 +41,20 @@ class MainActivity : TauriActivity() {
   ) {
     super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
     NodeViewPlugin.pictureInPictureModeChanged(isInPictureInPictureMode)
+  }
+
+  @Deprecated("Routed for the WebView microphone request; the activity result API cannot answer a WebView PermissionRequest")
+  override fun onRequestPermissionsResult(
+    requestCode: Int,
+    permissions: Array<out String>,
+    grantResults: IntArray,
+  ) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    if (requestCode == NodeViewPlugin.AUDIO_PERMISSION_REQUEST) {
+      NodeViewPlugin.audioPermissionResult(
+        grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED,
+      )
+    }
   }
 
   override fun onDestroy() {

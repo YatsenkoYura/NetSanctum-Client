@@ -2295,6 +2295,7 @@ dependencies = [
  "unicode-normalization",
  "url",
  "walkdir",
+ "webkit2gtk",
  "webpki-roots",
  "zeroize",
  "zstd",

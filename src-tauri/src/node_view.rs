@@ -195,6 +195,7 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
             tauri::LogicalSize::new(1, 1),
         )
         .map_err(|error| AppError::Internal(error.to_string()))?;
+    allow_microphone(&node_webview);
     let host = node_url
         .host_str()
         .ok_or_else(|| AppError::InvalidNodeUrl("адрес не содержит host".into()))?;
@@ -220,3 +221,40 @@ fn expire_session(app: &AppHandle) {
     crate::window_chrome::show_home(app);
     let _ = app.emit_to("main", "node-session-expired", connection);
 }
+
+/// Let the node's pages use the microphone — voice notes in Vault, voice MIKU —
+/// and nothing else. Only the node's own origin ever loads in this webview
+/// (`on_navigation` refuses the rest), and only an audio-only request is let
+/// through: a page asking for the camera, or for both, is refused.
+///
+/// WebKitGTK needs both halves: media streams are off by default, and a
+/// permission request nobody answers is denied. WebView2 (Windows) prompts on
+/// its own and needs nothing here.
+#[cfg(target_os = "linux")]
+fn allow_microphone(webview: &tauri::Webview) {
+    let _ = webview.with_webview(|platform| {
+        use webkit2gtk::glib::prelude::Cast;
+        use webkit2gtk::{
+            PermissionRequestExt, SettingsExt, UserMediaPermissionRequest,
+            UserMediaPermissionRequestExt, WebViewExt,
+        };
+        let view = platform.inner();
+        if let Some(settings) = WebViewExt::settings(&view) {
+            settings.set_enable_media_stream(true);
+        }
+        view.connect_permission_request(|_, request| {
+            let audio_only = request
+                .downcast_ref::<UserMediaPermissionRequest>()
+                .is_some_and(|media| media.is_for_audio_device() && !media.is_for_video_device());
+            if audio_only {
+                request.allow();
+            } else {
+                request.deny();
+            }
+            true
+        });
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn allow_microphone(_webview: &tauri::Webview) {}

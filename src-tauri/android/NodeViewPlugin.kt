@@ -144,6 +144,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
   private var handleActiveNodeBack: (() -> Boolean)? = null
   private var setActiveNodePipMode: ((Boolean) -> Unit)? = null
   private var notificationPermissionRequested = false
+  private var pendingAudioRequest: PermissionRequest? = null
   private var pendingShortcutNode: String? = null
   private var pendingShortcutModule: String? = null
   private var pendingShortcutTitle: String? = null
@@ -552,14 +553,29 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         }
 
         override fun onPermissionRequest(request: PermissionRequest) {
-          // Voice-first MIKU needs mic access; everything else stays denied.
+          // The microphone (voice MIKU, Vault voice notes) and nothing else.
           val audioOnly = request.resources.isNotEmpty() &&
             request.resources.all { it == PermissionRequest.RESOURCE_AUDIO_CAPTURE }
-          if (audioOnly) {
-            request.grant(request.resources)
-          } else {
+          if (!audioOnly) {
             request.deny()
+            return
           }
+          // A WebView grant means nothing until the app itself holds
+          // RECORD_AUDIO, which is a runtime permission: ask once, and answer
+          // the page when the user has decided.
+          if (ActivityCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+          ) {
+            request.grant(request.resources)
+            return
+          }
+          pendingAudioRequest?.deny()
+          pendingAudioRequest = request
+          ActivityCompat.requestPermissions(
+            activity,
+            arrayOf(Manifest.permission.RECORD_AUDIO),
+            AUDIO_PERMISSION_REQUEST,
+          )
         }
 
         override fun onJsAlert(view: WebView, url: String, message: String, result: JsResult): Boolean {
@@ -1910,6 +1926,14 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     Toast.makeText(activity, "Загрузка package начата", Toast.LENGTH_SHORT).show()
   }
 
+  private fun answerAudioRequest(granted: Boolean) {
+    val request = pendingAudioRequest ?: return
+    pendingAudioRequest = null
+    activity.runOnUiThread {
+      if (granted) request.grant(request.resources) else request.deny()
+    }
+  }
+
   private fun requestNotificationPermission() {
     if (
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -1950,6 +1974,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     private const val DOWNLOAD_CHANNEL = "netsanctum_downloads"
     private const val DOWNLOAD_NOTIFICATION_ID = 4101
     private const val NOTIFICATION_PERMISSION_REQUEST = 4102
+    internal const val AUDIO_PERMISSION_REQUEST = 4103
     private const val MEDIA_CHANNEL = "netsanctum_media"
     internal const val MEDIA_NOTIFICATION_ID = 4201
     private const val MEDIA_BRIDGE = "NetsanctumMedia"
@@ -1989,6 +2014,10 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
 
     internal fun pictureInPictureModeChanged(inPictureInPictureMode: Boolean) {
       activePlugin?.get()?.pictureInPictureModeChanged(inPictureInPictureMode)
+    }
+
+    internal fun audioPermissionResult(granted: Boolean) {
+      activePlugin?.get()?.answerAudioRequest(granted)
     }
 
     internal fun handleBackPressed(): Boolean =
