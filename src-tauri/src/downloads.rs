@@ -2511,11 +2511,8 @@ mod tests {
         assert_eq!(record.package_id.as_deref(), Some("fixture_pkg"));
         assert_eq!(record.module_id.as_deref(), Some("fixture"));
         assert_eq!(record.package_revision, Some(1));
-        assert!(
-            record
-                .file_path
-                .ends_with("fixture/fixture_pkg__00010203.nsp")
-        );
+        // Compared as path components: a string suffix breaks on `\\` (Windows).
+        assert!(Path::new(&record.file_path).ends_with("fixture/fixture_pkg__00010203.nsp"));
         assert!(Path::new(&record.file_path).is_file());
     }
 
@@ -2530,9 +2527,7 @@ mod tests {
         // resolve_identity falls back to a container_id-derived package id.
         assert!(record.package_id.is_some());
         assert!(
-            record
-                .file_path
-                .ends_with("sealed/000102030405060708090a0b0c0d0e0f.nsp")
+            Path::new(&record.file_path).ends_with("sealed/000102030405060708090a0b0c0d0e0f.nsp")
         );
         #[cfg(unix)]
         {
