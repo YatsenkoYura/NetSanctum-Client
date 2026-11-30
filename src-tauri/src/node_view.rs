@@ -169,7 +169,7 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
                     .query_pairs()
                     .find_map(|(key, value)| (key == "manifest").then(|| value.into_owned()));
                 if let Some(manifest_url) = manifest_url {
-                    match crate::downloads::enqueue(&navigation_app, manifest_url) {
+                    match crate::downloads::enqueue(&navigation_app, manifest_url, None) {
                         Ok(true) => {}
                         Ok(false) => eprintln!("[downloads] package request is already active"),
                         Err(error) => eprintln!("[downloads] could not queue package: {error}"),

@@ -18,6 +18,22 @@ use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
 
+/// The per-tab Vault unlock token. Sent with sealed manifests and sealed
+/// container builds; ordinary packages never carry it.
+const UNLOCK_HEADER: &str = "X-Vault-Unlock";
+
+fn apply_credential(
+    request: reqwest::RequestBuilder,
+    credential: &SessionCredential,
+) -> reqwest::RequestBuilder {
+    match credential {
+        SessionCredential::Bearer(token) => request.bearer_auth(token.as_str()),
+        SessionCredential::Cookie(session_id) => {
+            request.header(COOKIE, format!("access_token={}", session_id.as_str()))
+        }
+    }
+}
+
 #[cfg(not(mobile))]
 const MAX_AUTH_RESPONSE_BYTES: u64 = 64 * 1024;
 
@@ -170,7 +186,48 @@ impl NodeClient {
         relative_url: &str,
         credential: &SessionCredential,
     ) -> AppResult<reqwest::Response> {
-        self.authenticated_request(node_url, relative_url, credential)?
+        self.get_authenticated_with_unlock(node_url, relative_url, credential, None)
+            .await
+    }
+
+    /// A GET that may also carry the per-tab Vault unlock header. Ordinary
+    /// packages pass `None`; a sealed manifest needs the token a 423 asked for.
+    pub async fn get_authenticated_with_unlock(
+        &self,
+        node_url: &Url,
+        relative_url: &str,
+        credential: &SessionCredential,
+        unlock_token: Option<&str>,
+    ) -> AppResult<reqwest::Response> {
+        self.authenticated_request_with_unlock(node_url, relative_url, credential, unlock_token)?
+            .send()
+            .await
+            .map_err(|error| AppError::Download(safe_network_error(&error)))
+    }
+
+    /// The initial request for a sealed container. The passphrase travels in a
+    /// JSON body, never in the URL, so it cannot land in an access log or a
+    /// Range cache key.
+    pub async fn post_passphrase_download(
+        &self,
+        node_url: &Url,
+        relative_url: &str,
+        credential: &SessionCredential,
+        passphrase: &str,
+        unlock_token: Option<&str>,
+    ) -> AppResult<reqwest::Response> {
+        let url = self.resolve_relative(node_url, relative_url)?;
+        let request = self
+            .download_client
+            .post(url)
+            .header("Accept", "*/*")
+            .json(&serde_json::json!({ "passphrase": passphrase }));
+        let request = apply_credential(request, credential);
+        let request = match unlock_token {
+            Some(token) => request.header(UNLOCK_HEADER, token),
+            None => request,
+        };
+        request
             .send()
             .await
             .map_err(|error| AppError::Download(safe_network_error(&error)))
@@ -258,26 +315,64 @@ impl NodeClient {
             .map_err(|e| AppError::Download(safe_network_error(&e)))
     }
 
+    /// A ranged GET for continuing a partially written download. Only the
+    /// node's answer says whether the range resumed anything: `206` continues
+    /// the file at `start`, anything else makes the caller start over.
+    ///
+    /// `if_range` carries the `ETag` of the bytes already on disk. A dynamic or
+    /// sealed build may be rebuilt between attempts; the server then answers
+    /// `200` with the new full body instead of a `206` slice, which the caller
+    /// truncates and rewrites from zero.
     pub async fn get_ranged(
         &self,
         node_url: &Url,
         relative_url: &str,
         credential: &SessionCredential,
         start: u64,
+        if_range: Option<&str>,
     ) -> AppResult<reqwest::Response> {
-        self.authenticated_request(node_url, relative_url, credential)?
-            .header(reqwest::header::RANGE, format!("bytes={start}-"))
+        self.get_ranged_with_unlock(node_url, relative_url, credential, start, if_range, None)
+            .await
+    }
+
+    pub async fn get_ranged_with_unlock(
+        &self,
+        node_url: &Url,
+        relative_url: &str,
+        credential: &SessionCredential,
+        start: u64,
+        if_range: Option<&str>,
+        unlock_token: Option<&str>,
+    ) -> AppResult<reqwest::Response> {
+        let mut request = self
+            .authenticated_request_with_unlock(node_url, relative_url, credential, unlock_token)?
+            .header(reqwest::header::RANGE, format!("bytes={start}-"));
+        if let Some(etag) = if_range {
+            request = request.header(reqwest::header::IF_RANGE, etag);
+        }
+        request
             .send()
             .await
             .map_err(|error| AppError::Download(safe_network_error(&error)))
     }
 
-    fn authenticated_request(
+    fn authenticated_request_with_unlock(
         &self,
         node_url: &Url,
         relative_url: &str,
         credential: &SessionCredential,
+        unlock_token: Option<&str>,
     ) -> AppResult<reqwest::RequestBuilder> {
+        let url = self.resolve_relative(node_url, relative_url)?;
+        let request = self.download_client.get(url).header("Accept", "*/*");
+        let request = apply_credential(request, credential);
+        Ok(match unlock_token {
+            Some(token) => request.header(UNLOCK_HEADER, token),
+            None => request,
+        })
+    }
+
+    fn resolve_relative(&self, node_url: &Url, relative_url: &str) -> AppResult<Url> {
         if !relative_url.starts_with('/') || relative_url.starts_with("//") {
             return Err(AppError::InvalidPackage(
                 "resource URL must be an absolute path".into(),
@@ -291,14 +386,7 @@ impl NodeClient {
                 "resource URL must remain on the node origin".into(),
             ));
         }
-        let request = self.download_client.get(url).header("Accept", "*/*");
-        let request = match credential {
-            SessionCredential::Bearer(token) => request.bearer_auth(token.as_str()),
-            SessionCredential::Cookie(session_id) => {
-                request.header(COOKIE, format!("access_token={}", session_id.as_str()))
-            }
-        };
-        Ok(request)
+        Ok(url)
     }
 
     pub async fn check_authenticated(

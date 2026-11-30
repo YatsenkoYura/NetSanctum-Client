@@ -13,11 +13,13 @@ mod mobile_node;
 mod node;
 #[cfg(not(mobile))]
 mod node_view;
-mod nsp;
+#[path = "nsp2/mod.rs"]
+mod nsp2;
+mod nsp_store;
 mod offline_gateway;
 #[cfg(not(mobile))]
 mod offline_view;
-mod sealed;
+mod passphrase_prompt;
 mod state;
 mod voice;
 mod wake;
@@ -28,20 +30,6 @@ use state::{AppState, BootstrapState, ConnectRequest, ConnectionState};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::error::AppResult;
-
-#[derive(serde::Deserialize)]
-struct SealedPhrase {
-    package_id: String,
-    passphrase: String,
-}
-
-/// Forget the gateway's sealed keys. Plain offline packages keep working;
-/// sealed URLs answer 403 until their passphrases unwrap them again.
-#[tauri::command]
-async fn lock_offline_sealed(state: State<'_, AppState>) -> AppResult<()> {
-    state.offline_gateway().await?.lock_sealed().await;
-    Ok(())
-}
 
 #[tauri::command]
 async fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<BootstrapState> {
@@ -79,91 +67,12 @@ async fn shortcut_online_available(
 }
 
 #[tauri::command]
-fn download_package(app: AppHandle, manifest_url: String) -> AppResult<bool> {
-    downloads::enqueue(&app, manifest_url)
-}
-
-#[tauri::command]
-async fn package_needs_passphrase(
-    state: State<'_, AppState>,
-    node_origin: String,
-    package_id: String,
+fn download_package(
+    app: AppHandle,
+    manifest_url: String,
+    passphrase: Option<String>,
 ) -> AppResult<bool> {
-    downloads::package_is_sealed(state.data_dir(), &node_origin, &package_id).await
-}
-
-#[tauri::command]
-async fn sealed_packages_in_module(
-    state: State<'_, AppState>,
-    node_origin: String,
-    module_id: String,
-) -> AppResult<Vec<String>> {
-    let (_, package_ids) = state
-        .library()
-        .module_offline_info(&node_origin, &module_id)?;
-    let mut sealed = Vec::new();
-    for package_id in package_ids {
-        if downloads::package_is_sealed(state.data_dir(), &node_origin, &package_id).await? {
-            sealed.push(package_id);
-        }
-    }
-    Ok(sealed)
-}
-
-/// Passphrase residual, stated openly: this command receives the sealed
-/// package's passphrase from the WebView, so the phrase crosses JS memory on
-/// its way here. The ciphertext on disk and the gateway's decrypt-on-serve
-/// hold regardless — but the snowden bar ("no plaintext outside RAM, and the
-/// phrase never in the renderer") needs a native OS password prompt instead
-/// of the web form. That prompt is the known follow-up; this command is the
-/// working path until it lands. The phrase is wrapped in `Zeroizing` at the
-/// gateway boundary and never persisted, logged, or cached.
-#[tauri::command]
-async fn open_offline_sealed(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    node_origin: String,
-    package_id: String,
-    passphrase: String,
-) -> AppResult<()> {
-    #[cfg(not(mobile))]
-    {
-        return offline_view::open_sealed(&app, &state, node_origin, package_id, passphrase).await;
-    }
-    #[cfg(mobile)]
-    {
-        let _ = (app, state, node_origin, package_id, passphrase);
-        Err(crate::error::AppError::Internal(
-            "Sealed packages are not supported on this platform yet.".into(),
-        ))
-    }
-}
-
-#[tauri::command]
-async fn open_offline_module_sealed(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    node_origin: String,
-    module_id: String,
-    phrases: Vec<SealedPhrase>,
-) -> AppResult<()> {
-    #[cfg(not(mobile))]
-    {
-        // Same residual as `open_offline_sealed`: phrases cross the WebView.
-        let pairs = phrases
-            .into_iter()
-            .map(|phrase| (phrase.package_id, phrase.passphrase))
-            .collect::<Vec<_>>();
-        return offline_view::open_module_sealed(&app, &state, node_origin, module_id, &pairs)
-            .await;
-    }
-    #[cfg(mobile)]
-    {
-        let _ = (app, state, node_origin, module_id, phrases);
-        Err(crate::error::AppError::Internal(
-            "Sealed packages are not supported on this platform yet.".into(),
-        ))
-    }
+    downloads::enqueue(&app, manifest_url, passphrase)
 }
 
 #[tauri::command]
@@ -484,116 +393,6 @@ async fn mirror_drive_workspace(
 }
 
 #[tauri::command]
-fn list_library(state: State<'_, AppState>) -> AppResult<Vec<crate::library::SavedModule>> {
-    state.saved_modules()
-}
-
-#[tauri::command]
-async fn delete_package(
-    state: State<'_, AppState>,
-    node_origin: String,
-    package_id: String,
-) -> AppResult<Vec<crate::library::SavedModule>> {
-    state.delete_package(node_origin, package_id).await
-}
-
-#[tauri::command]
-async fn open_offline(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    node_origin: String,
-    package_id: String,
-) -> AppResult<()> {
-    #[cfg(not(mobile))]
-    {
-        return offline_view::open(&app, &state, node_origin, package_id).await;
-    }
-    #[cfg(target_os = "android")]
-    {
-        if downloads::package_is_sealed(state.data_dir(), &node_origin, &package_id).await? {
-            return Err(crate::error::AppError::Internal(
-                "Sealed packages are not supported on this platform yet.".into(),
-            ));
-        }
-        let (root_url, module_id, module_title, module_path) = state
-            .library()
-            .package_module_info(&node_origin, &package_id)?;
-        let access = state
-            .offline_gateway()
-            .await?
-            .activate(node_origin.clone(), package_id)
-            .await?;
-        let target = format!("{}{}", access.origin, root_url);
-        mobile_node::open_offline(
-            &app,
-            &target,
-            &node_origin,
-            &module_id,
-            &module_title,
-            &module_path,
-            &access.token,
-        )
-    }
-    #[cfg(all(mobile, not(target_os = "android")))]
-    {
-        let _ = (app, state, node_origin, package_id);
-        Err(crate::error::AppError::Internal(
-            "Offline package browsing is not available on this platform yet.".into(),
-        ))
-    }
-}
-
-#[tauri::command]
-async fn open_offline_module(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    node_origin: String,
-    module_id: String,
-) -> AppResult<()> {
-    #[cfg(not(mobile))]
-    {
-        return offline_view::open_module(&app, &state, node_origin, module_id).await;
-    }
-    #[cfg(target_os = "android")]
-    {
-        let (root_url, package_ids) = state
-            .library()
-            .module_offline_info(&node_origin, &module_id)?;
-        for package_id in &package_ids {
-            if downloads::package_is_sealed(state.data_dir(), &node_origin, package_id).await? {
-                return Err(crate::error::AppError::Internal(
-                    "Sealed packages are not supported on this platform yet.".into(),
-                ));
-            }
-        }
-        let (module_title, module_path) =
-            state.library().module_identity(&node_origin, &module_id)?;
-        let access = state
-            .offline_gateway()
-            .await?
-            .activate_module(node_origin.clone(), package_ids)
-            .await?;
-        let target = format!("{}{}", access.origin, root_url);
-        mobile_node::open_offline(
-            &app,
-            &target,
-            &node_origin,
-            &module_id,
-            &module_title,
-            &module_path,
-            &access.token,
-        )
-    }
-    #[cfg(all(mobile, not(target_os = "android")))]
-    {
-        let _ = (app, state, node_origin, module_id);
-        Err(crate::error::AppError::Internal(
-            "Offline module browsing is not available on this platform yet.".into(),
-        ))
-    }
-}
-
-#[tauri::command]
 fn is_mobile() -> bool {
     cfg!(mobile)
 }
@@ -679,12 +478,14 @@ pub fn run() {
     #[cfg(target_os = "android")]
     let builder = builder.plugin(mobile_node::init());
     builder
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let state = AppState::new(&data_dir).map_err(|error| error.to_string())?;
             app.manage(state);
             app.manage(voice::VoiceState::default());
             app.manage(wake::WakeState::default());
+            app.manage(passphrase_prompt::PassphrasePrompter::default());
             #[cfg(not(mobile))]
             {
                 let tray_available = window_chrome::install_tray(app).is_ok();
@@ -718,6 +519,21 @@ pub fn run() {
             diagnose_node,
             shortcut_online_available,
             download_package,
+            downloads::list_nsp_packages,
+            downloads::open_nsp_offline,
+            downloads::open_sealed_nsp_offline,
+            downloads::lock_nsp_session,
+            downloads::import_nsp,
+            downloads::export_nsp,
+            downloads::export_nsp_package,
+            downloads::open_sealed_nsp_prompted,
+            passphrase_prompt::passphrase_prompt_spec,
+            passphrase_prompt::passphrase_prompt_submit,
+            passphrase_prompt::passphrase_prompt_cancel,
+            downloads::rekey_nsp,
+            downloads::rename_sealed_alias,
+            downloads::delete_nsp_package,
+            downloads::rescan_nsp_library,
             connect_node,
             save_mobile_session,
             unlock_vault,
@@ -726,21 +542,12 @@ pub fn run() {
             open_node_module,
             disconnect_node,
             reset_connection,
-            list_library,
             list_drive_mounts,
             bind_drive_workspace,
             unlink_drive_workspace,
             plan_drive_sync,
             execute_drive_sync,
             mirror_drive_workspace,
-            delete_package,
-            open_offline,
-            open_offline_module,
-            package_needs_passphrase,
-            sealed_packages_in_module,
-            open_offline_sealed,
-            open_offline_module_sealed,
-            lock_offline_sealed,
             is_mobile,
             create_module_shortcut,
             take_mobile_shortcut,

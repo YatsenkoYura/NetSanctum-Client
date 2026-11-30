@@ -3,93 +3,15 @@ use tauri::{AppHandle, Manager, WebviewBuilder, WebviewUrl, webview::Cookie};
 
 use crate::error::{AppError, AppResult};
 use crate::offline_gateway::{OfflineAccess, SESSION_COOKIE};
-use crate::state::AppState;
 
 const OFFLINE_WEBVIEW_LABEL: &str = "offline";
 const HOME_NAVIGATION_HOST: &str = "desktop.invalid";
 
-pub async fn open(
-    app: &AppHandle,
-    state: &AppState,
-    node_origin: String,
-    package_id: String,
-) -> AppResult<()> {
-    let root_url = state
-        .library()
-        .package_root_url(&node_origin, &package_id)?;
-    if !root_url.starts_with('/') || root_url.starts_with("//") || root_url.contains('#') {
-        return Err(AppError::InvalidPackage("invalid offline root URL".into()));
-    }
-    let access = state
-        .offline_gateway()
-        .await?
-        .activate(node_origin, package_id)
-        .await?;
-    open_access(app, root_url, access).await
-}
-
-pub async fn open_module(
-    app: &AppHandle,
-    state: &AppState,
-    node_origin: String,
-    module_id: String,
-) -> AppResult<()> {
-    let (root_url, package_ids) = state
-        .library()
-        .module_offline_info(&node_origin, &module_id)?;
-    let access = state
-        .offline_gateway()
-        .await?
-        .activate_module(node_origin, package_ids)
-        .await?;
-    open_access(app, root_url, access).await
-}
-
-/// Open one sealed package: the passphrase unwraps the package DEK into the
-/// gateway session, and every byte the viewer loads is decrypted per request.
-/// The passphrase itself travels from the UI to this command — see the
-/// residual note on `open_offline_sealed` in `lib.rs`: a native OS prompt is
-/// the follow-up that removes the WebView from the phrase's path.
-pub async fn open_sealed(
-    app: &AppHandle,
-    state: &AppState,
-    node_origin: String,
-    package_id: String,
-    passphrase: String,
-) -> AppResult<()> {
-    let root_url = state
-        .library()
-        .package_root_url(&node_origin, &package_id)?;
-    if !root_url.starts_with('/') || root_url.starts_with("//") || root_url.contains('#') {
-        return Err(AppError::InvalidPackage("invalid offline root URL".into()));
-    }
-    let access = state
-        .offline_gateway()
-        .await?
-        .activate_sealed(node_origin, package_id, passphrase)
-        .await?;
-    open_access(app, root_url, access).await
-}
-
-pub async fn open_module_sealed(
-    app: &AppHandle,
-    state: &AppState,
-    node_origin: String,
-    module_id: String,
-    phrases: &[(String, String)],
-) -> AppResult<()> {
-    let (root_url, package_ids) = state
-        .library()
-        .module_offline_info(&node_origin, &module_id)?;
-    let access = state
-        .offline_gateway()
-        .await?
-        .activate_module_sealed(node_origin, package_ids, phrases)
-        .await?;
-    open_access(app, root_url, access).await
-}
-
-async fn open_access(app: &AppHandle, root_url: String, access: OfflineAccess) -> AppResult<()> {
+/// Open an already-activated NSP2 container in the isolated offline webview.
+/// The caller owns the gateway session; this function only installs the
+/// capability cookie and shows the encrypted-at-rest container's root page.
+pub async fn open_access(app: &AppHandle, access: OfflineAccess) -> AppResult<()> {
+    let root_url = access.root_url.clone();
     if !root_url.starts_with('/') || root_url.starts_with("//") || root_url.contains('#') {
         return Err(AppError::InvalidPackage("invalid offline root URL".into()));
     }

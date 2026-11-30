@@ -1019,3 +1019,10 @@ input:disabled {
 .drive-mirror-preview .drive-destructive-warning { margin-top:.3rem; color:#fda4af; }
 .drive-mirror-preview .drive-no-diff { color:#5eead4; }
 .drive-recommendation { margin:.4rem 0; color:#5eead4; font-size:.73rem; }
+
+.library-manager-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}

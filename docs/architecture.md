@@ -29,26 +29,33 @@ No encryption key or password is persisted, so the user unlocks the vault once a
 
 ## Sealed offline packages
 
-Sealed packages (`type: sealed` resources plus a manifest `sealing` descriptor)
-download and rest as ciphertext. The Rust core (`src-tauri/src/sealed/`)
-mirrors the node's transfer v1 byte-for-byte: Argon2id KEK with NFC
-passphrase spelling, wrapped package DEK, HKDF-SHA256 per-resource keys,
-whole small envelopes for the items snapshot, chunked envelopes with per-chunk
-AEAD for media. The loopback gateway decrypts per request under the session's
-unwrapped package key — full snapshot as `no-store` JSON, media as a
-tag-verified chunk stream with real 206 Range support — and never writes
-plaintext back to disk (covered by the disk-canary test). Unwrapped package
-keys live only in the gateway session: a 15-minute sealed-idle timeout drops
-them, leaving the viewer hides them (`show_home`, tray-hide, and the offline
-viewer's LOCK button all lock), and after a lock sealed URLs answer 403 —
-never a ciphertext fallback.
+Sealed packages (`nsp.sealed == true`) are saved as one NSP2 container
+(`FLAG_SEALED`, optionally `FLAG_PADDED`) and rest as ciphertext in
+`packages/sealed/<container_id>.nsp` (`0600`). The Rust core (`src-tauri/src/nsp2/`)
+derives the KEK with Argon2id from the NFC form of the passphrase (the raw
+UTF-8 spelling is tried second, only for containers written before that rule),
+unwraps the DEK, and reads the index and 64 KiB AEAD chunks on demand. The
+loopback gateway decrypts per request under the session's DEK: the start page
+comes from the index `root_url` (nested `package.root_url` first, then the flat
+one), data is served as `no-store`, and media gets real 206 Range support. It
+never writes plaintext back to disk. DEKs live only in the gateway session:
+a 15-minute sealed-idle timeout drops them, leaving the viewer hides them
+(`show_home`, tray-hide, and the offline viewer's LOCK button all lock), and
+after a lock sealed URLs answer 403, never a ciphertext fallback. Byte-level
+rules are in `docs/nsp-v2-spec.md`.
 
-Known residual, stated openly: the sealed passphrase currently travels from
-the WebView to the backend via `prompt()` + a Tauri command, so the phrase
-crosses JS memory — the one exception to "secrets never enter JavaScript"
-above. Ciphertext-at-rest and decrypt-on-serve hold regardless. The follow-up
-is a native OS password prompt; until it lands, the backend wraps the phrase
-in `Zeroizing` at the gateway boundary and never persists, logs, or caches it.
+The passphrase is asked for by the native side, in its own window
+(`passphrase_prompt.rs`, the `view=passphrase` root of the same frontend
+bundle). It opens over whatever is on screen: the shell webview is hidden while
+a node or an offline package is shown, so a prompt raised there would only
+appear after the user went home. The answer goes from that window straight to
+the Rust task that asked (download, open, export), which wraps it in `Zeroizing`
+and never persists, logs, or caches it; the shell's JavaScript never sees it. A
+wrong phrase asks again in the same window with the reason, and only the dialog
+window (or, on mobile where there is no second window, the shell hosting the
+same dialog as an overlay) may answer. Residual: inside the dialog window the
+typed text still lives in JS strings until it is submitted. The mobile overlay
+path is implemented but not exercised in tests.
 
 ## Authentication
 

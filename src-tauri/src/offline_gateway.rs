@@ -1,58 +1,132 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{Method, Request, Response, StatusCode, header};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use futures_util::stream;
 use tokio::sync::RwLock;
-use tokio_util::io::ReaderStream;
 use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
-use crate::library::{Library, StoredResource};
-use crate::nsp::{NspEntry, NspIndex};
-use crate::sealed::{self, PackageKey};
+use crate::nsp2::{NspError, NspReader, UnlockedNsp};
 
 pub const SESSION_COOKIE: &str = "netsanctum_offline";
-const MAX_MERGED_JSON_BYTES: u64 = 256 * 1024 * 1024;
+const NO_STORE: &str = "no-store, no-cache, must-revalidate";
+const NSP2_RANGE_CHUNK: u64 = 64 * 1024;
+const SESSION_SWEEP: Duration = Duration::from_secs(30);
 
-#[derive(Clone)]
-struct SealedSessionKey {
-    package_id: String,
-    key: PackageKey,
-}
+/// Fifteen minutes without a sealed request, and the DEK forgets itself.
+const SEALED_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+/// One active NSP2 container session. The real decrypted index and DEK live
+/// inside `reader`; the table holds nothing that can be handed to the viewer
+/// except the local capability token. Sealed entries are evicted after
+/// `SEALED_IDLE_TIMEOUT` of silence and zeroized on drop.
 #[derive(Clone)]
-struct OfflineSession {
+struct ContainerSession {
+    container_id: String,
     token: String,
-    node_origin: String,
-    package_ids: Vec<String>,
-    /// Packages that open only sealed. Stable across idle locks: after the
-    /// keys are dropped a sealed URL is a 403, never a ciphertext fallback.
-    sealed_package_ids: Vec<String>,
-    sealed_keys: Vec<SealedSessionKey>,
-    /// Sliding idle deadline for the sealed keys: every sealed serve pushes
-    /// it forward, silence past it drops the keys. `None` means no sealed
-    /// keys are held (or they were locked already).
-    sealed_expires_at: Option<std::time::Instant>,
+    root_url: String,
+    reader: Arc<std::sync::Mutex<UnlockedNsp>>,
+    sealed: bool,
+    last_accessed: Instant,
 }
 
-/// Fifteen minutes without a sealed request, and the DEKs forget themselves.
-const SEALED_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+impl ContainerSession {
+    fn expired(&self, now: Instant) -> bool {
+        self.sealed && now.saturating_duration_since(self.last_accessed) >= SEALED_IDLE_TIMEOUT
+    }
+}
 
 struct Runtime {
     data_dir: PathBuf,
-    library: Arc<Library>,
-    session: RwLock<Option<OfflineSession>>,
-    nsp_cache: RwLock<HashMap<String, Arc<NspIndex>>>,
+    /// Active NSP2 container sessions, keyed by `container_id`. Only entries
+    /// for sealed containers carry an idle deadline; unsealed reads stay open
+    /// until `lock_session` or process exit.
+    container_sessions: RwLock<HashMap<String, ContainerSession>>,
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct OfflineAccess {
     pub origin: String,
     pub token: String,
+    /// Ready-to-open local URL: `<origin><root_url>`.
+    pub url: String,
+    pub root_url: String,
+}
+
+impl Runtime {
+    /// Drop every sealed container session past its idle deadline. The map is
+    /// cleared under the lock, then the sessions are dropped after releasing
+    /// it so the index wipe never holds up unrelated requests.
+    async fn purge_expired_container_sessions(&self) {
+        let now = Instant::now();
+        let mut sessions = self.container_sessions.write().await;
+        let expired = sessions
+            .iter()
+            .filter(|(_, session)| session.expired(now))
+            .map(|(container_id, _)| container_id.clone())
+            .collect::<Vec<_>>();
+        let dropped = expired
+            .into_iter()
+            .filter_map(|container_id| sessions.remove(&container_id))
+            .collect::<Vec<_>>();
+        drop(sessions);
+        drop(dropped);
+    }
+
+    async fn container_session_by_token(&self, token: &str) -> Option<ContainerSession> {
+        let now = Instant::now();
+        let mut sessions = self.container_sessions.write().await;
+        let expired = sessions
+            .iter()
+            .filter(|(_, session)| session.expired(now))
+            .map(|(container_id, _)| container_id.clone())
+            .collect::<Vec<_>>();
+        let dropped = expired
+            .into_iter()
+            .filter_map(|container_id| sessions.remove(&container_id))
+            .collect::<Vec<_>>();
+        let found = sessions
+            .values()
+            .find(|session| session.token == token)
+            .cloned();
+        drop(sessions);
+        drop(dropped);
+        found
+    }
+
+    async fn touch_container_session(&self, session: &ContainerSession) {
+        if !session.sealed {
+            return;
+        }
+        let mut sessions = self.container_sessions.write().await;
+        if let Some(active) = sessions
+            .get_mut(&session.container_id)
+            .filter(|active| active.token == session.token)
+        {
+            active.last_accessed = Instant::now();
+        }
+    }
+}
+
+fn spawn_container_reaper(runtime: Arc<Runtime>) {
+    let weak = Arc::downgrade(&runtime);
+    tauri::async_runtime::spawn(async move {
+        let mut ticker = tokio::time::interval(SESSION_SWEEP);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let Some(runtime) = weak.upgrade() else {
+                break;
+            };
+            runtime.purge_expired_container_sessions().await;
+        }
+    });
 }
 
 pub struct OfflineGateway {
@@ -61,7 +135,7 @@ pub struct OfflineGateway {
 }
 
 impl OfflineGateway {
-    pub async fn start(library: Arc<Library>, data_dir: &Path) -> AppResult<Self> {
+    pub async fn start(data_dir: &Path) -> AppResult<Self> {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|error| AppError::Internal(error.to_string()))?;
@@ -70,10 +144,9 @@ impl OfflineGateway {
             .map_err(|error| AppError::Internal(error.to_string()))?;
         let runtime = Arc::new(Runtime {
             data_dir: data_dir.to_owned(),
-            library,
-            session: RwLock::new(None),
-            nsp_cache: RwLock::new(HashMap::new()),
+            container_sessions: RwLock::new(HashMap::new()),
         });
+        spawn_container_reaper(runtime.clone());
         let router = Router::new().fallback(handle).with_state(runtime.clone());
         tauri::async_runtime::spawn(async move {
             if let Err(error) = axum::serve(listener, router).await {
@@ -86,180 +159,211 @@ impl OfflineGateway {
         })
     }
 
-    pub async fn activate(
+    /// Activate a registered, unsealed NSP2 container by its `container_id`.
+    /// The index and backing file stay packed: the gateway reads resources
+    /// straight from `NspReader`, never from an extracted `objects/` tree.
+    pub async fn activate_unsealed(
         &self,
-        node_origin: String,
-        package_id: String,
+        container_id: impl Into<String>,
     ) -> AppResult<OfflineAccess> {
-        let token = random_token()?;
-        *self.runtime.session.write().await = Some(OfflineSession {
-            token: token.clone(),
-            node_origin,
-            package_ids: vec![package_id],
-            sealed_package_ids: Vec::new(),
-            sealed_keys: Vec::new(),
-            sealed_expires_at: None,
-        });
-        Ok(OfflineAccess {
-            origin: self.origin.clone(),
-            token,
-        })
+        self.activate_container(container_id.into(), None).await
     }
 
-    /// Activate one sealed package: unwrap its DEK now, hold it in RAM for
-    /// this session only, and zeroize the passphrase on return. Every sealed
-    /// byte served afterwards is decrypted per request under a per-resource
-    /// subkey; nothing decrypted is ever written back to disk.
+    /// Activate one registered sealed NSP2 container. Argon2id runs only on a
+    /// blocking worker; on success the unwrapped DEK + decrypted index live in
+    /// RAM until an explicit lock or fifteen idle minutes, whichever comes
+    /// first. A wrong passphrase produces `WrongPassphrase` and no session.
     pub async fn activate_sealed(
         &self,
-        node_origin: String,
-        package_id: String,
-        passphrase: String,
+        container_id: impl Into<String>,
+        passphrase: impl Into<String>,
     ) -> AppResult<OfflineAccess> {
-        let passphrase = Zeroizing::new(passphrase);
-        let key = sealed_key_for(
-            &self.runtime.data_dir,
-            &node_origin,
-            &package_id,
-            passphrase.as_str(),
-        )
-        .await?;
-        let token = random_token()?;
-        *self.runtime.session.write().await = Some(OfflineSession {
-            token: token.clone(),
-            node_origin,
-            package_ids: vec![package_id.clone()],
-            sealed_package_ids: vec![package_id.clone()],
-            sealed_keys: vec![SealedSessionKey { package_id, key }],
-            sealed_expires_at: Some(std::time::Instant::now() + SEALED_IDLE_TIMEOUT),
-        });
-        Ok(OfflineAccess {
-            origin: self.origin.clone(),
-            token,
-        })
+        self.activate_container(container_id.into(), Some(Zeroizing::new(passphrase.into())))
+            .await
     }
 
-    pub async fn activate_module(
+    async fn activate_container(
         &self,
-        node_origin: String,
-        package_ids: Vec<String>,
+        container_id: String,
+        passphrase: Option<Zeroizing<String>>,
     ) -> AppResult<OfflineAccess> {
-        if package_ids.is_empty() {
-            return Err(AppError::InvalidPackage("module has no packages".into()));
-        }
-        let token = random_token()?;
-        *self.runtime.session.write().await = Some(OfflineSession {
-            token: token.clone(),
-            node_origin,
-            package_ids,
-            sealed_package_ids: Vec::new(),
-            sealed_keys: Vec::new(),
-            sealed_expires_at: None,
-        });
-        Ok(OfflineAccess {
-            origin: self.origin.clone(),
-            token,
-        })
-    }
-
-    /// Activate a module whose packages may be sealed. `phrases` carries one
-    /// passphrase per sealed package id; plain packages need none. A sealed
-    /// package without its phrase is refused here — the gateway never serves
-    /// a sealed byte without the session holding its unwrapped DEK.
-    pub async fn activate_module_sealed(
-        &self,
-        node_origin: String,
-        package_ids: Vec<String>,
-        phrases: &[(String, String)],
-    ) -> AppResult<OfflineAccess> {
-        if package_ids.is_empty() {
-            return Err(AppError::InvalidPackage("module has no packages".into()));
-        }
-        let mut sealed_keys = Vec::new();
-        for package_id in &package_ids {
-            let manifest = crate::downloads::read_package_manifest(
-                &self.runtime.data_dir,
-                &node_origin,
-                package_id,
-            )
-            .await?;
-            if manifest.get("sealing").is_none() {
-                continue;
+        let (reader, sealed) = open_nsp2_container(&self.runtime.data_dir, &container_id).await?;
+        match (&passphrase, sealed) {
+            (None, true) => {
+                return Err(AppError::InvalidPackage(
+                    "sealed container needs a passphrase".into(),
+                ));
             }
-            let phrase = phrases
-                .iter()
-                .find(|(id, _)| id == package_id)
-                .map(|(_, phrase)| phrase.as_str())
-                .ok_or_else(|| {
-                    AppError::InvalidPackage(format!(
-                        "sealed package {package_id} needs its passphrase"
-                    ))
-                })?;
-            let key =
-                sealed_key_for(&self.runtime.data_dir, &node_origin, package_id, phrase).await?;
-            sealed_keys.push(SealedSessionKey {
-                package_id: package_id.clone(),
-                key,
-            });
+            (Some(_), false) => {
+                return Err(AppError::InvalidPackage("container is not sealed".into()));
+            }
+            _ => {}
         }
+        let unlocked = unlock_nsp2_container(reader, passphrase).await?;
+        let root_url = index_root_url(&unlocked.index);
         let token = random_token()?;
-        let sealed_package_ids = sealed_keys
-            .iter()
-            .map(|sealed| sealed.package_id.clone())
-            .collect();
-        let sealed_expires_at =
-            (!sealed_keys.is_empty()).then(|| std::time::Instant::now() + SEALED_IDLE_TIMEOUT);
-        *self.runtime.session.write().await = Some(OfflineSession {
+        let session = ContainerSession {
+            container_id: container_id.clone(),
             token: token.clone(),
-            node_origin,
-            package_ids,
-            sealed_package_ids,
-            sealed_keys,
-            sealed_expires_at,
-        });
+            root_url: root_url.clone(),
+            reader: Arc::new(std::sync::Mutex::new(unlocked)),
+            sealed,
+            last_accessed: Instant::now(),
+        };
+        self.runtime
+            .container_sessions
+            .write()
+            .await
+            .insert(container_id, session);
         Ok(OfflineAccess {
             origin: self.origin.clone(),
             token,
+            url: format!("{}{}", self.origin, root_url),
+            root_url,
         })
     }
 
-    /// Drop the session's sealed keys now: the packages stay listed, but
-    /// every sealed URL answers 403 until the passphrase unwraps them again.
-    /// Plain packages are unaffected.
+    /// Forget one container session and wipe its decrypted index immediately.
+    /// Subsequent requests carrying the old cookie get 403.
+    pub async fn lock_session(&self, container_id: impl AsRef<str>) {
+        let dropped = self
+            .runtime
+            .container_sessions
+            .write()
+            .await
+            .remove(container_id.as_ref());
+        drop(dropped);
+    }
+
+    /// True while a live, non-expired session exists for `container_id`.
+    /// Expired sealed sessions are evicted (and zeroized) before answering.
+    pub async fn is_unlocked(&self, container_id: impl AsRef<str>) -> bool {
+        let container_id = container_id.as_ref();
+        let now = Instant::now();
+        let mut sessions = self.runtime.container_sessions.write().await;
+        let expired = sessions
+            .iter()
+            .filter(|(_, session)| session.expired(now))
+            .map(|(container_id, _)| container_id.clone())
+            .collect::<Vec<_>>();
+        let dropped = expired
+            .into_iter()
+            .filter_map(|container_id| sessions.remove(&container_id))
+            .collect::<Vec<_>>();
+        let unlocked = sessions
+            .get(container_id)
+            .is_some_and(|session| !session.expired(now));
+        drop(sessions);
+        drop(dropped);
+        unlocked
+    }
+
+    /// Drop every sealed container session now. Plain containers are
+    /// unaffected; sealed URLs answer 403 until their passphrase unwraps them
+    /// again.
     pub async fn lock_sealed(&self) {
-        let mut session = self.runtime.session.write().await;
-        if let Some(active) = session.as_mut() {
-            active.sealed_keys.clear();
-            active.sealed_expires_at = None;
-        }
+        let mut sessions = self.runtime.container_sessions.write().await;
+        let sealed = sessions
+            .iter()
+            .filter(|(_, session)| session.sealed)
+            .map(|(container_id, _)| container_id.clone())
+            .collect::<Vec<_>>();
+        let dropped = sealed
+            .into_iter()
+            .filter_map(|container_id| sessions.remove(&container_id))
+            .collect::<Vec<_>>();
+        drop(sessions);
+        drop(dropped);
     }
 }
 
-/// Unwrap one stored package's DEK. The manifest on disk holds the `sealing`
-/// descriptor (ciphertext + public costs); the passphrase arrives only as a
-/// `&str` and never outlives this call.
-async fn sealed_key_for(
-    data_dir: &Path,
-    node_origin: &str,
-    package_id: &str,
-    passphrase: &str,
-) -> AppResult<PackageKey> {
-    let manifest =
-        crate::downloads::read_package_manifest(data_dir, node_origin, package_id).await?;
-    let stored_id = manifest
-        .get("package_id")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    if stored_id != package_id {
-        return Err(AppError::InvalidPackage(
-            "stored manifest does not match the package".into(),
-        ));
+/// Locate an NSP2 file by `container_id`: first the `nsp_packages` registry,
+/// then a bounded walk of `<data_dir>/packages` for databases that are still
+/// being rebuilt. Runs on a blocking worker because opening a reader parses
+/// and decompresses the index.
+async fn open_nsp2_container(data_dir: &Path, container_id: &str) -> AppResult<(NspReader, bool)> {
+    let directory = data_dir.to_owned();
+    let wanted = container_id.to_owned();
+    tokio::task::spawn_blocking(move || -> AppResult<(NspReader, bool)> {
+        let path = locate_container(&directory, &wanted)?;
+        let reader = NspReader::open(&path).map_err(nsp2_app_error)?;
+        let inspect = reader.inspect();
+        if inspect.container_id != wanted {
+            return Err(AppError::InvalidPackage(
+                "container id does not match the registered package".into(),
+            ));
+        }
+        Ok((reader, inspect.sealed))
+    })
+    .await
+    .map_err(|error| AppError::Internal(error.to_string()))?
+}
+
+fn locate_container(data_dir: &Path, container_id: &str) -> AppResult<PathBuf> {
+    if let Ok(record) = crate::nsp_store::get_package(data_dir, container_id) {
+        let path = PathBuf::from(record.file_path);
+        if path.is_file() {
+            return Ok(path);
+        }
     }
-    let descriptor = manifest
-        .get("sealing")
-        .ok_or_else(|| AppError::InvalidPackage("package is not sealed".into()))?;
-    let sealing = sealed::parse_sealing(descriptor)?;
-    sealed::unwrap_package_dek(&sealing, passphrase, package_id)
+    let packages = data_dir.join("packages");
+    for entry in walkdir::WalkDir::new(&packages)
+        .into_iter()
+        .filter_map(|entry| entry.ok())
+    {
+        let path = entry.path();
+        if !path.is_file()
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("nsp"))
+        {
+            continue;
+        }
+        if NspReader::open(path)
+            .map(|reader| reader.inspect().container_id == container_id)
+            .unwrap_or(false)
+        {
+            return Ok(path.to_owned());
+        }
+    }
+    Err(AppError::InvalidPackage(format!(
+        "container {container_id} is not registered"
+    )))
+}
+
+async fn unlock_nsp2_container(
+    reader: NspReader,
+    passphrase: Option<Zeroizing<String>>,
+) -> AppResult<UnlockedNsp> {
+    tokio::task::spawn_blocking(move || {
+        let pass = passphrase.as_ref().map(|phrase| phrase.as_str());
+        reader.unlock(pass).map_err(|error| match error {
+            NspError::WrongPassphrase | NspError::AuthFailed => AppError::WrongPassphrase,
+            other => AppError::InvalidPackage(other.to_string()),
+        })
+    })
+    .await
+    .map_err(|error| AppError::Internal(error.to_string()))?
+}
+
+fn index_root_url(index: &crate::nsp2::NspIndex) -> String {
+    // Two spellings exist: the Python producer nests package metadata under
+    // `package` (the canonical v2 layout), while a flattened index (the Rust
+    // writer, or a manifest passed through whole) carries `root_url` at the top.
+    // `nsp_store::read_package_metadata` reads both; the gateway has to as well,
+    // or a container that only nests it opens `/` and answers 404.
+    let root = &index.package.0;
+    let nested = root
+        .get("package")
+        .and_then(|package| package.get("root_url"))
+        .and_then(serde_json::Value::as_str);
+    let flat = root.get("root_url").and_then(serde_json::Value::as_str);
+    nested
+        .into_iter()
+        .chain(flat)
+        .find(|root| root.starts_with('/') && !root.starts_with("//") && !root.contains('#'))
+        .unwrap_or("/")
+        .to_owned()
 }
 
 async fn handle(State(runtime): State<Arc<Runtime>>, request: Request<Body>) -> Response<Body> {
@@ -270,11 +374,30 @@ async fn handle(State(runtime): State<Arc<Runtime>>, request: Request<Body>) -> 
             "Offline packages are read-only",
         );
     }
-    let session = match authorized_session(&runtime, request.headers()).await {
-        Some(session) => session,
-        None => return plain(StatusCode::FORBIDDEN, "Invalid offline session"),
+    let Some(token) = session_token(request.headers()) else {
+        return plain(StatusCode::FORBIDDEN, "Invalid offline session");
     };
-    let session = refresh_sealed_session(&runtime, session).await;
+    let Some(session) = runtime.container_session_by_token(&token).await else {
+        return plain(StatusCode::FORBIDDEN, "Invalid offline session");
+    };
+    handle_container_session(&runtime, session, request).await
+}
+
+struct ContainerResourceMeta {
+    url: String,
+    mime: String,
+    length: u64,
+    compression: String,
+}
+
+async fn handle_container_session(
+    runtime: &Runtime,
+    session: ContainerSession,
+    request: Request<Body>,
+) -> Response<Body> {
+    // Every authenticated request counts as activity; the idle deadline is
+    // measured from the last one, not from the last successful resource.
+    runtime.touch_container_session(&session).await;
     let resource_url = request
         .uri()
         .path_and_query()
@@ -284,579 +407,223 @@ async fn handle(State(runtime): State<Arc<Runtime>>, request: Request<Body>) -> 
         .headers()
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok());
-
-    match resolve_resource(&runtime, &session, resource_url).await {
-        Ok(Some(segment)) => {
-            if matches!(segment, Segment::Sealed { .. }) {
-                return match serve_sealed(segment, range, method == Method::HEAD).await {
-                    Ok(response) => response,
-                    Err(AppError::SealedUnlock) => {
-                        plain(StatusCode::FORBIDDEN, "Cannot open this sealed resource")
-                    }
-                    Err(AppError::RangeNotSatisfiable) => plain(
-                        StatusCode::RANGE_NOT_SATISFIABLE,
-                        "Range is not satisfiable",
-                    ),
-                    Err(error) => plain(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
-                };
-            }
-            match serve_segment(segment, range, method == Method::HEAD).await {
-                Ok(response) => response,
-                Err(AppError::RangeNotSatisfiable) => plain(
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    "Range is not satisfiable",
-                ),
-                Err(error) => plain(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
-            }
-        }
-        Ok(None) => plain(
-            StatusCode::NOT_FOUND,
-            "Resource is not part of this offline package",
-        ),
-        Err(AppError::SealedUnlock) => {
-            plain(StatusCode::FORBIDDEN, "Cannot open this sealed resource")
-        }
-        Err(error) => plain(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
-    }
+    serve_container_resource(
+        &session,
+        resource_url,
+        range,
+        request.method() == Method::HEAD,
+    )
+    .await
 }
 
-/// Enforce the sealed idle lock: silence past the deadline drops the keys,
-/// and sealed URLs then refuse — they never fall back to serving ciphertext.
-/// The deadline itself slides only on sealed serves (see `resolve_resource`),
-/// so browsing plain packages does not keep sealed keys alive.
-async fn refresh_sealed_session(runtime: &Runtime, session: OfflineSession) -> OfflineSession {
-    if session.sealed_keys.is_empty() {
-        return session;
-    }
-    let expired = session
-        .sealed_expires_at
-        .is_none_or(|deadline| std::time::Instant::now() >= deadline);
-    if !expired {
-        return session;
-    }
-    let mut stored = runtime.session.write().await;
-    if let Some(active) = stored
-        .as_mut()
-        .filter(|active| active.token == session.token)
-    {
-        active.sealed_keys.clear();
-        active.sealed_expires_at = None;
-        active.clone()
-    } else {
-        session
-    }
-}
-
-async fn authorized_session(
-    runtime: &Runtime,
-    headers: &axum::http::HeaderMap,
-) -> Option<OfflineSession> {
-    let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
-    let token = cookie_header.split(';').find_map(|part| {
-        let (name, value) = part.trim().split_once('=')?;
-        (name == SESSION_COOKIE).then_some(value)
-    })?;
-    let session = runtime.session.read().await;
-    session
-        .as_ref()
-        .filter(|session| session.token == token)
-        .cloned()
-}
-
-enum Segment {
-    File(StoredResource),
-    Nsp(NspEntry),
-    Memory(Vec<u8>, String),
-    /// Ciphertext on disk plus the session's unwrapped package key. The `url`
-    /// is the exact request string — never the `nsp.rs` normalized form: the
-    /// resource subkey and every AAD bind the exact manifest spelling.
-    Sealed {
-        local_path: String,
-        package_id: String,
-        url: String,
-        key: PackageKey,
-        mime: String,
-    },
-}
-
-async fn resolve_resource(
-    runtime: &Runtime,
-    session: &OfflineSession,
-    resource_url: &str,
-) -> AppResult<Option<Segment>> {
-    for package_id in &session.package_ids {
-        if let Some(resource) =
-            runtime
-                .library
-                .resource(&session.node_origin, package_id, resource_url)?
-        {
-            if tokio::fs::metadata(&resource.local_path)
-                .await
-                .is_ok_and(|metadata| metadata.is_file())
-            {
-                // A package unlocked sealed in this session decrypts on every
-                // serve. The lookup above is an exact string match, so the URL
-                // doubling as key info is byte-identical to the manifest one.
-                if session.sealed_package_ids.iter().any(|id| id == package_id) {
-                    let Some(sealed) = session
-                        .sealed_keys
-                        .iter()
-                        .find(|sealed| &sealed.package_id == package_id)
-                    else {
-                        // Locked or expired: refuse. Serving the stored bytes
-                        // as a plain file here would hand out ciphertext, and
-                        // failing open is exactly how sealed systems die.
-                        return Err(AppError::SealedUnlock);
-                    };
-                    // Sealed activity slides the idle deadline.
-                    if let Some(active) = runtime
-                        .session
-                        .write()
-                        .await
-                        .as_mut()
-                        .filter(|active| active.token == session.token)
-                    {
-                        active.sealed_expires_at =
-                            Some(std::time::Instant::now() + SEALED_IDLE_TIMEOUT);
-                    }
-                    return Ok(Some(Segment::Sealed {
-                        local_path: resource.local_path,
-                        package_id: package_id.clone(),
-                        url: resource_url.to_owned(),
-                        key: sealed.key.clone(),
-                        mime: resource
-                            .mime_type
-                            .unwrap_or_else(|| "application/octet-stream".into()),
-                    }));
-                }
-                return Ok(Some(Segment::File(resource)));
-            }
-        }
-    }
-    let mut entries = Vec::new();
-    for package_id in &session.package_ids {
-        let Some(container) = runtime
-            .library
-            .container_resource(&session.node_origin, package_id)?
-        else {
-            continue;
-        };
-        if !tokio::fs::metadata(&container.local_path)
-            .await
-            .is_ok_and(|metadata| metadata.is_file())
-        {
-            continue;
-        }
-        let index = nsp_index(runtime, &container.local_path).await?;
-        if let Some(entry) = index
-            .get(resource_url)
-            .or_else(|| index.find_equivalent(resource_url))
-        {
-            entries.push(entry);
-        }
-    }
-    if entries.len() > 1
-        && entries
-            .iter()
-            .all(|entry| entry.mime.starts_with("application/json"))
-        && let Some(bytes) = merge_json_arrays(&entries).await?
-    {
-        return Ok(Some(Segment::Memory(
-            bytes,
-            "application/json; charset=utf-8".into(),
-        )));
-    }
-    Ok(entries.into_iter().next().map(Segment::Nsp))
-}
-
-async fn merge_json_arrays(entries: &[NspEntry]) -> AppResult<Option<Vec<u8>>> {
-    let mut merged = Vec::<serde_json::Value>::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut input_size = 0_u64;
-    for entry in entries {
-        input_size = input_size
-            .checked_add(entry.length)
-            .ok_or_else(|| AppError::InvalidPackage("offline JSON size overflow".into()))?;
-        if input_size > MAX_MERGED_JSON_BYTES {
-            return Err(AppError::InvalidPackage(
-                "offline JSON aggregate exceeds the memory safety limit".into(),
-            ));
-        }
-        let bytes = read_nsp_entry(entry).await?;
-        let Ok(values) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) else {
+/// Resolve, range-check and serve one resource straight out of the in-RAM
+/// `UnlockedNsp`. No plaintext byte touches the filesystem: reads either seek
+/// into the packed container or decrypt only the covered 64 KiB chunks.
+async fn serve_container_resource(
+    session: &ContainerSession,
+    request_url: &str,
+    range: Option<&str>,
+    head: bool,
+) -> Response<Body> {
+    let sealed = session.sealed;
+    let reader = session.reader.clone();
+    let requested = request_url.to_owned();
+    let meta = tokio::task::spawn_blocking(move || -> AppResult<Option<ContainerResourceMeta>> {
+        let guard = reader
+            .lock()
+            .map_err(|_| AppError::Internal("NSP2 reader lock poisoned".into()))?;
+        let Some(entry) = guard.index.resolve(&requested) else {
             return Ok(None);
         };
-        for value in values {
-            let identity = value
-                .get("id")
-                .map(ToString::to_string)
-                .unwrap_or_else(|| value.to_string());
-            if seen.insert(identity) {
-                merged.push(value);
-            }
+        let blob = guard.index.blob(entry.blob_id).map_err(nsp2_app_error)?;
+        Ok(Some(ContainerResourceMeta {
+            url: entry.url.clone(),
+            mime: entry.mime.clone(),
+            length: blob.raw_len,
+            compression: blob.compression.clone(),
+        }))
+    })
+    .await;
+    let meta = match meta {
+        Ok(Ok(Some(meta))) => meta,
+        Ok(Ok(None)) => {
+            return plain(
+                StatusCode::NOT_FOUND,
+                "Resource is not part of this offline package",
+            );
         }
-    }
-    serde_json::to_vec(&merged)
-        .map(Some)
-        .map_err(|error| AppError::Storage(error.to_string()))
-}
-
-async fn read_nsp_entry(entry: &NspEntry) -> AppResult<Vec<u8>> {
-    let mut file = tokio::fs::File::open(&entry.path)
-        .await
-        .map_err(|error| AppError::Storage(error.to_string()))?;
-    file.seek(std::io::SeekFrom::Start(entry.offset))
-        .await
-        .map_err(|error| AppError::Storage(error.to_string()))?;
-    let length = usize::try_from(entry.length)
-        .map_err(|_| AppError::Storage("NSP entry is too large".into()))?;
-    let mut bytes = vec![0_u8; length];
-    file.read_exact(&mut bytes)
-        .await
-        .map_err(|error| AppError::Storage(error.to_string()))?;
-    Ok(bytes)
-}
-
-async fn nsp_index(runtime: &Runtime, path: &str) -> AppResult<Arc<NspIndex>> {
-    if let Some(index) = runtime.nsp_cache.read().await.get(path).cloned() {
-        return Ok(index);
-    }
-    let index = Arc::new(NspIndex::open(Path::new(path)).await?);
-    runtime
-        .nsp_cache
-        .write()
-        .await
-        .insert(path.to_owned(), index.clone());
-    Ok(index)
-}
-
-async fn serve_segment(
-    segment: Segment,
-    range: Option<&str>,
-    head: bool,
-) -> AppResult<Response<Body>> {
-    let (path, base_offset, full_length, mime) = match segment {
-        Segment::File(resource) => (
-            resource.local_path,
-            0,
-            resource.byte_size,
-            resource
-                .mime_type
-                .unwrap_or_else(|| "application/octet-stream".into()),
-        ),
-        Segment::Nsp(entry) => (
-            entry.path.to_string_lossy().into_owned(),
-            entry.offset,
-            entry.length,
-            entry.mime,
-        ),
-        Segment::Memory(bytes, mime) => {
-            let length = bytes.len();
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, mime)
-                .header(header::CONTENT_LENGTH, length)
-                .header(header::CACHE_CONTROL, "no-store")
-                .header("X-Content-Type-Options", "nosniff")
-                .header("Content-Security-Policy", offline_csp())
-                .body(if head {
-                    Body::empty()
-                } else {
-                    Body::from(bytes)
-                })
-                .map_err(|error| AppError::Internal(error.to_string()));
-        }
-        // Sealed segments never reach the plain file path: `handle` routes
-        // them to `serve_sealed` first, so raw ciphertext can never be served.
-        Segment::Sealed { .. } => {
-            return Err(AppError::Internal(
-                "sealed segment reached plain serving".into(),
-            ));
+        Ok(Err(error)) => return nsp_container_error_response(sealed, error),
+        Err(error) => {
+            return plain(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &AppError::Internal(error.to_string()).to_string(),
+            );
         }
     };
-    if full_length == 0 {
-        return Response::builder()
-            .status(StatusCode::OK)
+    let (start, end, partial) = match parse_range(range, meta.length) {
+        Ok(parsed) => parsed,
+        Err(_) => return range_not_satisfiable(sealed, meta.length),
+    };
+    let response_len = if meta.length == 0 { 0 } else { end - start + 1 };
+    let mime = if meta.mime.is_empty() {
+        "application/octet-stream".to_owned()
+    } else {
+        meta.mime
+    };
+    let mut builder = apply_headers(
+        Response::builder()
+            .status(if partial {
+                StatusCode::PARTIAL_CONTENT
+            } else {
+                StatusCode::OK
+            })
             .header(header::CONTENT_TYPE, mime)
-            .header(header::CONTENT_LENGTH, 0)
-            .header("Content-Security-Policy", offline_csp())
-            .header("X-Content-Type-Options", "nosniff")
-            .body(Body::empty())
-            .map_err(|error| AppError::Internal(error.to_string()));
-    }
-    let mut file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|error| AppError::Storage(error.to_string()))?;
-    let (start, end, partial) = parse_range(range, full_length)?;
-    let length = end - start + 1;
-    file.seek(std::io::SeekFrom::Start(base_offset + start))
-        .await
-        .map_err(|error| AppError::Storage(error.to_string()))?;
-    let mut builder = Response::builder()
-        .status(if partial {
-            StatusCode::PARTIAL_CONTENT
-        } else {
-            StatusCode::OK
-        })
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::CONTENT_LENGTH, length)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CACHE_CONTROL, "no-store")
-        .header("X-Content-Type-Options", "nosniff")
-        .header("Content-Security-Policy", offline_csp());
+            .header(header::CONTENT_LENGTH, response_len)
+            .header(header::ACCEPT_RANGES, "bytes"),
+        sealed,
+    );
     if partial {
         builder = builder.header(
             header::CONTENT_RANGE,
-            format!("bytes {start}-{end}/{full_length}"),
+            format!("bytes {start}-{end}/{}", meta.length),
         );
     }
-    let body = if head {
-        Body::empty()
-    } else {
-        Body::from_stream(ReaderStream::new(file.take(length)))
-    };
-    builder
-        .body(body)
-        .map_err(|error| AppError::Internal(error.to_string()))
-}
-
-/// Serve one sealed resource: decrypt-on-read, in RAM, never via temp files.
-/// A chunked envelope streams tag-verified chunks straight into the response
-/// body, so a Range into a gigabyte video costs one or two chunks; a small
-/// envelope (the items snapshot) opens whole under its ~32 MiB ceiling.
-async fn serve_sealed(
-    segment: Segment,
-    range: Option<&str>,
-    head: bool,
-) -> AppResult<Response<Body>> {
-    let Segment::Sealed {
-        local_path,
-        package_id,
-        url,
-        key,
-        mime,
-    } = segment
-    else {
-        return Err(AppError::Internal(
-            "plain segment reached sealed serving".into(),
-        ));
-    };
-    let path = Path::new(&local_path);
-    let mut probe = tokio::fs::File::open(path)
-        .await
-        .map_err(|error| AppError::Storage(error.to_string()))?;
-    let mut magic = [0_u8; sealed::SEALED_MAGIC.len()];
-    probe
-        .read_exact(&mut magic)
-        .await
-        .map_err(|_| AppError::SealedUnlock)?;
-    let resource_key = sealed::resource_key(&key, &package_id, &url)?;
-    if magic == *sealed::SEALED_MAGIC {
-        serve_sealed_chunked(path, &url, &resource_key, mime, range, head).await
-    } else {
-        serve_sealed_small(path, &url, &resource_key, mime, range, head).await
-    }
-}
-
-async fn serve_sealed_small(
-    path: &Path,
-    url: &str,
-    resource_key: &[u8; sealed::KEY_BYTES],
-    mime: String,
-    range: Option<&str>,
-    head: bool,
-) -> AppResult<Response<Body>> {
-    let on_disk = tokio::fs::metadata(path)
-        .await
-        .map_err(|error| AppError::Storage(error.to_string()))?
-        .len();
-    if on_disk > sealed::MAX_SMALL_BLOB_BYTES {
-        return Err(AppError::InvalidPackage(
-            "sealed snapshot exceeds the offline ceiling".into(),
-        ));
-    }
-    let blob = tokio::fs::read(path)
-        .await
-        .map_err(|error| AppError::Storage(error.to_string()))?;
-    let plaintext = sealed::open_small(resource_key, url, &blob)?;
-    let plain_len = plaintext.len() as u64;
-    let (start, end, partial) = parse_range(range, plain_len)?;
-    let body = plaintext[start as usize..=end as usize].to_vec();
-    sealed_response(
-        &mime,
-        plain_len,
-        start,
-        end,
-        partial,
-        head,
-        Body::from(body),
-    )
-}
-
-async fn serve_sealed_chunked(
-    path: &Path,
-    url: &str,
-    resource_key: &[u8; sealed::KEY_BYTES],
-    mime: String,
-    range: Option<&str>,
-    head: bool,
-) -> AppResult<Response<Body>> {
-    let header_bytes = tokio::fs::read(path)
-        .await
-        .map_err(|error| AppError::Storage(error.to_string()))?;
-    let header = sealed::parse_chunked_header(&header_bytes)?;
-    let on_disk = header_bytes.len() as u64;
-    if on_disk != sealed::promised_ciphertext_len(&header)? {
-        return Err(AppError::SealedUnlock);
-    }
-    let (start, end, partial) = parse_range(range, header.plain_len)?;
     if head {
-        return sealed_response(
-            &mime,
-            header.plain_len,
-            start,
-            end,
-            partial,
-            true,
-            Body::empty(),
-        );
+        return builder.body(Body::empty()).expect("valid response");
     }
-    if header.plain_len == 0 {
-        return sealed_response(&mime, 0, 0, 0, false, false, Body::empty());
+    if response_len == 0 {
+        // Authenticate an empty sealed blob's tag even though the body is
+        // empty; a corrupt tag must not masquerade as a successful 200.
+        if sealed {
+            let r = session.reader.clone();
+            let u = meta.url;
+            let result = tokio::task::spawn_blocking(move || {
+                let mut guard = r
+                    .lock()
+                    .map_err(|_| AppError::Internal("NSP2 reader lock poisoned".into()))?;
+                guard.read_range(&u, 0, 0).map_err(nsp2_app_error)
+            })
+            .await;
+            if let Ok(Err(error)) = result {
+                return nsp_container_error_response(sealed, error);
+            }
+        }
+        return builder.body(Body::empty()).expect("valid response");
     }
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(|error| AppError::Storage(error.to_string()))?;
-    let stream = sealed_chunk_stream(file, url.to_owned(), *resource_key, header, start, end);
-    sealed_response(
-        &mime,
-        header.plain_len,
-        start,
-        end,
-        partial,
-        false,
-        Body::from_stream(stream),
-    )
-}
-
-fn sealed_response(
-    mime: &str,
-    plain_len: u64,
-    start: u64,
-    end: u64,
-    partial: bool,
-    head: bool,
-    body: Body,
-) -> AppResult<Response<Body>> {
-    let length = if plain_len == 0 { 0 } else { end - start + 1 };
-    let mut builder = Response::builder()
-        .status(if partial {
-            StatusCode::PARTIAL_CONTENT
-        } else {
-            StatusCode::OK
+    if meta.compression != "none" {
+        let r = session.reader.clone();
+        let u = meta.url;
+        let total = meta.length;
+        let result = tokio::task::spawn_blocking(move || {
+            let mut guard = r
+                .lock()
+                .map_err(|_| AppError::Internal("NSP2 reader lock poisoned".into()))?;
+            guard.read_range(&u, 0, total).map_err(nsp2_app_error)
         })
-        .header(header::CONTENT_TYPE, mime.to_owned())
-        .header(header::CONTENT_LENGTH, length)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CACHE_CONTROL, "no-store")
-        .header("X-Content-Type-Options", "nosniff")
-        .header("Content-Security-Policy", offline_csp());
-    if partial {
-        builder = builder.header(
-            header::CONTENT_RANGE,
-            format!("bytes {start}-{end}/{plain_len}"),
-        );
+        .await;
+        return match result {
+            Ok(Ok(bytes)) => builder
+                .body(Body::from(bytes[start as usize..=end as usize].to_vec()))
+                .expect("valid response"),
+            Ok(Err(error)) => nsp_container_error_response(sealed, error),
+            Err(error) => plain(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &AppError::Internal(error.to_string()).to_string(),
+            ),
+        };
     }
-    builder
-        .body(if head { Body::empty() } else { body })
-        .map_err(|error| AppError::Internal(error.to_string()))
-}
-
-struct SealedStreamState {
-    file: tokio::fs::File,
-    header: sealed::ChunkHeader,
-    key: [u8; sealed::KEY_BYTES],
-    url: String,
-    index: u32,
-    position: u64,
-    start: u64,
-    wanted_end: u64,
-}
-
-/// Stream tag-verified plaintext chunks of `[start, end]` from a sealed file.
-/// One chunk in flight at a time; a tag failure aborts the body mid-stream,
-/// and the short Content-Length tells the client the bytes are incomplete.
-fn sealed_chunk_stream(
-    file: tokio::fs::File,
-    url: String,
-    key: [u8; sealed::KEY_BYTES],
-    header: sealed::ChunkHeader,
-    start: u64,
-    end: u64,
-) -> impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> {
-    use futures_util::stream::unfold;
-    let chunk_size = u64::from(header.chunk_size);
-    unfold(
-        Some(SealedStreamState {
-            file,
-            header,
-            key,
-            url,
-            index: u32::try_from(start / chunk_size).unwrap_or(u32::MAX),
-            position: start / chunk_size * chunk_size,
-            start,
-            wanted_end: end + 1,
-        }),
-        |state| async move {
-            let mut current = state?;
-            if current.index == u32::MAX {
-                return Some((
-                    Err(std::io::Error::other("sealed range starts past the end")),
-                    None,
-                ));
+    let body_stream = stream::unfold(
+        (session.reader.clone(), meta.url, start, response_len),
+        |(reader, url, offset, remaining)| async move {
+            if remaining == 0 {
+                return None;
             }
-            match next_sealed_piece(&mut current).await {
-                Ok(None) => None,
-                Ok(Some(piece)) => Some((Ok(piece), Some(current))),
-                Err(error) => Some((Err(std::io::Error::other(error.to_string())), None)),
-            }
+            let count = remaining.min(NSP2_RANGE_CHUNK);
+            let r = reader.clone();
+            let u = url.clone();
+            let item = tokio::task::spawn_blocking(move || {
+                let mut guard = r
+                    .lock()
+                    .map_err(|_| std::io::Error::other("NSP2 reader lock poisoned"))?;
+                guard
+                    .read_range(&u, offset, count)
+                    .map(Bytes::from)
+                    .map_err(|error| std::io::Error::other(error.to_string()))
+            })
+            .await
+            .unwrap_or_else(|error| Err(std::io::Error::other(error.to_string())));
+            let next = (reader, url, offset + count, remaining - count);
+            Some((item, next))
         },
-    )
+    );
+    builder
+        .body(Body::from_stream(body_stream))
+        .expect("valid response")
 }
 
-async fn next_sealed_piece(state: &mut SealedStreamState) -> AppResult<Option<Vec<u8>>> {
-    if state.position >= state.wanted_end {
-        return Ok(None);
+fn nsp_container_error_response(sealed: bool, error: AppError) -> Response<Body> {
+    match error {
+        AppError::WrongPassphrase | AppError::SealedUnlock => {
+            let mut response = plain(StatusCode::FORBIDDEN, "Cannot open this sealed resource");
+            if sealed {
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static(NO_STORE),
+                );
+                response
+                    .headers_mut()
+                    .insert(header::PRAGMA, header::HeaderValue::from_static("no-cache"));
+            }
+            response
+        }
+        AppError::InvalidPackage(message) if message.starts_with("resource not found") => {
+            plain(StatusCode::NOT_FOUND, &message)
+        }
+        other => plain(StatusCode::INTERNAL_SERVER_ERROR, &other.to_string()),
     }
-    let chunk_size = u64::from(state.header.chunk_size);
-    let is_last = (u64::from(state.index) + 1) * chunk_size >= state.header.plain_len;
-    let chunk_plain = if is_last {
-        state.header.plain_len - u64::from(state.index) * chunk_size
+}
+
+fn range_not_satisfiable(sealed: bool, length: u64) -> Response<Body> {
+    apply_headers(
+        Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(header::CONTENT_RANGE, format!("bytes */{length}")),
+        sealed,
+    )
+    .body(Body::from("Range is not satisfiable"))
+    .expect("valid response")
+}
+
+fn apply_headers(
+    builder: axum::http::response::Builder,
+    sealed: bool,
+) -> axum::http::response::Builder {
+    // Sealed sessions must never allow a cache to retain plaintext. The
+    // same headers are harmless for unsealed local packages.
+    let builder = builder
+        .header(header::CACHE_CONTROL, NO_STORE)
+        .header("X-Content-Type-Options", "nosniff");
+    if sealed {
+        builder.header(header::PRAGMA, "no-cache")
     } else {
-        chunk_size
-    };
-    state
-        .file
-        .seek(std::io::SeekFrom::Start(
-            sealed::CHUNKED_HEADER_SIZE as u64
-                + u64::from(state.index) * (chunk_size + sealed::TAG_BYTES as u64),
-        ))
-        .await
-        .map_err(|_| AppError::SealedUnlock)?;
-    let mut stored = vec![0_u8; (chunk_plain + sealed::TAG_BYTES as u64) as usize];
-    state
-        .file
-        .read_exact(&mut stored)
-        .await
-        .map_err(|_| AppError::SealedUnlock)?;
-    let plaintext =
-        sealed::open_stored_chunk(&state.key, &state.url, &state.header, state.index, &stored)?;
-    let trim = state.start.saturating_sub(state.position) as usize;
-    let keep = (state.wanted_end - state.position.max(state.start)) as usize;
-    let piece = plaintext[trim..trim + keep.min(plaintext.len() - trim)].to_vec();
-    state.position += chunk_plain;
-    state.index = state.index.checked_add(1).ok_or(AppError::SealedUnlock)?;
-    Ok(Some(piece))
+        builder
+    }
+}
+
+fn session_token(headers: &axum::http::HeaderMap) -> Option<String> {
+    let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
+    cookie_header.split(';').find_map(|part| {
+        let (name, value) = part.trim().split_once('=')?;
+        (name == SESSION_COOKIE).then(|| value.to_owned())
+    })
+}
+
+fn nsp2_app_error(error: NspError) -> AppError {
+    match error {
+        NspError::WrongPassphrase | NspError::AuthFailed => AppError::SealedUnlock,
+        other => AppError::InvalidPackage(other.to_string()),
+    }
 }
 
 fn parse_range(range: Option<&str>, length: u64) -> AppResult<(u64, u64, bool)> {
@@ -877,6 +644,9 @@ fn parse_range(range: Option<&str>, length: u64) -> AppResult<(u64, u64, bool)> 
         let suffix = end
             .parse::<u64>()
             .map_err(|_| AppError::RangeNotSatisfiable)?;
+        if suffix == 0 {
+            return Err(AppError::RangeNotSatisfiable);
+        }
         let suffix = suffix.min(length);
         (length - suffix, length - 1)
     } else {
@@ -888,11 +658,13 @@ fn parse_range(range: Option<&str>, length: u64) -> AppResult<(u64, u64, bool)> 
         } else {
             end.parse::<u64>()
                 .map_err(|_| AppError::RangeNotSatisfiable)?
-                .min(length - 1)
         };
         (start, end)
     };
-    if start >= length || start > end {
+    // A range that names a byte past EOF is rejected with 416; unlike
+    // browsers' advisory clamping, an explicit out-of-bounds request must not
+    // silently turn into a shorter 206.
+    if start >= length || end >= length || start > end {
         return Err(AppError::RangeNotSatisfiable);
     }
     Ok((start, end, true))
@@ -908,6 +680,9 @@ fn plain(status: StatusCode, message: &str) -> Response<Body> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, NO_STORE)
+        .header(header::PRAGMA, "no-cache")
+        .header("X-Content-Type-Options", "nosniff")
         .header("Content-Security-Policy", offline_csp())
         .body(Body::from(message.to_owned()))
         .expect("static response is valid")
@@ -919,16 +694,10 @@ fn offline_csp() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::sync::Arc;
+    use crate::nsp2::NspReader;
 
-    use tokio::sync::RwLock;
-
-    use super::{
-        OfflineSession, Runtime, SealedSessionKey, Segment, parse_range, resolve_resource,
-        serve_sealed,
-    };
-    use crate::library::{Library, PackageReplacement, ResourceRecord};
+    use super::{NO_STORE, OfflineAccess, OfflineGateway, SESSION_COOKIE, parse_range};
+    use crate::error::AppError;
 
     #[test]
     fn parses_media_ranges() {
@@ -942,606 +711,546 @@ mod tests {
     }
 
     #[test]
-    fn skips_missing_resource_and_uses_next_package() {
-        let directory = tempfile::tempdir().unwrap();
-        let library = Arc::new(Library::open(directory.path()).unwrap());
-        let missing = directory.path().join("missing.bin");
-        let available = directory.path().join("available.bin");
-        std::fs::write(&available, b"media").unwrap();
-        for (package_id, path) in [("missing", &missing), ("available", &available)] {
-            let resources = [ResourceRecord {
-                resource_url: "/media/file".into(),
-                resource_type: "file".into(),
-                local_path: path.to_str().unwrap().into(),
-                mime_type: Some("audio/mpeg".into()),
-                byte_size: 5,
-                sha256: package_id.into(),
-            }];
-            library
-                .replace_package(&PackageReplacement {
-                    node_origin: "https://node.example",
-                    module_id: "media",
-                    module_title: "Media",
-                    module_root_url: "/media",
-                    package_id,
-                    package_title: package_id,
-                    root_url: "/media",
-                    saved_at: "1",
-                    byte_size: 5,
-                    resources: &resources,
-                })
-                .unwrap();
-        }
-        let runtime = Runtime {
-            data_dir: directory.path().to_owned(),
-            library,
-            session: RwLock::new(None),
-            nsp_cache: RwLock::new(HashMap::new()),
-        };
-        let session = OfflineSession {
-            token: "token".into(),
-            node_origin: "https://node.example".into(),
-            package_ids: vec!["missing".into(), "available".into()],
-            sealed_package_ids: Vec::new(),
-            sealed_keys: Vec::new(),
-            sealed_expires_at: None,
-        };
+    fn rejects_out_of_bounds_ranges() {
+        assert!(parse_range(Some("bytes=100-200"), 100).is_err());
+        assert!(parse_range(Some("bytes=99-100"), 100).is_err());
+        assert!(parse_range(Some("bytes=-0"), 100).is_err());
+        assert_eq!((50, 99, true), parse_range(Some("bytes=50-"), 100).unwrap());
+    }
 
-        let segment =
-            tauri::async_runtime::block_on(resolve_resource(&runtime, &session, "/media/file"))
-                .unwrap()
+    fn fixture_path(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/nsp2")
+            .join(name)
+    }
+
+    fn vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../tests/fixtures/nsp2/nsp2_vectors.json")).unwrap()
+    }
+
+    struct FixtureServer {
+        _directory: tempfile::TempDir,
+        gateway: OfflineGateway,
+        container_id: String,
+    }
+
+    async fn start_fixture_server(name: &str) -> FixtureServer {
+        let directory = tempfile::tempdir().unwrap();
+        let record =
+            crate::nsp_store::register_nsp(directory.path(), &fixture_path(name), None, None)
                 .unwrap();
-        match segment {
-            Segment::File(resource) => assert_eq!(resource.local_path, available.to_str().unwrap()),
-            _ => panic!("expected direct file resource"),
+        let gateway = OfflineGateway::start(directory.path()).await.unwrap();
+        FixtureServer {
+            _directory: directory,
+            gateway,
+            container_id: record.container_id,
         }
     }
 
-    fn decode_hex(even_hex: &str) -> Vec<u8> {
-        (0..even_hex.len())
-            .step_by(2)
-            .map(|index| u8::from_str_radix(&even_hex[index..index + 2], 16).unwrap())
-            .collect()
+    fn http_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
     }
 
-    /// End to end on node-generated vectors: ciphertext files on disk resolve
-    /// through the library, decrypt per request under the session key, and
-    /// serve byte-exact plaintext with correct 200/206 semantics.
-    #[tokio::test]
-    async fn serves_sealed_snapshot_and_chunked_ranges() {
-        use sha2::{Digest, Sha256};
+    async fn get(
+        client: &reqwest::Client,
+        access: &OfflineAccess,
+        url: &str,
+        range: Option<&str>,
+    ) -> reqwest::Response {
+        let mut request = client
+            .get(format!("{}{}", access.origin, url))
+            .header("cookie", format!("{}={}", SESSION_COOKIE, access.token));
+        if let Some(range) = range {
+            request = request.header("range", range);
+        }
+        request.send().await.unwrap()
+    }
 
-        let vectors: serde_json::Value =
-            serde_json::from_str(include_str!("sealed/vectors.json")).unwrap();
-        let package_id = vectors.get("package_id").unwrap().as_str().unwrap();
-        let wrap = vectors.get("wrap").unwrap();
-        let sealing = crate::sealed::parse_sealing(wrap.get("fragment").unwrap()).unwrap();
-        let key = crate::sealed::unwrap_package_dek(
-            &sealing,
-            wrap.get("passphrase").unwrap().as_str().unwrap(),
-            package_id,
-        )
-        .unwrap();
-
-        let directory = tempfile::tempdir().unwrap();
-        let small = vectors.get("small").unwrap();
-        let chunk = vectors.get("chunk").unwrap();
-        let small_url = small.get("url").unwrap().as_str().unwrap();
-        let chunk_url = chunk.get("url").unwrap().as_str().unwrap();
-        let small_blob = decode_hex(small.get("blob_hex").unwrap().as_str().unwrap());
-        let chunk_blob = decode_hex(chunk.get("blob_hex").unwrap().as_str().unwrap());
-        let small_path = directory.path().join("items.sealed");
-        let chunk_path = directory.path().join("media.sealed");
-        std::fs::write(&small_path, &small_blob).unwrap();
-        std::fs::write(&chunk_path, &chunk_blob).unwrap();
-        let record = |url: &str, path: &std::path::Path, bytes: &[u8], mime: &str| ResourceRecord {
-            resource_url: url.into(),
-            resource_type: "sealed".into(),
-            local_path: path.to_str().unwrap().into(),
-            mime_type: Some(mime.into()),
-            byte_size: bytes.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(bytes)),
-        };
-        let library = Arc::new(Library::open(directory.path()).unwrap());
-        library
-            .replace_package(&PackageReplacement {
-                node_origin: "https://node.example",
-                module_id: "vault",
-                module_title: "Vault",
-                module_root_url: small_url,
-                package_id,
-                package_title: "Vault (sealed)",
-                root_url: small_url,
-                saved_at: "1",
-                byte_size: (small_blob.len() + chunk_blob.len()) as u64,
-                resources: &[
-                    record(small_url, &small_path, &small_blob, "application/json"),
-                    record(chunk_url, &chunk_path, &chunk_blob, "video/mp4"),
-                ],
-            })
-            .unwrap();
-
-        let runtime = Runtime {
-            data_dir: directory.path().to_owned(),
-            library,
-            session: RwLock::new(None),
-            nsp_cache: RwLock::new(HashMap::new()),
-        };
-        let session = OfflineSession {
-            token: "token".into(),
-            node_origin: "https://node.example".into(),
-            package_ids: vec![package_id.into()],
-            sealed_package_ids: vec![package_id.into()],
-            sealed_keys: vec![SealedSessionKey {
-                package_id: package_id.into(),
-                key,
-            }],
-            sealed_expires_at: None,
-        };
-
-        // The snapshot opens whole and serves as JSON with a 200.
-        let segment = resolve_resource(&runtime, &session, small_url)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(segment, Segment::Sealed { .. }));
-        let response = serve_sealed(segment, None, false).await.unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(
-            body.to_vec(),
-            decode_hex(small.get("plaintext_hex").unwrap().as_str().unwrap())
-        );
-
-        // A media range serves 206 with an exact Content-Range and byte-exact
-        // plaintext, decrypted from the covered chunks only.
-        let segment = resolve_resource(&runtime, &session, chunk_url)
-            .await
-            .unwrap()
-            .unwrap();
-        let response = serve_sealed(segment, Some("bytes=4000-6999"), false)
-            .await
-            .unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::PARTIAL_CONTENT);
-        let plain_len = chunk.get("plain_len").unwrap().as_u64().unwrap();
+    fn assert_sealed_headers(response: &reqwest::Response) {
         assert_eq!(
             response
                 .headers()
-                .get(axum::http::header::CONTENT_RANGE)
-                .unwrap(),
-            &format!("bytes 4000-6999/{plain_len}")
-        );
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(
-            body.to_vec(),
-            decode_hex(chunk.get("range_hex").unwrap().as_str().unwrap())
-        );
-
-        // A bit flip on disk aborts the streamed body mid-flight: the serve
-        // call itself is lazy, so the tag failure surfaces as a body error
-        // and the client sees a short Content-Length, never short bytes.
-        let mut tampered = chunk_blob.clone();
-        tampered[100] ^= 1;
-        std::fs::write(&chunk_path, &tampered).unwrap();
-        let segment = resolve_resource(&runtime, &session, chunk_url)
-            .await
-            .unwrap()
-            .unwrap();
-        let response = serve_sealed(segment, None, false).await.unwrap();
-        assert!(
-            axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .is_err()
-        );
-
-        // The small envelope opens eagerly, so its tamper fails at serve.
-        let mut tampered_small = small_blob.clone();
-        tampered_small[20] ^= 1;
-        std::fs::write(&small_path, &tampered_small).unwrap();
-        let segment = resolve_resource(&runtime, &session, small_url)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            serve_sealed(segment, None, false).await,
-            Err(crate::error::AppError::SealedUnlock)
-        ));
-    }
-
-    /// The full HTTP path: a stored manifest plus ciphertext objects activate
-    /// with the passphrase and answer gateway requests — 200 JSON for the
-    /// snapshot, 206 bytes for a media range, 403 for a wrong phrase.
-    #[tokio::test]
-    async fn sealed_package_serves_over_http() {
-        use axum::body::Body;
-        use axum::extract::State;
-        use axum::http::{Method, Request};
-
-        let vectors: serde_json::Value =
-            serde_json::from_str(include_str!("sealed/vectors.json")).unwrap();
-        let package_id = vectors.get("package_id").unwrap().as_str().unwrap();
-        let wrap = vectors.get("wrap").unwrap();
-        let passphrase = wrap.get("passphrase").unwrap().as_str().unwrap();
-        let small = vectors.get("small").unwrap();
-        let chunk = vectors.get("chunk").unwrap();
-        let small_url = small.get("url").unwrap().as_str().unwrap();
-        let chunk_url = chunk.get("url").unwrap().as_str().unwrap();
-
-        let directory = tempfile::tempdir().unwrap();
-        let node_origin = "https://node.example";
-        // Objects exactly as the downloader stores them: content-addressed
-        // ciphertext plus the stored manifest with its `sealing` descriptor.
-        let store = |url: &str, blob: &[u8], mime: &str| {
-            use sha2::{Digest, Sha256};
-            let digest = format!("{:x}", Sha256::digest(blob));
-            let path = directory
-                .path()
-                .join("objects")
-                .join(&digest[..2])
-                .join(&digest);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, blob).unwrap();
-            ResourceRecord {
-                resource_url: url.into(),
-                resource_type: "sealed".into(),
-                local_path: path.to_str().unwrap().into(),
-                mime_type: Some(mime.into()),
-                byte_size: blob.len() as u64,
-                sha256: digest,
-            }
-        };
-        let small_blob = decode_hex(small.get("blob_hex").unwrap().as_str().unwrap());
-        let chunk_blob = decode_hex(chunk.get("blob_hex").unwrap().as_str().unwrap());
-        let library = Arc::new(Library::open(directory.path()).unwrap());
-        library
-            .replace_package(&PackageReplacement {
-                node_origin,
-                module_id: "vault",
-                module_title: "Vault",
-                module_root_url: small_url,
-                package_id,
-                package_title: "Vault (sealed)",
-                root_url: small_url,
-                saved_at: "1",
-                byte_size: (small_blob.len() + chunk_blob.len()) as u64,
-                resources: &[
-                    store(small_url, &small_blob, "application/json"),
-                    store(chunk_url, &chunk_blob, "video/mp4"),
-                ],
-            })
-            .unwrap();
-        let manifest_dir =
-            crate::downloads::package_directory(directory.path(), node_origin, package_id);
-        std::fs::create_dir_all(&manifest_dir).unwrap();
-        std::fs::write(
-            manifest_dir.join("manifest.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "schema_version": 1,
-                "package_id": package_id,
-                "package_title": "Vault (sealed)",
-                "module": {"id": "vault", "title": "Vault", "root_url": small_url},
-                "root_url": small_url,
-                "resources": [
-                    {"url": small_url, "type": "sealed", "mime": "application/json"},
-                    {"url": chunk_url, "type": "sealed", "mime": "video/mp4"},
-                ],
-                "sealing": wrap.get("fragment").unwrap(),
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let gateway = super::OfflineGateway::start(library, directory.path())
-            .await
-            .unwrap();
-        // A wrong phrase never activates: one indistinguishable error.
-        assert!(matches!(
-            gateway
-                .activate_sealed(node_origin.into(), package_id.into(), "wrong phrase".into(),)
-                .await,
-            Err(crate::error::AppError::SealedUnlock)
-        ));
-        let access = gateway
-            .activate_sealed(node_origin.into(), package_id.into(), passphrase.to_owned())
-            .await
-            .unwrap();
-        let get = |url: &str, range: Option<&str>| {
-            let mut builder = Request::builder()
-                .method(Method::GET)
-                .uri(format!("{}{}", access.origin, url))
-                .header(
-                    axum::http::header::COOKIE,
-                    format!("{}={}", super::SESSION_COOKIE, access.token),
-                );
-            if let Some(range) = range {
-                builder = builder.header(axum::http::header::RANGE, range);
-            }
-            builder.body(Body::empty()).unwrap()
-        };
-        let state = gateway.runtime.clone();
-
-        let response = super::handle(State(state.clone()), get(small_url, None)).await;
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(
-            body.to_vec(),
-            decode_hex(small.get("plaintext_hex").unwrap().as_str().unwrap())
-        );
-
-        let response =
-            super::handle(State(state.clone()), get(chunk_url, Some("bytes=0-99"))).await;
-        assert_eq!(response.status(), axum::http::StatusCode::PARTIAL_CONTENT);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let sealing = crate::sealed::parse_sealing(wrap.get("fragment").unwrap()).unwrap();
-        let dek = crate::sealed::unwrap_package_dek(&sealing, passphrase, package_id).unwrap();
-        let resource_key = crate::sealed::resource_key(&dek, package_id, chunk_url).unwrap();
-        let expected =
-            crate::sealed::open_chunked_range(&resource_key, chunk_url, &chunk_blob, 0, 100)
-                .unwrap();
-        assert_eq!(body.to_vec(), expected);
-    }
-
-    /// Idle expiry and the manual lock both refuse sealed URLs with 403 —
-    /// and, critically, never fall back to serving the stored ciphertext.
-    #[tokio::test]
-    async fn sealed_idle_lock_and_manual_lock_refuse() {
-        use axum::body::Body;
-        use axum::extract::State;
-        use axum::http::{Method, Request};
-
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("sealed/vectors.json")).unwrap();
-        let package_id = fixture.get("package_id").unwrap().as_str().unwrap();
-        let wrap = fixture.get("wrap").unwrap();
-        let passphrase = wrap.get("passphrase").unwrap().as_str().unwrap();
-        let small = fixture.get("small").unwrap();
-        let small_url = small.get("url").unwrap().as_str().unwrap();
-        let small_blob = decode_hex(small.get("blob_hex").unwrap().as_str().unwrap());
-
-        let directory = tempfile::tempdir().unwrap();
-        let node_origin = "https://node.example";
-        let object = directory.path().join("items.sealed");
-        std::fs::write(&object, &small_blob).unwrap();
-        let library = Arc::new(Library::open(directory.path()).unwrap());
-        library
-            .replace_package(&PackageReplacement {
-                node_origin,
-                module_id: "vault",
-                module_title: "Vault",
-                module_root_url: small_url,
-                package_id,
-                package_title: "Vault (sealed)",
-                root_url: small_url,
-                saved_at: "1",
-                byte_size: small_blob.len() as u64,
-                resources: &[ResourceRecord {
-                    resource_url: small_url.into(),
-                    resource_type: "sealed".into(),
-                    local_path: object.to_str().unwrap().into(),
-                    mime_type: Some("application/json".into()),
-                    byte_size: small_blob.len() as u64,
-                    sha256: "aa".repeat(32),
-                }],
-            })
-            .unwrap();
-        let manifest_dir =
-            crate::downloads::package_directory(directory.path(), node_origin, package_id);
-        std::fs::create_dir_all(&manifest_dir).unwrap();
-        std::fs::write(
-            manifest_dir.join("manifest.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "schema_version": 1,
-                "package_id": package_id,
-                "package_title": "Vault (sealed)",
-                "module": {"id": "vault", "title": "Vault", "root_url": small_url},
-                "root_url": small_url,
-                "resources": [
-                    {"url": small_url, "type": "sealed", "mime": "application/json"},
-                ],
-                "sealing": wrap.get("fragment").unwrap(),
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let gateway = super::OfflineGateway::start(library, directory.path())
-            .await
-            .unwrap();
-        let access = gateway
-            .activate_sealed(node_origin.into(), package_id.into(), passphrase.to_owned())
-            .await
-            .unwrap();
-        let state = gateway.runtime.clone();
-        let get = || {
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("{}{}", access.origin, small_url))
-                .header(
-                    axum::http::header::COOKIE,
-                    format!("{}={}", super::SESSION_COOKIE, access.token),
-                )
-                .body(Body::empty())
+                .get("cache-control")
                 .unwrap()
-        };
-        let response = super::handle(State(state.clone()), get()).await;
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-
-        // Fifteen silent minutes pass: the next request finds no keys.
-        gateway
-            .runtime
-            .session
-            .write()
-            .await
-            .as_mut()
-            .unwrap()
-            .sealed_expires_at =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
-        let response = super::handle(State(state.clone()), get()).await;
-        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
-
-        // Re-unlock, then lock by hand: same refusal, same 403, no ciphertext.
-        let access = gateway
-            .activate_sealed(node_origin.into(), package_id.into(), passphrase.to_owned())
-            .await
-            .unwrap();
-        let state = gateway.runtime.clone();
-        gateway.lock_sealed().await;
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri(format!("{}{}", access.origin, small_url))
-            .header(
-                axum::http::header::COOKIE,
-                format!("{}={}", super::SESSION_COOKIE, access.token),
-            )
-            .body(Body::empty())
-            .unwrap();
-        let response = super::handle(State(state.clone()), request).await;
-        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+                .to_str()
+                .unwrap(),
+            NO_STORE,
+            "sealed responses must never be cached"
+        );
+        assert_eq!(
+            response.headers().get("pragma").unwrap().to_str().unwrap(),
+            "no-cache"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-content-type-options")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "nosniff"
+        );
     }
 
-    /// The disk canary from the sealed spec §7: every sealed byte on this box
-    /// carries a known marker in its plaintext. After storing, activating and
-    /// serving the package — snapshot, full media, ranged media — no file
-    /// under the data dir (objects, manifests, sqlite, WAL included) may
-    /// contain the marker. Ciphertext rests here; plaintext never does.
     #[tokio::test]
-    async fn sealed_plaintext_never_touches_disk() {
-        use axum::body::Body;
-        use axum::extract::State;
-        use axum::http::{Method, Request};
-
-        fn hex_to_bytes(even_hex: &str) -> Vec<u8> {
-            (0..even_hex.len())
-                .step_by(2)
-                .map(|index| u8::from_str_radix(&even_hex[index..index + 2], 16).unwrap())
-                .collect()
-        }
-
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("sealed/canary.json")).unwrap();
-        let package_id = fixture.get("package_id").unwrap().as_str().unwrap();
-        let passphrase = fixture.get("passphrase").unwrap().as_str().unwrap();
-        let canary = fixture.get("canary").unwrap().as_str().unwrap().as_bytes();
-        let small = fixture.get("small").unwrap();
-        let chunk = fixture.get("chunk").unwrap();
-
-        let directory = tempfile::tempdir().unwrap();
-        let node_origin = "https://node.example";
-        let mut records = Vec::new();
-        for (entry, mime) in [(small, "application/json"), (chunk, "video/mp4")] {
-            use sha2::{Digest, Sha256};
-            let blob = hex_to_bytes(entry.get("blob_hex").unwrap().as_str().unwrap());
-            let digest = format!("{:x}", Sha256::digest(&blob));
-            let path = directory
-                .path()
-                .join("objects")
-                .join(&digest[..2])
-                .join(&digest);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, &blob).unwrap();
-            records.push(ResourceRecord {
-                resource_url: entry.get("url").unwrap().as_str().unwrap().into(),
-                resource_type: "sealed".into(),
-                local_path: path.to_str().unwrap().into(),
-                mime_type: Some(mime.into()),
-                byte_size: blob.len() as u64,
-                sha256: digest,
-            });
-        }
-        let library = Arc::new(Library::open(directory.path()).unwrap());
-        let small_url = small.get("url").unwrap().as_str().unwrap();
-        library
-            .replace_package(&PackageReplacement {
-                node_origin,
-                module_id: "vault",
-                module_title: "Vault",
-                module_root_url: small_url,
-                package_id,
-                package_title: "Vault (sealed)",
-                root_url: small_url,
-                saved_at: "1",
-                byte_size: records.iter().map(|record| record.byte_size).sum(),
-                resources: &records,
-            })
+    async fn container_gateway_serves_200_html_css_and_binary() {
+        let server = start_fixture_server("unsealed_sample.nsp").await;
+        let access = server
+            .gateway
+            .activate_unsealed(server.container_id.clone())
+            .await
             .unwrap();
-        let manifest_dir =
-            crate::downloads::package_directory(directory.path(), node_origin, package_id);
-        std::fs::create_dir_all(&manifest_dir).unwrap();
-        std::fs::write(
-            manifest_dir.join("manifest.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "schema_version": 1,
-                "package_id": package_id,
-                "package_title": "Vault (sealed)",
-                "module": {"id": "vault", "title": "Vault", "root_url": small_url},
-                "root_url": small_url,
-                "resources": records.iter().map(|record| serde_json::json!({
-                    "url": record.resource_url,
-                    "type": "sealed",
-                    "mime": record.mime_type,
-                })).collect::<Vec<_>>(),
-                "sealing": fixture.get("fragment").unwrap(),
-            }))
-            .unwrap(),
+        assert_eq!(access.url, format!("{}{}", access.origin, access.root_url));
+        // The golden nests its root_url under `package`; it must not fall back to `/`.
+        assert_eq!(access.root_url, "/fixture/dashboard?package_id=fixture_pkg");
+        let client = http_client();
+        let mut reader = NspReader::open(fixture_path("unsealed_sample.nsp"))
+            .unwrap()
+            .unlock(None)
+            .unwrap();
+
+        for url in [
+            "/fixture/index.html",
+            "/static/tailwind.css",
+            "/fixture/big.bin",
+        ] {
+            let expected = reader.read_blob(url).unwrap();
+            let expected_mime = reader.index.entry(url).unwrap().mime.clone();
+            let response = get(&client, &access, url, None).await;
+            assert_eq!(response.status(), reqwest::StatusCode::OK, "{url}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get("content-type")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                expected_mime,
+                "{url}"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-content-type-options")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "nosniff"
+            );
+            assert_eq!(
+                response.bytes().await.unwrap().as_ref(),
+                expected.as_slice()
+            );
+        }
+
+        // HTMX/fetch append `package_id`; an exact entry wins, otherwise the
+        // clean path is used without rewriting the stored canonical URL.
+        let html = reader.read_blob("/fixture/index.html").unwrap();
+        let response = get(
+            &client,
+            &access,
+            "/fixture/index.html?package_id=fixture-package",
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), html.as_slice());
+    }
+
+    #[tokio::test]
+    async fn container_gateway_serves_206_across_chunk_boundaries() {
+        let server = start_fixture_server("unsealed_sample.nsp").await;
+        let access = server
+            .gateway
+            .activate_unsealed(server.container_id.clone())
+            .await
+            .unwrap();
+        let client = http_client();
+        let mut reader = NspReader::open(fixture_path("unsealed_sample.nsp"))
+            .unwrap()
+            .unlock(None)
+            .unwrap();
+        let url = "/fixture/big.bin";
+        let raw_len = reader
+            .index
+            .blob(reader.index.entry(url).unwrap().blob_id)
+            .unwrap()
+            .raw_len;
+        assert!(raw_len > 131_100);
+        let (start, end) = (65_520_u64, 131_100_u64);
+        let expected = reader.read_range(url, start, end - start + 1).unwrap();
+
+        let response = get(&client, &access, url, Some(&format!("bytes={start}-{end}"))).await;
+        assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-range")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("bytes {start}-{end}/{raw_len}")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("content-length")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            (end - start + 1).to_string()
+        );
+        assert_eq!(
+            response.bytes().await.unwrap().as_ref(),
+            expected.as_slice()
+        );
+
+        // Open-ended and suffix ranges keep their RFC semantics.
+        let tail = reader.read_range(url, raw_len - 100, 100).unwrap();
+        let response = get(&client, &access, url, Some("bytes=-100")).await;
+        assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-range")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("bytes {}-{}/{raw_len}", raw_len - 100, raw_len - 1)
+        );
+        assert_eq!(response.bytes().await.unwrap().as_ref(), tail.as_slice());
+    }
+
+    #[tokio::test]
+    async fn container_gateway_rejects_out_of_bounds_range_with_416() {
+        let server = start_fixture_server("unsealed_sample.nsp").await;
+        let access = server
+            .gateway
+            .activate_unsealed(server.container_id.clone())
+            .await
+            .unwrap();
+        let client = http_client();
+        let reader = NspReader::open(fixture_path("unsealed_sample.nsp"))
+            .unwrap()
+            .unlock(None)
+            .unwrap();
+        let url = "/fixture/big.bin";
+        let raw_len = reader
+            .index
+            .blob(reader.index.entry(url).unwrap().blob_id)
+            .unwrap()
+            .raw_len;
+        let response = get(
+            &client,
+            &access,
+            url,
+            Some(&format!("bytes={}-{}", raw_len + 10, raw_len + 20)),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("content-range")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("bytes */{raw_len}")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-content-type-options")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "nosniff"
+        );
+    }
+
+    #[tokio::test]
+    async fn sealed_container_wrong_passphrase_lock_and_no_store_headers() {
+        let vectors = vectors();
+        let passphrase = vectors["passphrase"].as_str().unwrap();
+        let server = start_fixture_server("sealed_sample.nsp").await;
+        let client = http_client();
+
+        // A wrong phrase never creates a session, and the typed error is
+        // preserved across the blocking Argon2id boundary.
+        assert!(matches!(
+            server
+                .gateway
+                .activate_sealed(server.container_id.clone(), "wrong passphrase".to_owned())
+                .await,
+            Err(AppError::WrongPassphrase)
+        ));
+        assert!(!server.gateway.is_unlocked(&server.container_id).await);
+
+        let access = server
+            .gateway
+            .activate_sealed(server.container_id.clone(), passphrase.to_owned())
+            .await
+            .unwrap();
+        assert!(server.gateway.is_unlocked(&server.container_id).await);
+        let mut reader = NspReader::open(fixture_path("sealed_sample.nsp"))
+            .unwrap()
+            .unlock(Some(passphrase))
+            .unwrap();
+
+        let html_url = "/fixture/index.html";
+        let html = reader.read_blob(html_url).unwrap();
+        let response = get(&client, &access, html_url, None).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_sealed_headers(&response);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), html.as_slice());
+
+        let binary_url = "/fixture/big.bin";
+        let raw_len = reader
+            .index
+            .blob(reader.index.entry(binary_url).unwrap().blob_id)
+            .unwrap()
+            .raw_len;
+        let expected = reader.read_range(binary_url, 65_520, 65_600).unwrap();
+        let response = get(&client, &access, binary_url, Some("bytes=65520-131119")).await;
+        assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_sealed_headers(&response);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-range")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("bytes 65520-131119/{raw_len}")
+        );
+        assert_eq!(
+            response.bytes().await.unwrap().as_ref(),
+            expected.as_slice()
+        );
+
+        // 404 is also a sealed response: it must carry the same no-store set.
+        let response = get(&client, &access, "/not-in-container", None).await;
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        assert_sealed_headers(&response);
+
+        // 416 must include Content-Range and the sealed header set.
+        let response = get(
+            &client,
+            &access,
+            binary_url,
+            Some(&format!("bytes={}-", raw_len + 1)),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+        );
+        assert_sealed_headers(&response);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-range")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("bytes */{raw_len}")
+        );
+
+        // Explicit lock scatters the DEK + index; the old cookie is refused.
+        server.gateway.lock_session(&server.container_id).await;
+        assert!(!server.gateway.is_unlocked(&server.container_id).await);
+        let response = get(&client, &access, html_url, None).await;
+        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+        assert_sealed_headers(&response);
+    }
+
+    fn sha_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    /// The path a user takes with a saved sealed Vault: unlock, open the root
+    /// page, load the snapshot it fetches, then pull the media it points at with
+    /// a Range request. Every URL is taken from the data, never hardcoded, so a
+    /// root that is not in the container (the original bug) fails here.
+    #[tokio::test]
+    async fn sealed_vault_container_opens_root_page_items_and_media() {
+        let all = vectors();
+        let v = &all["vault"];
+        let passphrase = v["passphrase"].as_str().unwrap();
+        let server = start_fixture_server(v["file"].as_str().unwrap()).await;
+        let client = http_client();
+
+        let access = server
+            .gateway
+            .activate_sealed(server.container_id.clone(), passphrase.to_owned())
+            .await
+            .unwrap();
+        assert_eq!(access.root_url, v["root_url"].as_str().unwrap());
+        assert_eq!(access.url, format!("{}{}", access.origin, access.root_url));
+
+        // 1. The page the app navigates to.
+        let response = get(&client, &access, &access.root_url, None).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_sealed_headers(&response);
+        assert!(
+            response
+                .headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
+        let html = response.bytes().await.unwrap();
+        assert_eq!(sha_hex(&html), v["dashboard_sha256"].as_str().unwrap());
+
+        // 2. What that page links and fetches: the two static assets, then the
+        //    package-mode data URLs the dashboard builds with packageUrl().
+        for (url, digest) in v["static"].as_object().unwrap() {
+            let response = get(&client, &access, url, None).await;
+            assert_eq!(response.status(), reqwest::StatusCode::OK, "{url}");
+            assert_sealed_headers(&response);
+            let body = response.bytes().await.unwrap();
+            assert_eq!(sha_hex(&body), digest.as_str().unwrap(), "{url}");
+        }
+        for key in ["stats_url", "collections_url"] {
+            let response = get(&client, &access, v[key].as_str().unwrap(), None).await;
+            assert_eq!(response.status(), reqwest::StatusCode::OK, "{key}");
+            assert_sealed_headers(&response);
+            let body = response.bytes().await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+        }
+        let response = get(&client, &access, v["items_url"].as_str().unwrap(), None).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_sealed_headers(&response);
+        let body = response.bytes().await.unwrap();
+        assert_eq!(sha_hex(&body), v["items_sha256"].as_str().unwrap());
+        let cards: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        // A card only claims a file the container holds: the page asks for a
+        // picture exactly when `has_image` is set.
+        let claimed: Vec<i64> = cards
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|card| card["has_image"] == true || card["has_media"] == true)
+            .map(|card| card["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(claimed, vec![40]);
+        let advertised = vec![v["media_url"].as_str().unwrap()];
+
+        // 3. The advertised card file is served; a blind card claimed none.
+        let media_url = advertised[0];
+        let media_len = v["media_len"].as_u64().unwrap();
+        let response = get(&client, &access, media_url, None).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_sealed_headers(&response);
+        assert_eq!(response.headers().get("content-type").unwrap(), "image/png");
+        let whole = response.bytes().await.unwrap();
+        assert_eq!(whole.len() as u64, media_len);
+        assert_eq!(sha_hex(&whole), v["media_sha256"].as_str().unwrap());
+
+        // 4. Range reads across 64 KiB chunk boundaries (what <video> does).
+        for probe in v["ranges"].as_array().unwrap() {
+            let start = probe["start"].as_u64().unwrap();
+            let length = probe["length"].as_u64().unwrap();
+            let end = start + length - 1;
+            let response = get(
+                &client,
+                &access,
+                media_url,
+                Some(&format!("bytes={start}-{end}")),
+            )
+            .await;
+            assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+            assert_sealed_headers(&response);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("content-range")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                format!("bytes {start}-{end}/{media_len}")
+            );
+            let part = response.bytes().await.unwrap();
+            assert_eq!(part.len() as u64, length);
+            assert_eq!(sha_hex(&part), probe["sha256"].as_str().unwrap());
+        }
+
+        // 5. Locking kills the session: the same cookie is refused.
+        server.gateway.lock_session(&server.container_id).await;
+        let response = get(&client, &access, &access.root_url, None).await;
+        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn container_gateway_prefers_exact_path_and_query() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("query.nsp");
+        let mut writer = crate::nsp2::NspWriter::with_options(
+            &source,
+            false,
+            None,
+            None,
+            16_384,
+            1,
+            1,
+            Some([42; 16]),
         )
         .unwrap();
-
-        let gateway = super::OfflineGateway::start(library, directory.path())
-            .await
+        writer
+            .add_bytes(
+                "/items?package_id=exact",
+                b"exact-query-body",
+                "text/plain",
+                "asset",
+                "content",
+            )
             .unwrap();
+        writer
+            .add_bytes(
+                "/items",
+                b"clean-path-body",
+                "text/plain",
+                "asset",
+                "content",
+            )
+            .unwrap();
+        writer
+            .finish(serde_json::json!({"package_id": "query", "root_url": "/items"}))
+            .unwrap();
+        let record = crate::nsp_store::register_nsp(directory.path(), &source, None, None).unwrap();
+        let gateway = OfflineGateway::start(directory.path()).await.unwrap();
         let access = gateway
-            .activate_sealed(node_origin.into(), package_id.into(), passphrase.to_owned())
+            .activate_unsealed(record.container_id)
             .await
             .unwrap();
-        let state = gateway.runtime.clone();
-        for entry in [small, chunk] {
-            let url = entry.get("url").unwrap().as_str().unwrap();
-            let request = Request::builder()
-                .method(Method::GET)
-                .uri(format!("{}{}", access.origin, url))
-                .header(
-                    axum::http::header::COOKIE,
-                    format!("{}={}", super::SESSION_COOKIE, access.token),
-                )
-                .body(Body::empty())
-                .unwrap();
-            let response = super::handle(State(state.clone()), request).await;
-            assert_eq!(response.status(), axum::http::StatusCode::OK);
-            // Drain the whole body: the full plaintext crosses RAM here.
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            assert!(body.windows(canary.len()).any(|window| window == canary));
-        }
-        drop(gateway);
-        drop(state);
+        let client = http_client();
 
-        let mut stack = vec![directory.path().to_owned()];
-        let mut files = 0;
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else {
-                    files += 1;
-                    let bytes = std::fs::read(&path).unwrap();
-                    assert!(
-                        !bytes.windows(canary.len()).any(|window| window == canary),
-                        "plaintext marker leaked into {}",
-                        path.display()
-                    );
-                }
-            }
-        }
-        assert!(files > 0, "canary walk inspected no files");
+        let response = get(&client, &access, "/items?package_id=exact", None).await;
+        assert_eq!(
+            response.bytes().await.unwrap().as_ref(),
+            b"exact-query-body"
+        );
+        let response = get(&client, &access, "/items?package_id=extra", None).await;
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"clean-path-body");
+        let response = get(&client, &access, "/items", None).await;
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"clean-path-body");
+    }
+
+    #[tokio::test]
+    async fn rejects_unauthenticated_requests() {
+        let server = start_fixture_server("unsealed_sample.nsp").await;
+        let client = http_client();
+        let response = client
+            .get(format!("{}/fixture/index.html", server.gateway.origin))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
     }
 }

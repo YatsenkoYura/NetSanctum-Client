@@ -14,27 +14,27 @@ export interface ConnectionState {
   message: string | null;
 }
 
-export interface SavedPackage {
-  node_origin: string;
-  package_id: string;
-  package_title: string;
-  root_url: string;
-  status: string;
-  byte_size: number;
-  saved_at: string;
-}
-
-export interface SavedModule {
-  node_origin: string;
-  module_id: string;
-  module_title: string;
-  module_root_url: string;
-  packages: SavedPackage[];
+export interface NspPackage {
+  container_id: string;
+  file_path: string;
+  is_sealed: boolean;
+  file_size: number;
+  file_mtime_ms: number;
+  added_at: number;
+  display_alias: string | null;
+  node_origin: string | null;
+  package_id: string | null;
+  package_revision: number | null;
+  package_title: string | null;
+  module_id: string | null;
+  module_title: string | null;
+  root_url: string | null;
+  runtime_sha256: string | null;
+  is_unlocked: boolean;
 }
 
 export interface BootstrapState {
   connection: ConnectionState;
-  modules: SavedModule[];
   vault_exists: boolean;
 }
 
@@ -65,8 +65,8 @@ export function shortcutOnlineAvailable(nodeOrigin: string): Promise<boolean> {
   return invoke("shortcut_online_available", { nodeOrigin });
 }
 
-export function downloadPackage(manifestUrl: string): Promise<boolean> {
-  return invoke("download_package", { manifestUrl });
+export function downloadPackage(manifestUrl: string, passphrase?: string): Promise<boolean> {
+  return invoke("download_package", { manifestUrl, passphrase: passphrase ?? null });
 }
 
 export function connectNode(request: ConnectRequest): Promise<ConnectionState> {
@@ -131,60 +131,78 @@ export function takeMobileShortcut(): Promise<ModuleShortcutTarget | null> {
   return invoke("take_mobile_shortcut");
 }
 
-export function listLibrary(): Promise<SavedModule[]> {
-  return invoke("list_library");
+export function listNspPackages(): Promise<NspPackage[]> {
+  return invoke("list_nsp_packages");
 }
 
-export function deletePackage(nodeOrigin: string, packageId: string): Promise<SavedModule[]> {
-  return invoke("delete_package", { nodeOrigin, packageId });
+export function deleteNspPackage(containerId: string): Promise<void> {
+  return invoke("delete_nsp_package", { containerId });
 }
 
-export function openOffline(nodeOrigin: string, packageId: string): Promise<void> {
-  return invoke("open_offline", { nodeOrigin, packageId });
+export function lockNspSession(containerId: string): Promise<void> {
+  return invoke("lock_nsp_session", { containerId });
 }
 
-export function packageNeedsPassphrase(nodeOrigin: string, packageId: string): Promise<boolean> {
-  return invoke("package_needs_passphrase", { nodeOrigin, packageId });
-}
-
-export interface SealedPhrase {
-  packageId: string;
-  passphrase: string;
+export function openNspOffline(containerId: string): Promise<void> {
+  return invoke("open_nsp_offline", { containerId });
 }
 
 // Residual, stated at the call sites too: the passphrase crosses JS memory
 // on its way to the backend. Ciphertext-at-rest and decrypt-on-serve hold
 // regardless; a native OS password prompt is the follow-up that takes the
 // WebView out of the phrase's path.
-export function openOfflineSealed(
-  nodeOrigin: string,
-  packageId: string,
+export function openSealedNspOffline(
+  containerId: string,
   passphrase: string,
 ): Promise<void> {
-  return invoke("open_offline_sealed", { nodeOrigin, packageId, passphrase });
+  return invoke("open_sealed_nsp_offline", { containerId, passphrase });
 }
 
-export function sealedPackagesInModule(
-  nodeOrigin: string,
-  moduleId: string,
-): Promise<string[]> {
-  return invoke("sealed_packages_in_module", { nodeOrigin, moduleId });
+// The passphrase is asked for and checked on the native side, in its own
+// window. These wrappers move only the outcome: the phrase never passes through
+// this shell.
+export function openSealedNspPrompted(containerId: string, title: string): Promise<boolean> {
+  return invoke("open_sealed_nsp_prompted", { containerId, title });
 }
 
-export function openOfflineModuleSealed(
-  nodeOrigin: string,
-  moduleId: string,
-  phrases: SealedPhrase[],
-): Promise<void> {
-  return invoke("open_offline_module_sealed", { nodeOrigin, moduleId, phrases });
+export interface ImportNspResult {
+  status: "imported" | "already_present";
+  package: NspPackage;
 }
 
-export function lockOfflineSealed(): Promise<void> {
-  return invoke("lock_offline_sealed");
+export function importNsp(sourcePath: string): Promise<ImportNspResult> {
+  return invoke("import_nsp", { sourcePath });
 }
 
-export function openOfflineModule(nodeOrigin: string, moduleId: string): Promise<void> {
-  return invoke("open_offline_module", { nodeOrigin, moduleId });
+// `seal` asks for a new passphrase in the dialog window and repacks an open
+// package under it; a sealed package is always copied as it is.
+export function exportNspPackage(
+  containerId: string,
+  destinationPath: string,
+  seal: boolean,
+): Promise<boolean> {
+  return invoke("export_nsp_package", { containerId, destinationPath, seal });
+}
+
+export interface PassphrasePromptSpec {
+  title: string;
+  subtitle: string;
+  submit_label: string;
+  confirm: boolean;
+  error: string | null;
+  min_len: number | null;
+}
+
+export function passphrasePromptSpec(): Promise<PassphrasePromptSpec | null> {
+  return invoke("passphrase_prompt_spec");
+}
+
+export function passphrasePromptSubmit(value: string): Promise<void> {
+  return invoke("passphrase_prompt_submit", { value });
+}
+
+export function passphrasePromptCancel(): Promise<void> {
+  return invoke("passphrase_prompt_cancel");
 }
 
 export function showHome(): Promise<void> {

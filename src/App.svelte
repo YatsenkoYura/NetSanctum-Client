@@ -1,7 +1,9 @@
 <script lang="ts">
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
+  import { open as pickFile, save as pickSavePath } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
+  import PassphrasePrompt from "./PassphrasePrompt.svelte";
   import {
     bootstrap,
     bindDriveWorkspace,
@@ -11,22 +13,20 @@
     unlinkDriveWorkspace,
     connectNode,
     createModuleShortcut,
-    deletePackage,
+    deleteNspPackage,
     diagnoseNode,
     downloadPackage,
+    exportNspPackage,
+    importNsp,
     disconnectNode,
-    listLibrary,
+    listNspPackages,
     hideToTray,
     isMobile,
     navigateBack,
     openNode,
     openNodeModule,
-    openOffline,
-    openOfflineModule,
-    openOfflineModuleSealed,
-    openOfflineSealed,
-    packageNeedsPassphrase,
-    sealedPackagesInModule,
+    openNspOffline,
+    openSealedNspPrompted,
     resetConnection,
     showHome,
     shortcutOnlineAvailable,
@@ -39,7 +39,7 @@
     type DriveMirrorDirection,
     type DriveMirrorPreview,
     type ModuleShortcutTarget,
-    type SavedModule,
+    type NspPackage,
   } from "./lib/api";
 
   let connection: ConnectionState = {
@@ -48,7 +48,7 @@
     node_name: null,
     message: null,
   };
-  let modules: SavedModule[] = [];
+  let packages: NspPackage[] = [];
   let driveMounts: DriveMount[] = [];
   let drivePlans: Record<string, DriveSyncPlan> = {};
   let driveBusy = "";
@@ -69,6 +69,9 @@
   let rememberWithoutPassword = false;
   let loading = true;
   let mobile = false;
+  let passphraseOverlay = false;
+  let libraryNotice = "";
+  let transferBusy = "";
   let submitting = false;
   let connectionProgress = "";
   let error = "";
@@ -96,7 +99,7 @@
     try {
       const [state, mobilePlatform] = await Promise.all([bootstrap(), isMobile()]);
       connection = state.connection;
-      modules = state.modules;
+      packages = await listNspPackages();
       driveMounts = await listDriveMounts();
       vaultExists = state.vault_exists;
       nodeUrl = connection.node_url ?? "";
@@ -119,8 +122,8 @@
       nodeUrl = connection.node_url ?? "";
     });
     const unlistenLibrary = listen("library-updated", () => {
-      void listLibrary().then((savedModules) => {
-        modules = savedModules;
+      void listNspPackages().then((saved) => {
+        packages = saved;
       });
     });
     const unlistenDownload = listen<{ status: string; progress: number; message: string }>(
@@ -129,6 +132,14 @@
         downloadStatus = event.payload;
       },
     );
+    // Mobile has no second window, so the native side asks the shell to show the
+    // passphrase dialog as an overlay; desktop never emits these.
+    const unlistenPromptOpen = listen("passphrase-prompt-requested", () => {
+      passphraseOverlay = true;
+    });
+    const unlistenPromptClose = listen("passphrase-prompt-closed", () => {
+      passphraseOverlay = false;
+    });
     const unlistenConnection = listen<string>("connection-progress", (event) => {
       connectionProgress = event.payload;
     });
@@ -179,6 +190,8 @@
       void unlisten.then((stop) => stop());
       void unlistenLibrary.then((stop) => stop());
       void unlistenDownload.then((stop) => stop());
+      void unlistenPromptOpen.then((stop) => stop());
+      void unlistenPromptClose.then((stop) => stop());
       void unlistenConnection.then((stop) => stop());
       void unlistenDriveBind.then((stop) => stop());
       void unlistenDriveStatus.then((stop) => stop());
@@ -364,36 +377,91 @@
     try { await unlinkDriveWorkspace(mount.node_origin,mount.workspace_id); driveMounts=await listDriveMounts(); const key=driveKey(mount); const {[key]:_,...rest}=drivePlans; drivePlans=rest; }
     catch(cause){driveError=describeError(cause); error=driveError;}
   }
-  async function showOfflineModule(nodeOrigin: string, moduleId: string) {
+  function packageTitle(item: NspPackage): string {
+    const alias = item.display_alias?.trim();
+    if (alias) return alias;
+    const title = item.package_title?.trim();
+    if (title) return title;
+    return item.container_id.slice(0, 8);
+  }
+
+  function packageSubtitle(item: NspPackage): string {
+    const module = item.module_title?.trim() || item.module_id?.trim() || "NSP";
+    return item.node_origin ? `${module} · ${new URL(item.node_origin).host}` : module;
+  }
+
+  async function openPackage(item: NspPackage) {
     error = "";
     try {
-      const sealed = await sealedPackagesInModule(nodeOrigin, moduleId);
-      if (sealed.length === 0) {
-        await openOfflineModule(nodeOrigin, moduleId);
-        return;
+      if (item.is_sealed) {
+        // Asked for in its own window and checked natively; a wrong phrase asks
+        // again there. The phrase never reaches this shell.
+        await openSealedNspPrompted(item.container_id, packageTitle(item));
+      } else {
+        await openNspOffline(item.container_id);
       }
-      // Known residual: the phrases cross JS memory via prompt(). The
-      // backend holds them only to unwrap the package DEKs into the gateway
-      // session; a native OS password prompt is the follow-up.
-      const phrases = [];
-      for (const packageId of sealed) {
-        const passphrase = prompt(`Парольная фраза sealed-пакета «${packageId}»`);
-        if (passphrase === null) return;
-        phrases.push({ packageId, passphrase });
-      }
-      await openOfflineModuleSealed(nodeOrigin, moduleId, phrases);
     } catch (cause) {
       error = describeError(cause);
     }
   }
 
-  async function removePackage(item: SavedModule["packages"][number]) {
-    if (!confirm(`Удалить «${item.package_title}» и его файлы с устройства?`)) return;
-    const key = `${item.node_origin}\n${item.package_id}`;
-    deletingPackage = key;
+  async function importPackage() {
+    error = "";
+    libraryNotice = "";
+    transferBusy = "import";
+    try {
+      const picked = await pickFile({
+        multiple: false,
+        directory: false,
+        title: "Импортировать офлайн-пакет",
+        filters: [{ name: "NetSanctum package", extensions: ["nsp"] }],
+      });
+      if (typeof picked !== "string") return;
+      const result = await importNsp(picked);
+      packages = await listNspPackages();
+      libraryNotice =
+        result.status === "already_present"
+          ? `«${packageTitle(result.package)}» уже есть в библиотеке.`
+          : `Добавлено: «${packageTitle(result.package)}».`;
+    } catch (cause) {
+      error = describeError(cause);
+    } finally {
+      transferBusy = "";
+    }
+  }
+
+  function exportFileName(item: NspPackage): string {
+    const base = packageTitle(item).replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ").trim().slice(0, 80) || "package";
+    return `${base}.nsp`;
+  }
+
+  async function exportPackage(item: NspPackage, seal: boolean) {
+    error = "";
+    libraryNotice = "";
+    transferBusy = `${seal ? "seal" : "copy"}:${item.container_id}`;
+    try {
+      const destination = await pickSavePath({
+        title: seal ? "Экспортировать запечатанную копию" : "Экспортировать пакет",
+        defaultPath: exportFileName(item),
+        filters: [{ name: "NetSanctum package", extensions: ["nsp"] }],
+      });
+      if (!destination) return;
+      const done = await exportNspPackage(item.container_id, destination, seal);
+      if (done) libraryNotice = `Экспортировано: ${destination}`;
+    } catch (cause) {
+      error = describeError(cause);
+    } finally {
+      transferBusy = "";
+    }
+  }
+
+  async function removePackage(item: NspPackage) {
+    if (!confirm(`Удалить «${packageTitle(item)}» и его файлы с устройства?`)) return;
+    deletingPackage = item.container_id;
     error = "";
     try {
-      modules = await deletePackage(item.node_origin, item.package_id);
+      await deleteNspPackage(item.container_id);
+      packages = await listNspPackages();
     } catch (cause) {
       error = describeError(cause);
     } finally {
@@ -401,18 +469,19 @@
     }
   }
 
-  async function addModuleShortcut(module: SavedModule) {
-    const host = new URL(module.node_origin).host;
-    const name = prompt("Название ярлыка", `${module.module_title} · ${host}`)?.trim();
+  async function addModuleShortcut(item: NspPackage) {
+    if (!item.node_origin || !item.module_id || !item.module_title || !item.root_url) return;
+    const host = new URL(item.node_origin).host;
+    const name = prompt("Название ярлыка", `${item.module_title} · ${host}`)?.trim();
     if (!name) return;
     try {
       await createModuleShortcut(
-        module.node_origin,
-        module.module_id,
-        module.module_title,
-        module.module_root_url,
+        item.node_origin,
+        item.module_id,
+        item.module_title,
+        item.root_url,
         name,
-        defaultIconText(module.module_title),
+        defaultIconText(item.module_title),
       );
     } catch (cause) {
       error = describeError(cause);
@@ -499,36 +568,30 @@
     }
   }
 
-  function offlineShortcutPackages(target: ModuleShortcutTarget) {
-    return modules
-      .filter((module) =>
-        (target.moduleId && module.module_id === target.moduleId) ||
-        (target.modulePath && module.module_root_url === target.modulePath),
-      )
-      .flatMap((module) =>
-        module.packages
-          .filter((item) => item.status === "ready")
-          .map((item) => ({ module, item })),
+  function offlineShortcutPackages(target: ModuleShortcutTarget): NspPackage[] {
+    return packages
+      .filter(
+        (item) =>
+          (target.moduleId && item.module_id === target.moduleId) ||
+          (target.modulePath && item.root_url === target.modulePath),
       )
       .sort((left, right) => {
-        const leftSource = normalizedNode(left.module.node_origin) === normalizedNode(target.nodeOrigin) ? 1 : 0;
-        const rightSource = normalizedNode(right.module.node_origin) === normalizedNode(target.nodeOrigin) ? 1 : 0;
-        return rightSource - leftSource || Number(right.item.saved_at) - Number(left.item.saved_at);
+        const leftSource =
+          normalizedNode(left.node_origin) === normalizedNode(target.nodeOrigin) ? 1 : 0;
+        const rightSource =
+          normalizedNode(right.node_origin) === normalizedNode(target.nodeOrigin) ? 1 : 0;
+        return rightSource - leftSource || right.added_at - left.added_at;
       });
   }
 
-  async function openShortcutOffline(nodeOrigin: string, packageId: string) {
+  async function openShortcutOffline(item: NspPackage) {
     shortcutBusy = true;
     shortcutError = "";
     try {
-      if (await packageNeedsPassphrase(nodeOrigin, packageId)) {
-        // Same residual as module open: prompt() keeps the phrase in JS
-        // memory; native OS prompt is the follow-up.
-        const passphrase = prompt(`Парольная фраза sealed-пакета «${packageId}»`);
-        if (passphrase === null) return;
-        await openOfflineSealed(nodeOrigin, packageId, passphrase);
+      if (item.is_sealed) {
+        if (!(await openSealedNspPrompted(item.container_id, packageTitle(item)))) return;
       } else {
-        await openOffline(nodeOrigin, packageId);
+        await openNspOffline(item.container_id);
       }
       closeShortcut();
     } catch (cause) {
@@ -802,27 +865,39 @@
         <div class="library-heading">
           <div>
             <p class="eyebrow">LOCAL ARCHIVE</p>
-            <h2>Сохранённые модули</h2>
+            <h2>Офлайн-пакеты</h2>
           </div>
           <div class="library-heading-actions">
-            <button type="button" on:click={() => (libraryManagerOpen = true)} disabled={modules.length === 0}>
+            {#if !mobile}
+              <button type="button" on:click={importPackage} disabled={transferBusy !== ""}>
+                {transferBusy === "import" ? "ИМПОРТ…" : "ИМПОРТ .NSP"}
+              </button>
+            {/if}
+            <button type="button" on:click={() => (libraryManagerOpen = true)} disabled={packages.length === 0}>
               УПРАВЛЕНИЕ
             </button>
-            <div class="module-count"><strong>{modules.length}</strong><span>МОДУЛЕЙ</span></div>
+            <div class="module-count"><strong>{packages.length}</strong><span>ПАКЕТОВ</span></div>
           </div>
         </div>
 
         {#if downloadStatus}
           <div class="download-strip" data-status={downloadStatus.status}>
             <div>
-              <strong>{downloadStatus.status === "ready" ? "СОХРАНЕНО" : downloadStatus.status === "failed" ? "ОШИБКА" : "ЗАГРУЗКА"}</strong>
+              <strong>{downloadStatus.status === "ready" ? "СОХРАНЕНО" : downloadStatus.status === "failed" ? "ОШИБКА" : downloadStatus.status === "cancelled" ? "ОТМЕНЕНО" : "ЗАГРУЗКА"}</strong>
               <span>{downloadStatus.message}</span>
             </div>
             <small>{Math.round(downloadStatus.progress * 100)}%</small>
           </div>
         {/if}
 
-        {#if modules.length === 0}
+        {#if error}
+          <div class="error-message" role="alert">{error}</div>
+        {/if}
+        {#if libraryNotice}
+          <div class="connection-message" data-status="connected" role="status">{libraryNotice}</div>
+        {/if}
+
+        {#if packages.length === 0}
           <div class="empty-library">
             <div class="empty-glyph" aria-hidden="true">
               <span></span><span></span><span></span>
@@ -832,32 +907,26 @@
           </div>
         {:else}
           <div class="module-grid">
-            {#each modules as module}
+            {#each packages as item}
               <article class="module-card">
                 <div class="module-card-header">
-                  <div class="module-icon">{module.module_title.slice(0, 2).toUpperCase()}</div>
+                  <div class="module-icon">{packageTitle(item).slice(0, 2).toUpperCase()}</div>
                   <div>
-                    <h3>{module.module_title}</h3>
-                    <p>{module.module_id}</p>
+                    <h3>{packageTitle(item)}</h3>
+                    <p>{packageSubtitle(item)}</p>
                   </div>
                 </div>
                 <div class="package-list">
-                  {#each module.packages.slice(0, 3) as item}
-                    <div class="package-row">
-                      <span>{item.package_title}</span>
-                      <small data-status={item.status}>
-                        {item.status === "failed" ? "ОШИБКА" : item.status === "downloading" ? "ЗАГРУЗКА" : formatSize(item.byte_size)}
-                      </small>
-                    </div>
-                  {/each}
+                  <div class="package-row">
+                    <span>{item.is_sealed ? "SEALED" : item.package_id || item.container_id.slice(0, 12)}</span>
+                    <small data-status={item.is_unlocked ? "ready" : "downloaded"}>
+                      {formatSize(item.file_size)}
+                    </small>
+                  </div>
                 </div>
                 <footer>
-                  <span>{module.packages.filter((item) => item.status === "ready").length} доступно / {module.packages.length} всего</span>
-                  <button
-                    type="button"
-                    disabled={!module.packages.some((item) => item.status === "ready")}
-                    on:click={() => showOfflineModule(module.node_origin, module.module_id)}
-                  >ОТКРЫТЬ МОДУЛЬ</button>
+                  <span>{item.is_sealed ? "Нужен пароль" : "Открывается без пароля"} · {formatSavedAt(String(item.added_at))}</span>
+                  <button type="button" on:click={() => openPackage(item)}>ОТКРЫТЬ</button>
                 </footer>
               </article>
             {/each}
@@ -920,15 +989,15 @@
               <button
                 type="button"
                 disabled={shortcutBusy}
-                on:click={() => openShortcutOffline(candidate.module.node_origin, candidate.item.package_id)}
+                on:click={() => openShortcutOffline(candidate)}
               >
                 <span>
-                  <strong>{candidate.item.package_title}</strong>
-                  <small>{candidate.module.module_title} · {new URL(candidate.module.node_origin).host}</small>
+                  <strong>{packageTitle(candidate)}</strong>
+                  <small>{packageSubtitle(candidate)}</small>
                 </span>
                 <span>
-                  <strong>{formatSize(candidate.item.byte_size)}</strong>
-                  <small>{formatSavedAt(candidate.item.saved_at)}</small>
+                  <strong>{formatSize(candidate.file_size)}</strong>
+                  <small>{formatSavedAt(String(candidate.added_at))}</small>
                 </span>
               </button>
             {/each}
@@ -1012,33 +1081,54 @@
     {#if error}
       <div class="error-message" role="alert">{error}</div>
     {/if}
+    {#if libraryNotice}
+      <div class="connection-message" data-status="connected" role="status">{libraryNotice}</div>
+    {/if}
 
     <div class="library-manager-list">
-      {#each modules as module}
+      {#each packages as item}
         <article>
           <div class="library-manager-module-heading">
             <div>
-              <h3>{module.module_title}</h3>
-              <p>{module.module_id} · {new URL(module.node_origin).host}</p>
+              <h3>{packageTitle(item)}</h3>
+              <p>{packageSubtitle(item)}</p>
             </div>
             {#if mobile}
-              <button type="button" on:click={() => addModuleShortcut(module)}>ЯРЛЫК</button>
+              <button type="button" on:click={() => addModuleShortcut(item)}>ЯРЛЫК</button>
             {/if}
           </div>
-          {#each module.packages as item}
-            {@const key = `${item.node_origin}\n${item.package_id}`}
-            <div class="library-manager-item">
-              <div>
-                <strong>{item.package_title}</strong>
-                <small>{item.status === "failed" ? "Ошибка загрузки" : `${formatSize(item.byte_size)} · ${item.status}`}</small>
-              </div>
-              <button type="button" disabled={deletingPackage === key} on:click={() => removePackage(item)}>
-                {deletingPackage === key ? "УДАЛЕНИЕ…" : "УДАЛИТЬ"}
+          <div class="library-manager-item">
+            <div>
+              <strong>{item.container_id.slice(0, 16)}</strong>
+              <small>{formatSize(item.file_size)} · {item.is_sealed ? "sealed" : "open"} · {formatSavedAt(String(item.added_at))}</small>
+            </div>
+            <div class="library-manager-actions">
+              {#if !mobile}
+                <button type="button" disabled={transferBusy !== ""} on:click={() => exportPackage(item, false)}>
+                  {transferBusy === `copy:${item.container_id}` ? "ЭКСПОРТ…" : "ЭКСПОРТ"}
+                </button>
+                {#if !item.is_sealed}
+                  <button
+                    type="button"
+                    title="Копия, защищённая новой парольной фразой"
+                    disabled={transferBusy !== ""}
+                    on:click={() => exportPackage(item, true)}
+                  >
+                    {transferBusy === `seal:${item.container_id}` ? "ЭКСПОРТ…" : "ЭКСПОРТ С ПАРОЛЕМ"}
+                  </button>
+                {/if}
+              {/if}
+              <button type="button" disabled={deletingPackage === item.container_id} on:click={() => removePackage(item)}>
+                {deletingPackage === item.container_id ? "УДАЛЕНИЕ…" : "УДАЛИТЬ"}
               </button>
             </div>
-          {/each}
+          </div>
         </article>
       {/each}
     </div>
   </div>
+{/if}
+
+{#if passphraseOverlay}
+  <PassphrasePrompt standalone={false} />
 {/if}

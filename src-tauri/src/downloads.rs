@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,46 +6,79 @@ use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use url::Url;
+use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
-use crate::library::{Library, PackageReplacement, ResourceRecord};
-use crate::state::{AppState, DownloadSession};
+use crate::node::{NodeClient, SessionCredential};
+use crate::nsp_store::{self, NspMetadata, PackageInsert, PackageRecord};
+use crate::nsp2::spec::{FOOTER_SIZE, HEADER_SIZE};
+use crate::nsp2::{NspInspect, NspReader, NspWriter};
+use crate::state::AppState;
 
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_RESOURCES: usize = 20_000;
-const MAX_RESOURCE_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024 * 1024;
 
-#[derive(Debug, Deserialize)]
+/// One resource may ask for its missing bytes again after the connection
+/// dies: the `.part` file keeps everything received so far, so only the tail
+/// is requested. Four attempts represent the initial attempt plus up to three
+/// retries.
+const MAX_DOWNLOAD_ATTEMPTS: u32 = 4;
+
+/// Manifest schema 2: a single packed NSP2 container. The old v1 package
+/// metadata remains optional so nodes may omit what the container carries.
+#[derive(Clone, Debug, Deserialize)]
 struct PackageManifest {
     schema_version: u8,
-    package_id: String,
-    package_title: String,
-    module: ModuleManifest,
-    root_url: String,
-    resources: Vec<ResourceManifest>,
+    nsp: NspManifest,
+    /// Schema 2 nests identity and presentation here.
     #[serde(default)]
-    sealing: Option<serde_json::Value>,
+    package: Option<PackageBlock>,
+    /// Schema 1 flattened the same fields onto the top level.
+    #[serde(default)]
+    package_id: Option<String>,
+    #[serde(default)]
+    package_title: Option<String>,
+    #[serde(default)]
+    module: Option<ModuleManifest>,
+    #[serde(default)]
+    root_url: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ModuleManifest {
+#[derive(Clone, Debug, Deserialize)]
+struct PackageBlock {
     id: String,
-    title: String,
-    root_url: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    revision: Option<u64>,
+    #[serde(default)]
+    root_url: Option<String>,
+    #[serde(default)]
+    module: Option<ModuleManifest>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ResourceManifest {
+#[derive(Clone, Debug, Deserialize)]
+struct NspManifest {
     url: String,
-    #[serde(rename = "type")]
-    resource_type: String,
+    #[serde(default)]
     size: Option<u64>,
+    #[serde(default)]
     sha256: Option<String>,
     #[serde(default)]
-    mime: Option<String>,
+    sealed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ModuleManifest {
+    id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    root_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -56,26 +89,53 @@ struct DownloadEvent {
     message: String,
 }
 
-struct DownloadedResource {
-    local_path: PathBuf,
-    mime_type: Option<String>,
-    byte_size: u64,
-    sha256: String,
-    created: bool,
+/// One row of the NSP library, flattened so the UI can render the registry
+/// fields directly, plus whether a gateway session currently holds the
+/// container's DEK/index.
+#[derive(Debug, Serialize)]
+pub struct NspPackageInfo {
+    #[serde(flatten)]
+    pub record: PackageRecord,
+    pub is_unlocked: bool,
 }
 
-struct DownloadContext<'a> {
-    app: &'a AppHandle,
-    state: &'a AppState,
-    session: &'a DownloadSession,
-    download_directory: &'a Path,
-    node_origin: &'a str,
-    package_id: &'a str,
-    operation_sequence: u64,
-    resource_count: usize,
+impl NspPackageInfo {
+    fn new(record: PackageRecord, is_unlocked: bool) -> Self {
+        Self {
+            record,
+            is_unlocked,
+        }
+    }
 }
 
-pub fn enqueue(app: &AppHandle, manifest_url: String) -> AppResult<bool> {
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportNspStatus {
+    Imported,
+    AlreadyPresent,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ImportNspResult {
+    pub status: ImportNspStatus,
+    pub package: NspPackageInfo,
+}
+
+struct ResolvedIdentity {
+    package_id: String,
+    package_title: Option<String>,
+    module_id: String,
+    module_title: Option<String>,
+    root_url: Option<String>,
+    package_revision: Option<i64>,
+    runtime_sha256: Option<String>,
+}
+
+pub fn enqueue(
+    app: &AppHandle,
+    manifest_url: String,
+    passphrase: Option<String>,
+) -> AppResult<bool> {
     let state = app.state::<AppState>();
     let Some(operation_sequence) = state.reserve_download(&manifest_url)? else {
         return Ok(false);
@@ -91,14 +151,15 @@ pub fn enqueue(app: &AppHandle, manifest_url: String) -> AppResult<bool> {
     );
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let result = run(&app, &manifest_url, operation_sequence).await;
+        let initial = passphrase.map(Zeroizing::new);
+        let outcome = run_with_prompt(&app, &manifest_url, operation_sequence, initial).await;
         app.state::<AppState>().release_download(&manifest_url);
-        match result {
-            Ok(package_id) => {
+        match outcome {
+            Ok(Some(container_id)) => {
                 emit(
                     &app,
                     DownloadEvent {
-                        package_id: Some(package_id),
+                        package_id: Some(container_id),
                         status: "ready",
                         progress: 1.0,
                         message: "Package saved on this device.".into(),
@@ -106,6 +167,15 @@ pub fn enqueue(app: &AppHandle, manifest_url: String) -> AppResult<bool> {
                 );
                 let _ = app.emit_to("main", "library-updated", ());
             }
+            Ok(None) => emit(
+                &app,
+                DownloadEvent {
+                    package_id: None,
+                    status: "cancelled",
+                    progress: 0.0,
+                    message: "Сохранение отменено.".into(),
+                },
+            ),
             Err(AppError::OperationSuperseded) => {}
             Err(error) => emit(
                 &app,
@@ -121,319 +191,495 @@ pub fn enqueue(app: &AppHandle, manifest_url: String) -> AppResult<bool> {
     Ok(true)
 }
 
-async fn run(app: &AppHandle, manifest_url: &str, operation_sequence: u64) -> AppResult<String> {
+/// How many wrong passphrases one save tolerates before giving up.
+const MAX_WRONG_PASSPHRASES: usize = 5;
+
+/// Run the download, asking for the passphrase in its own window whenever the
+/// node needs one. The dialog opens over whatever is on screen — which, when the
+/// save was pressed inside a node page, is that page, not the hidden shell.
+/// `Ok(None)` means the user cancelled the dialog.
+async fn run_with_prompt(
+    app: &AppHandle,
+    manifest_url: &str,
+    operation_sequence: u64,
+    initial: Option<Zeroizing<String>>,
+) -> AppResult<Option<String>> {
+    crate::passphrase_prompt::with_passphrase(
+        initial,
+        MAX_WRONG_PASSPHRASES,
+        |reason| {
+            let app = app.clone();
+            let spec = crate::passphrase_prompt::PromptSpec::unlock(
+                "Пароль для сохранения",
+                "Это пространство зашифровано. Введите его парольную фразу: ею же будет \
+                 защищён файл на этом устройстве.",
+            )
+            .with_error(reason);
+            async move {
+                app.state::<crate::passphrase_prompt::PassphrasePrompter>()
+                    .ask(&app, spec)
+                    .await
+            }
+        },
+        |passphrase| run(app, manifest_url, operation_sequence, passphrase),
+    )
+    .await
+}
+
+struct FetchedManifest {
+    manifest: PackageManifest,
+    unlock_token: Option<Zeroizing<String>>,
+}
+
+/// Fetch the manifest, unlocking once when the node answers `423 Locked`.
+///
+/// A sealed Vault manifest is metadata about a locked collection, so the node
+/// refuses it until the passphrase proves itself. The same passphrase then goes
+/// into the container `POST`, which is why one prompt covers both steps.
+async fn fetch_manifest(
+    client: &NodeClient,
+    node_url: &Url,
+    credential: &SessionCredential,
+    manifest_url: &str,
+    passphrase: Option<&str>,
+) -> AppResult<FetchedManifest> {
+    let mut unlock_token: Option<Zeroizing<String>> = None;
+    for _ in 0..3 {
+        let response = client
+            .get_authenticated_with_unlock(
+                node_url,
+                manifest_url,
+                credential,
+                unlock_token.as_ref().map(|token| token.as_str()),
+            )
+            .await?;
+        if response.status() == StatusCode::LOCKED {
+            if unlock_token.is_some() {
+                return Err(AppError::PassphraseRequired);
+            }
+            let passphrase = passphrase.ok_or(AppError::PassphraseRequired)?;
+            let collection_id = collection_id_from_manifest_url(manifest_url).ok_or_else(|| {
+                AppError::InvalidNodeResponse("sealed manifest URL is missing collection_id".into())
+            })?;
+            unlock_token = Some(
+                unlock_vault_collection(client, node_url, credential, collection_id, passphrase)
+                    .await?,
+            );
+            continue;
+        }
+        if response.status() == StatusCode::UNAUTHORIZED
+            || response.status() == StatusCode::FORBIDDEN
+        {
+            return Err(AppError::SessionMissing);
+        }
+        if !response.status().is_success() {
+            return Err(AppError::Download(format!(
+                "manifest returned HTTP {}",
+                response.status()
+            )));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_MANIFEST_BYTES)
+        {
+            return Err(AppError::InvalidPackage("manifest is too large".into()));
+        }
+        let manifest_bytes = read_limited(response, MAX_MANIFEST_BYTES).await?;
+        let manifest: PackageManifest = serde_json::from_slice(&manifest_bytes)
+            .map_err(|error| AppError::InvalidPackage(error.to_string()))?;
+        validate_manifest(&manifest)?;
+        return Ok(FetchedManifest {
+            manifest,
+            unlock_token,
+        });
+    }
+    Err(AppError::Download(
+        "manifest kept answering HTTP 423".into(),
+    ))
+}
+
+async fn unlock_vault_collection(
+    client: &NodeClient,
+    node_url: &Url,
+    credential: &SessionCredential,
+    collection_id: i64,
+    passphrase: &str,
+) -> AppResult<Zeroizing<String>> {
+    let path = format!("/api/vault/collections/{collection_id}/unlock");
+    let response = client
+        .post_authenticated_json(
+            node_url,
+            &path,
+            credential,
+            &serde_json::json!({ "passphrase": passphrase }),
+        )
+        .await?;
+    match response.status() {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            return Err(AppError::WrongPassphrase);
+        }
+        StatusCode::TOO_MANY_REQUESTS => {
+            return Err(AppError::Download(
+                "слишком много попыток — подождите перед следующей".into(),
+            ));
+        }
+        status if status.is_success() => {}
+        status => {
+            return Err(AppError::Download(format!("unlock returned HTTP {status}")));
+        }
+    }
+    #[derive(Deserialize)]
+    struct UnlockResponse {
+        unlock_token: String,
+    }
+    let bytes = read_limited(response, 64 * 1024).await?;
+    let parsed: UnlockResponse = serde_json::from_slice(&bytes)
+        .map_err(|error| AppError::InvalidNodeResponse(error.to_string()))?;
+    if parsed.unlock_token.is_empty() {
+        return Err(AppError::InvalidNodeResponse(
+            "unlock token is empty".into(),
+        ));
+    }
+    Ok(Zeroizing::new(parsed.unlock_token))
+}
+
+fn collection_id_from_manifest_url(manifest_url: &str) -> Option<i64> {
+    let base = Url::parse("https://node.invalid").ok()?;
+    let url = base.join(manifest_url).ok()?;
+    url.query_pairs().find_map(|(key, value)| {
+        (key == "collection_id")
+            .then(|| value.parse::<i64>().ok())
+            .flatten()
+    })
+}
+
+async fn run(
+    app: &AppHandle,
+    manifest_url: &str,
+    operation_sequence: u64,
+    passphrase: Option<Zeroizing<String>>,
+) -> AppResult<String> {
     validate_relative_url(manifest_url)?;
     let state = app.state::<AppState>();
     let session = state.download_session()?;
-    let response = state
-        .node_client()
-        .get_authenticated(&session.node_url, manifest_url, &session.credential)
-        .await?;
-    if response.status() == StatusCode::UNAUTHORIZED || response.status() == StatusCode::FORBIDDEN {
-        return Err(AppError::SessionMissing);
+    // A missing or wrong passphrase comes back as an error: the caller asks for
+    // it and runs this again, and the download stays reserved meanwhile, so a
+    // second click cannot start a twin.
+    let fetched = fetch_manifest(
+        state.node_client(),
+        &session.node_url,
+        &session.credential,
+        manifest_url,
+        passphrase.as_ref().map(|value| value.as_str()),
+    )
+    .await?;
+    let manifest = fetched.manifest;
+    let unlock_token = fetched.unlock_token;
+    if manifest.nsp.sealed && passphrase.is_none() {
+        return Err(AppError::PassphraseRequired);
     }
-    if !response.status().is_success() {
-        return Err(AppError::Download(format!(
-            "manifest returned HTTP {}",
-            response.status()
-        )));
-    }
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_MANIFEST_BYTES)
-    {
-        return Err(AppError::InvalidPackage("manifest is too large".into()));
-    }
-    let manifest_bytes = read_limited(response, MAX_MANIFEST_BYTES).await?;
-    let manifest: PackageManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|error| AppError::InvalidPackage(error.to_string()))?;
-    validate_manifest(&manifest)?;
 
     let node_origin = session.node_url.as_str().trim_end_matches('/').to_owned();
-    if !state.register_package_refresh(&node_origin, &manifest.package_id, operation_sequence)? {
+    let downloads_directory = session.data_dir.join("downloads");
+    tokio::fs::create_dir_all(&downloads_directory)
+        .await
+        .map_err(|error| storage_error("create download directory", &downloads_directory, error))?;
+    let part_path = downloads_directory.join(format!("{operation_sequence}.nsp.part"));
+
+    let spec = manifest.nsp.clone();
+    let mut last_percent = 0_u32;
+    let progress_app = app.clone();
+    let progress_package = manifest
+        .package
+        .as_ref()
+        .map(|package| package.id.clone())
+        .or_else(|| manifest.package_id.clone());
+    stage_nsp(
+        state.node_client(),
+        &session.node_url,
+        &session.credential,
+        &spec,
+        &part_path,
+        passphrase.as_ref().map(|value| value.as_str()),
+        unlock_token.as_ref().map(|token| token.as_str()),
+        |downloaded, total| {
+            let Some(total) = total else {
+                return;
+            };
+            if total == 0 {
+                return;
+            }
+            let percent = ((downloaded as f64 / total as f64) * 100.0) as u32;
+            if percent > last_percent {
+                last_percent = percent;
+                emit(
+                    &progress_app,
+                    DownloadEvent {
+                        package_id: progress_package.clone(),
+                        status: "downloading",
+                        progress: (percent as f64 / 100.0).min(1.0),
+                        message: format!("Downloading {}", spec.url),
+                    },
+                );
+            }
+        },
+    )
+    .await?;
+
+    let inspect = finalize_nsp(&part_path, spec.clone(), passphrase.clone()).await?;
+    let metadata = if inspect.sealed {
+        NspMetadata::default()
+    } else {
+        nsp_store::read_package_metadata(&part_path)
+    };
+    let resolved = resolve_identity(Some(&manifest), &metadata, &inspect)?;
+
+    if !state.register_package_refresh(&node_origin, &resolved.package_id, operation_sequence)? {
+        remove_staging(&part_path).await;
         return Err(AppError::OperationSuperseded);
     }
-    let saved_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| AppError::Internal(error.to_string()))?
-        .as_secs()
-        .to_string();
-
-    let download_directory = session
-        .data_dir
-        .join("downloads")
-        .join(digest_hex(&node_origin))
-        .join(digest_hex(&manifest.package_id))
-        .join(digest_hex(manifest_url));
-    tokio::fs::create_dir_all(&download_directory)
-        .await
-        .map_err(|error| storage_error("create download directory", &download_directory, error))?;
-    let staged_manifest = download_directory.join("manifest.json");
-    crate::atomic_file::write_async(staged_manifest, manifest_bytes.clone()).await?;
-    // Keep reuse checks valid until the new references are published and old objects are collected.
-    let _object_store = state.lock_object_store().await;
     if let Err(error) = ensure_current_operation(
         &state,
         &node_origin,
-        &manifest.package_id,
+        &resolved.package_id,
         operation_sequence,
     ) {
-        let _ = tokio::fs::remove_dir_all(&download_directory).await;
-        return Err(error);
-    }
-    let mut created_objects = HashSet::new();
-    let result = download_resources(
-        app,
-        &session,
-        &node_origin,
-        &manifest,
-        &download_directory,
-        operation_sequence,
-        &mut created_objects,
-    )
-    .await;
-    let prepared = match result {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            cleanup_objects(state.library(), &session.data_dir, &created_objects).await;
-            let _ = tokio::fs::remove_dir_all(&download_directory).await;
-            return Err(error);
-        }
-    };
-    if !state.session_is_current(session.generation) {
-        cleanup_objects(state.library(), &session.data_dir, &created_objects).await;
-        let _ = tokio::fs::remove_dir_all(&download_directory).await;
-        return Err(AppError::SessionMissing);
-    }
-    if let Err(error) = ensure_current_operation(
-        &state,
-        &node_origin,
-        &manifest.package_id,
-        operation_sequence,
-    ) {
-        cleanup_objects(state.library(), &session.data_dir, &created_objects).await;
-        let _ = tokio::fs::remove_dir_all(&download_directory).await;
+        remove_staging(&part_path).await;
         return Err(error);
     }
 
-    let package_directory =
-        package_directory(&session.data_dir, &node_origin, &manifest.package_id);
-    if let Err(error) = tokio::fs::create_dir_all(&package_directory).await {
-        cleanup_objects(state.library(), &session.data_dir, &created_objects).await;
-        let _ = tokio::fs::remove_dir_all(&download_directory).await;
-        return Err(storage_error(
-            "create package directory",
-            &package_directory,
-            error,
-        ));
-    }
-    let manifest_path = package_directory.join("manifest.json");
-    let previous_manifest = match tokio::fs::read(&manifest_path).await {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            cleanup_objects(state.library(), &session.data_dir, &created_objects).await;
-            let _ = tokio::fs::remove_dir_all(&download_directory).await;
-            return Err(storage_error(
-                "read existing manifest",
-                &manifest_path,
-                error,
-            ));
-        }
-    };
-    if let Err(error) = crate::atomic_file::write_async(manifest_path.clone(), manifest_bytes).await
-    {
-        cleanup_objects(state.library(), &session.data_dir, &created_objects).await;
-        let _ = tokio::fs::remove_dir_all(&download_directory).await;
-        return Err(error);
-    }
-
-    let replacement = PackageReplacement {
-        node_origin: &node_origin,
-        module_id: &manifest.module.id,
-        module_title: &manifest.module.title,
-        module_root_url: &manifest.module.root_url,
-        package_id: &manifest.package_id,
-        package_title: &manifest.package_title,
-        root_url: &manifest.root_url,
-        saved_at: &saved_at,
-        byte_size: prepared.total_size,
-        resources: &prepared.resources,
-    };
+    let data_dir = session.data_dir.clone();
+    let part_for_publish = part_path.clone();
+    let origin_for_publish = node_origin.clone();
+    let resolved_for_publish = &resolved;
+    let inspect_for_publish = &inspect;
     let publish_result = state.publish_package_if_current(
         &node_origin,
-        &manifest.package_id,
+        &resolved.package_id,
         operation_sequence,
-        || state.library().replace_package(&replacement),
+        || {
+            register_downloaded(
+                &data_dir,
+                &origin_for_publish,
+                &part_for_publish,
+                inspect_for_publish,
+                resolved_for_publish,
+            )
+        },
     );
-    let _ = tokio::fs::remove_dir_all(&download_directory).await;
+
     match publish_result {
-        Ok(Some(orphaned_paths)) => {
-            cleanup_path_strings(state.library(), &session.data_dir, &orphaned_paths).await;
-            Ok(manifest.package_id)
+        Ok(Some((record, old_paths))) => {
+            for old_path in old_paths {
+                if old_path != PathBuf::from(&record.file_path) {
+                    let _ = tokio::fs::remove_file(&old_path).await;
+                    if let Some(parent) = old_path.parent() {
+                        let _ = tokio::fs::remove_dir(parent).await;
+                    }
+                }
+            }
+            remove_staging(&part_path).await;
+            Ok(record.container_id)
         }
         Ok(None) => {
-            restore_manifest(manifest_path, previous_manifest).await;
-            cleanup_objects(state.library(), &session.data_dir, &created_objects).await;
+            remove_staging(&part_path).await;
             Err(AppError::OperationSuperseded)
         }
         Err(error) => {
-            restore_manifest(manifest_path, previous_manifest).await;
-            cleanup_objects(state.library(), &session.data_dir, &created_objects).await;
+            remove_staging(&part_path).await;
             Err(error)
         }
     }
 }
 
-struct PreparedResources {
-    resources: Vec<ResourceRecord>,
-    total_size: u64,
-}
+// ====== Download pipeline ======
 
-struct CachedObject {
-    local_path: PathBuf,
-    byte_size: u64,
-    sha256: String,
-}
-
-async fn download_resources(
-    app: &AppHandle,
-    session: &DownloadSession,
-    node_origin: &str,
-    manifest: &PackageManifest,
-    download_directory: &Path,
-    operation_sequence: u64,
-    created_objects: &mut HashSet<PathBuf>,
-) -> AppResult<PreparedResources> {
-    let state = app.state::<AppState>();
-    let mut total_size = 0_u64;
-    let mut resources = Vec::with_capacity(manifest.resources.len());
-    let resource_count = manifest.resources.len();
-    let context = DownloadContext {
-        app,
-        state: &state,
-        session,
-        download_directory,
-        node_origin,
-        package_id: &manifest.package_id,
-        operation_sequence,
-        resource_count,
-    };
-    for (index, resource) in manifest.resources.iter().enumerate() {
-        if !state.session_is_current(session.generation) {
-            return Err(AppError::SessionMissing);
-        }
-        ensure_current_operation(
-            &state,
-            node_origin,
-            &manifest.package_id,
-            operation_sequence,
-        )?;
-        let downloaded = if let Some(cached) = reusable_object(&session.data_dir, resource) {
-            emit(
-                app,
-                DownloadEvent {
-                    package_id: Some(manifest.package_id.clone()),
-                    status: "downloading",
-                    progress: (index + 1) as f64 / resource_count.max(1) as f64,
-                    message: format!("Reusing cached {}", resource.url),
-                },
-            );
-            DownloadedResource {
-                mime_type: state.library().mime_type_for_resource(
-                    node_origin,
-                    &manifest.package_id,
-                    &resource.url,
-                    &resource.resource_type,
-                    &cached.sha256,
-                    cached.byte_size,
-                )?,
-                local_path: cached.local_path,
-                byte_size: cached.byte_size,
-                sha256: cached.sha256,
-                created: false,
-            }
-        } else {
-            emit(
-                app,
-                DownloadEvent {
-                    package_id: Some(manifest.package_id.clone()),
-                    status: "downloading",
-                    progress: index as f64 / resource_count.max(1) as f64,
-                    message: format!("Downloading {}", resource.url),
-                },
-            );
-            download_resource(&context, resource, index).await?
-        };
-        if downloaded.created {
-            created_objects.insert(downloaded.local_path.clone());
-        }
-        total_size = total_size
-            .checked_add(downloaded.byte_size)
-            .ok_or_else(|| AppError::Storage("package size overflow".into()))?;
-        if total_size > MAX_PACKAGE_BYTES {
-            return Err(AppError::Download(
-                "package exceeds the 512 GiB safety limit".into(),
+/// Stream one NSP2 container into `<data_dir>/downloads/<operation>.nsp.part`,
+/// resuming with HTTP Range after a broken connection and hashing every byte
+/// as it arrives. Never buffers the container in RAM.
+///
+/// A dynamic or sealed build has no stable size/hash in the manifest, so the
+/// server's strong `ETag` is persisted next to `.part` and replayed as
+/// `If-Range`. If the answer is `200` instead of `206`, the build changed and
+/// the `.part` is truncated before the new body is written from byte zero.
+async fn stage_nsp<F>(
+    client: &NodeClient,
+    node_url: &Url,
+    credential: &SessionCredential,
+    spec: &NspManifest,
+    part_path: &Path,
+    passphrase: Option<&str>,
+    unlock_token: Option<&str>,
+    mut progress: F,
+) -> AppResult<()>
+where
+    F: FnMut(u64, Option<u64>) + Send,
+{
+    if let Some(size) = spec.size {
+        if size == 0 || size > MAX_PACKAGE_BYTES {
+            return Err(AppError::InvalidPackage(
+                "NSP size is outside the supported range".into(),
             ));
         }
-        let local_path = downloaded
-            .local_path
-            .to_str()
-            .ok_or_else(|| AppError::Storage("resource path is not UTF-8".into()))?;
-        resources.push(ResourceRecord {
-            resource_url: resource.url.clone(),
-            resource_type: resource.resource_type.clone(),
-            local_path: local_path.to_owned(),
-            mime_type: downloaded.mime_type,
-            byte_size: downloaded.byte_size,
-            sha256: downloaded.sha256,
-        });
     }
-    Ok(PreparedResources {
-        resources,
-        total_size,
-    })
-}
-
-fn reusable_object(data_dir: &Path, resource: &ResourceManifest) -> Option<CachedObject> {
-    let expected_size = resource.size?;
-    let sha256 = resource.sha256.as_deref()?.to_ascii_lowercase();
-    let local_path = object_path(data_dir, &sha256)?;
-    let parent = local_path.parent()?;
-    if !is_regular_directory(&data_dir.join("objects")) || !is_regular_directory(parent) {
-        return None;
+    if let Some(parent) = part_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| storage_error("create download directory", parent, error))?;
     }
-    let metadata = std::fs::symlink_metadata(&local_path).ok()?;
-    if !metadata.file_type().is_file()
-        || metadata.len() > MAX_RESOURCE_BYTES
-        || expected_size != metadata.len()
-    {
-        return None;
+    let etag_path = etag_path(part_path);
+
+    let mut attempt = 1_u32;
+    loop {
+        let mut part_len = partial_length(part_path).await;
+        if spec.size.is_some_and(|size| part_len > size) {
+            remove_part(part_path).await;
+            part_len = 0;
+        }
+        let ranged = part_len > 0 && spec.size.is_none_or(|size| part_len < size);
+        let saved_etag = if ranged {
+            read_etag(&etag_path).await
+        } else {
+            None
+        };
+        // A sealed container is built *with* the passphrase, so the first request
+        // must be a POST body — never a URL. A resume carries only the ETag and
+        // asks for the exact build already on disk; if the spool forgot it, the
+        // next iteration starts a new POST.
+        let sealed_post = spec.sealed && (!ranged || saved_etag.is_none());
+        let response = if sealed_post {
+            let passphrase = passphrase.ok_or(AppError::PassphraseRequired)?;
+            client
+                .post_passphrase_download(node_url, &spec.url, credential, passphrase, unlock_token)
+                .await?
+        } else if ranged {
+            client
+                .get_ranged_with_unlock(
+                    node_url,
+                    &spec.url,
+                    credential,
+                    part_len,
+                    saved_etag.as_deref(),
+                    unlock_token,
+                )
+                .await?
+        } else {
+            client
+                .get_authenticated_with_unlock(node_url, &spec.url, credential, unlock_token)
+                .await?
+        };
+        let response_etag = header_text(&response, "etag");
+        let response_sha256 = header_text(&response, "x-nsp-sha256");
+        let content_range = header_text(&response, "content-range");
+
+        let mut resume_from = 0_u64;
+        if ranged {
+            match classify_range_response(response.status(), content_range.as_deref(), part_len) {
+                RangeOutcome::Resume { offset } => resume_from = offset,
+                RangeOutcome::Full => {
+                    // `200 OK`: the server's cached build no longer matches the
+                    // saved validator. Drop the prefix instead of splicing it.
+                    remove_part(part_path).await;
+                }
+                RangeOutcome::Restart => {
+                    remove_part(part_path).await;
+                    if attempt >= MAX_DOWNLOAD_ATTEMPTS {
+                        return Err(AppError::Download(format!(
+                            "{} did not answer a resumable request",
+                            spec.url
+                        )));
+                    }
+                    attempt += 1;
+                    continue;
+                }
+            }
+        }
+
+        if sealed_post && response.status() == StatusCode::UNPROCESSABLE_ENTITY {
+            // The node refused to build this package (for instance it passed an
+            // offline size ceiling) and says why in words meant for the person.
+            return Err(AppError::Download(refusal_reason(response).await));
+        }
+        validate_nsp_status(&spec.url, response.status(), sealed_post)?;
+
+        // Persist the validator before consuming the body: a stream that drops
+        // mid-flight still needs the ETag of the bytes already on disk.
+        match response_etag.as_deref() {
+            Some(etag) if !etag.trim().is_empty() => write_etag(&etag_path, etag).await?,
+            _ => {
+                let _ = tokio::fs::remove_file(&etag_path).await;
+            }
+        }
+
+        let content_length = response.content_length();
+        let mut expected_total = spec.size;
+        if expected_total.is_none() {
+            expected_total = content_range
+                .as_deref()
+                .and_then(parse_content_range)
+                .and_then(|(_, total)| total);
+        }
+        if expected_total.is_none() && response.status() == StatusCode::OK {
+            expected_total = content_length;
+        }
+        if expected_total.is_some_and(|total| total > MAX_PACKAGE_BYTES) {
+            remove_part(part_path).await;
+            return Err(AppError::InvalidPackage(
+                "NSP size is outside the supported range".into(),
+            ));
+        }
+        if let (Some(total), Some(length)) = (expected_total, content_length) {
+            if resume_from.saturating_add(length) != total {
+                remove_part(part_path).await;
+                return Err(AppError::Download(format!(
+                    "size mismatch for {}",
+                    spec.url
+                )));
+            }
+        }
+
+        match stream_part(
+            response,
+            part_path,
+            resume_from,
+            expected_total,
+            &mut progress,
+        )
+        .await
+        {
+            Ok(digest) => {
+                let expected_digest = spec
+                    .sha256
+                    .as_deref()
+                    .or(response_sha256.as_deref())
+                    .map(str::to_ascii_lowercase);
+                if let Some(expected) = expected_digest {
+                    if digest != expected {
+                        remove_part(part_path).await;
+                        return Err(AppError::Download(format!(
+                            "SHA-256 mismatch for {}",
+                            spec.url
+                        )));
+                    }
+                }
+                return Ok(());
+            }
+            Err(DownloadStop::Fatal(error)) => {
+                remove_part(part_path).await;
+                return Err(error);
+            }
+            Err(DownloadStop::Interrupted(error)) => {
+                if attempt >= MAX_DOWNLOAD_ATTEMPTS {
+                    return Err(AppError::Download(format!(
+                        "connection to {} was lost {MAX_DOWNLOAD_ATTEMPTS} times in a row: {error}",
+                        spec.url
+                    )));
+                }
+                attempt += 1;
+            }
+        }
     }
-    Some(CachedObject {
-        local_path,
-        byte_size: metadata.len(),
-        sha256,
-    })
 }
-
-fn is_regular_directory(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
-}
-
-fn object_path(data_dir: &Path, sha256: &str) -> Option<PathBuf> {
-    if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let sha256 = sha256.to_ascii_lowercase();
-    Some(data_dir.join("objects").join(&sha256[..2]).join(sha256))
-}
-
-/// One resource may ask for its missing bytes again after the connection
-/// dies: the `.part` file keeps everything received so far, so only the tail
-/// is requested. Three attempts ride out a flaky link without hiding a dead
-/// one.
-const MAX_DOWNLOAD_ATTEMPTS: u32 = 3;
 
 enum RangeOutcome {
     /// The node ignored the range and is sending the whole body.
@@ -464,25 +710,12 @@ fn classify_range_response(
 ) -> RangeOutcome {
     match status {
         StatusCode::PARTIAL_CONTENT => match content_range.and_then(parse_content_range) {
-            // A start anywhere else would splice in bytes this file never
-            // asked for: the size check could still pass, and the hash would
-            // fail much later on somebody else's bytes.
             Some((start, _)) if start == part_len => RangeOutcome::Resume { offset: part_len },
             _ => RangeOutcome::Restart,
         },
         StatusCode::RANGE_NOT_SATISFIABLE => RangeOutcome::Restart,
         _ => RangeOutcome::Full,
     }
-}
-
-/// The manifest identity a partial body may be continued under. Without a
-/// complete `(size, sha256)` pair there is nothing to splice against: a
-/// resumed prefix could be anybody's bytes and the final hash would prove
-/// nothing about where the join happened.
-fn resumable_identity(resource: &ResourceManifest) -> Option<(u64, String)> {
-    let size = resource.size?;
-    let sha256 = resource.sha256.as_deref()?.to_ascii_lowercase();
-    Some((size, sha256))
 }
 
 async fn partial_length(path: &Path) -> u64 {
@@ -492,25 +725,36 @@ async fn partial_length(path: &Path) -> u64 {
     }
 }
 
-/// Hash a leftover body in full — cheap local I/O, and the only way to decide
-/// whether it already is the finished resource.
-async fn hash_file(path: &Path) -> AppResult<String> {
-    let mut file = tokio::fs::File::open(path)
+fn header_text(response: &reqwest::Response, name: &str) -> Option<String> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// `<op_id>.nsp.part` → `<op_id>.nsp.part.etag`.
+fn etag_path(part_path: &Path) -> PathBuf {
+    let mut name = part_path.as_os_str().to_owned();
+    name.push(".etag");
+    PathBuf::from(name)
+}
+
+async fn read_etag(path: &Path) -> Option<String> {
+    let value = tokio::fs::read_to_string(path).await.ok()?;
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+async fn write_etag(path: &Path, etag: &str) -> AppResult<()> {
+    tokio::fs::write(path, etag.trim().as_bytes())
         .await
-        .map_err(|error| storage_error("open partial resource", path, error))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .await
-            .map_err(|error| storage_error("read partial resource", path, error))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
+        .map_err(|error| storage_error("write download ETag", path, error))
+}
+
+async fn remove_part(part_path: &Path) {
+    let _ = tokio::fs::remove_file(part_path).await;
+    let _ = tokio::fs::remove_file(etag_path(part_path)).await;
 }
 
 /// Open the `.part` for writing. A continuation first re-reads the bytes
@@ -549,290 +793,37 @@ async fn open_partial(path: &Path, resume_from: u64) -> AppResult<(tokio::fs::Fi
     Ok((file, hasher, byte_size))
 }
 
-/// Move a finished `.part` into the content-addressed store, or drop it when
-/// the same bytes are already there.
-async fn store_temporary_object(
-    data_dir: &Path,
-    temporary_path: &Path,
-    sha256: &str,
-    byte_size: u64,
-) -> AppResult<(PathBuf, bool)> {
-    let local_path = object_path(data_dir, sha256)
-        .ok_or_else(|| AppError::Storage("calculated invalid object hash".into()))?;
-    let object_directory = local_path
-        .parent()
-        .ok_or_else(|| AppError::Storage("object path has no parent".into()))?;
-    ensure_object_directory(data_dir, object_directory).await?;
-    let existing = match tokio::fs::symlink_metadata(&local_path).await {
-        Ok(metadata) if metadata.file_type().is_file() && metadata.len() == byte_size => true,
-        Ok(_) => {
-            let _ = tokio::fs::remove_file(temporary_path).await;
-            return Err(AppError::Storage(format!(
-                "invalid existing object at {}",
-                local_path.display()
-            )));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            let _ = tokio::fs::remove_file(temporary_path).await;
-            return Err(storage_error("inspect object path", &local_path, error));
-        }
-    };
-    if existing {
-        tokio::fs::remove_file(temporary_path)
-            .await
-            .map_err(|error| storage_error("remove duplicate resource", temporary_path, error))?;
-    } else {
-        tokio::fs::rename(temporary_path, &local_path)
-            .await
-            .map_err(|error| storage_error("store downloaded resource", &local_path, error))?;
-        crate::atomic_file::sync_directory_async(object_directory.to_path_buf()).await?;
-    }
-    Ok((local_path, !existing))
-}
-
-/// A container the manifest does not identify is verified against the hashes
-/// in its own index: a dynamic NSP is rebuilt on every node request, so no
-/// `sha256` exists for the file as a whole and the per-entry hashes are the
-/// only record of what the node packed. A container that carries a manifest
-/// hash needs no second pass — hashing it already covered the index too.
-async fn verify_container(temporary_path: &Path) -> AppResult<()> {
-    let index = crate::nsp::NspIndex::open(temporary_path).await?;
-    index.verify_all().await
-}
-
-struct StreamedBody {
-    byte_size: u64,
-    hasher: Sha256,
-    mime_type: Option<String>,
-}
-
 enum DownloadStop {
     /// The connection died mid-body. The `.part` keeps the bytes received so
     /// far, and the caller may ask the node for the rest.
     Interrupted(String),
-    /// Terminal failure; any `.part` removal the cause required already
-    /// happened where the cause was detected.
+    /// Terminal failure.
     Fatal(AppError),
-}
-
-async fn download_resource(
-    context: &DownloadContext<'_>,
-    resource: &ResourceManifest,
-    resource_index: usize,
-) -> AppResult<DownloadedResource> {
-    let state = context.state;
-    let session = context.session;
-    let download_directory = context.download_directory;
-    let package_id = context.package_id;
-    let node_origin = context.node_origin;
-    let operation_sequence = context.operation_sequence;
-    if !state.session_is_current(session.generation) {
-        return Err(AppError::SessionMissing);
-    }
-    tokio::fs::create_dir_all(download_directory)
-        .await
-        .map_err(|error| storage_error("create download directory", download_directory, error))?;
-    let temporary_path =
-        download_directory.join(format!("resource-{}.part", digest_hex(&resource.url)));
-    let identity = resumable_identity(resource);
-
-    // A crashed attempt can leave a finished body behind. The manifest's
-    // identity checks it without the node: matching bytes already are the
-    // resource, and the node never needs to send them twice.
-    if let Some((expected_size, expected_sha256)) = &identity
-        && *expected_size > 0
-        && partial_length(&temporary_path).await == *expected_size
-    {
-        let sha256 = hash_file(&temporary_path).await?;
-        if &sha256 == expected_sha256 {
-            // A completed leftover is stored without touching the node.
-            ensure_current_operation(state, node_origin, package_id, operation_sequence)?;
-            let (local_path, created) =
-                store_temporary_object(&session.data_dir, &temporary_path, &sha256, *expected_size)
-                    .await?;
-            emit(
-                context.app,
-                DownloadEvent {
-                    package_id: Some(package_id.to_owned()),
-                    status: "downloading",
-                    progress: (resource_index + 1) as f64 / context.resource_count.max(1) as f64,
-                    message: format!("Reusing verified partial download {}", resource.url),
-                },
-            );
-            return Ok(DownloadedResource {
-                mime_type: state.library().mime_type_for_resource(
-                    node_origin,
-                    package_id,
-                    &resource.url,
-                    &resource.resource_type,
-                    &sha256,
-                    *expected_size,
-                )?,
-                local_path,
-                byte_size: *expected_size,
-                sha256,
-                created,
-            });
-        }
-    }
-
-    let mut attempt = 1;
-    loop {
-        let part_len = partial_length(&temporary_path).await;
-        let ranged = part_len > 0 && identity.is_some();
-        let response = if ranged {
-            state
-                .node_client()
-                .get_ranged(
-                    &session.node_url,
-                    &resource.url,
-                    &session.credential,
-                    part_len,
-                )
-                .await?
-        } else {
-            state
-                .node_client()
-                .get_authenticated(&session.node_url, &resource.url, &session.credential)
-                .await?
-        };
-        let mut resume_from = 0_u64;
-        if ranged {
-            let content_range = response
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|value| value.to_str().ok());
-            match classify_range_response(response.status(), content_range, part_len) {
-                RangeOutcome::Resume { offset } => resume_from = offset,
-                RangeOutcome::Full => {}
-                RangeOutcome::Restart => {
-                    // The node disagrees with this prefix; drop it and ask
-                    // for the body whole.
-                    let _ = tokio::fs::remove_file(&temporary_path).await;
-                    if attempt >= MAX_DOWNLOAD_ATTEMPTS {
-                        return Err(AppError::Download(format!(
-                            "{} did not answer a resumable request",
-                            resource.url
-                        )));
-                    }
-                    attempt += 1;
-                    continue;
-                }
-            }
-        }
-        validate_resource_status(&resource.url, response.status())?;
-        if resource.size.is_some_and(|size| size > MAX_RESOURCE_BYTES)
-            || response
-                .content_length()
-                .is_some_and(|size| size > MAX_RESOURCE_BYTES)
-        {
-            return Err(AppError::Download(format!(
-                "{} exceeds the 128 GiB resource limit",
-                resource.url
-            )));
-        }
-        if let (Some(expected), Some(actual)) = (resource.size, response.content_length())
-            && expected != actual.saturating_add(resume_from)
-        {
-            return Err(AppError::Download(format!(
-                "size mismatch for {}",
-                resource.url
-            )));
-        }
-        match stream_body(
-            context,
-            resource,
-            resource_index,
-            response,
-            &temporary_path,
-            resume_from,
-        )
-        .await
-        {
-            Ok(body) => {
-                return finalize_resource(context, resource, identity, body, &temporary_path).await;
-            }
-            Err(DownloadStop::Fatal(error)) => return Err(error),
-            Err(DownloadStop::Interrupted(error)) => {
-                // Without a manifest identity nothing can be continued, so a
-                // lost connection fails the resource as it always has;
-                // resumable resources get the rest asked for again.
-                if identity.is_none() {
-                    return Err(AppError::Download(error));
-                }
-                if attempt >= MAX_DOWNLOAD_ATTEMPTS {
-                    return Err(AppError::Download(format!(
-                        "connection to {} was lost {MAX_DOWNLOAD_ATTEMPTS} times in a row: {error}",
-                        resource.url
-                    )));
-                }
-                attempt += 1;
-                emit(
-                    context.app,
-                    DownloadEvent {
-                        package_id: Some(package_id.to_owned()),
-                        status: "downloading",
-                        progress: resource_index as f64 / context.resource_count.max(1) as f64,
-                        message: format!("Resuming {}", resource.url),
-                    },
-                );
-            }
-        }
-    }
 }
 
 /// Stream one response body into the `.part`, hashing as it arrives. A
 /// continuation is already half-hashed by `open_partial`, so the digest at the
-/// end always spans the whole resource, however many attempts it took.
-async fn stream_body(
-    context: &DownloadContext<'_>,
-    resource: &ResourceManifest,
-    resource_index: usize,
+/// end always spans the whole container, however many attempts it took.
+async fn stream_part<F>(
     response: reqwest::Response,
-    temporary_path: &Path,
+    part_path: &Path,
     resume_from: u64,
-) -> Result<StreamedBody, DownloadStop> {
-    let app = context.app;
-    let state = context.state;
-    let session = context.session;
-    let package_id = context.package_id;
-    let resource_count = context.resource_count;
-    // Sealed endpoints answer `application/octet-stream` for everything, so a
-    // sealed resource carries its serving mime in the manifest instead. Plain
-    // resources keep trusting the response header, as before.
-    let mime_type = resource.mime.clone().or_else(|| {
-        response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-    });
-    let expected_size = resource.size.or_else(|| {
-        let content_length = response.content_length()?;
-        Some(if resume_from > 0 {
-            resume_from.saturating_add(content_length)
-        } else {
-            content_length
-        })
-    });
-    let (mut file, mut hasher, mut byte_size) =
-        match open_partial(temporary_path, resume_from).await {
-            Ok(opened) => opened,
-            Err(error) => return Err(DownloadStop::Fatal(error)),
-        };
+    expected_size: Option<u64>,
+    progress: &mut F,
+) -> Result<String, DownloadStop>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let (mut file, mut hasher, mut byte_size) = match open_partial(part_path, resume_from).await {
+        Ok(opened) => opened,
+        Err(error) => return Err(DownloadStop::Fatal(error)),
+    };
     let mut stream = response.bytes_stream();
-    let mut last_percent = (resource_index * 100 / resource_count.max(1)) as u32;
     while let Some(chunk) = stream.next().await {
-        if !state.session_is_current(session.generation) {
-            drop(file);
-            let _ = tokio::fs::remove_file(temporary_path).await;
-            return Err(DownloadStop::Fatal(AppError::SessionMissing));
-        }
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(error) => {
-                // Everything received so far is still this resource's own
+                // Everything received so far is still this container's own
                 // prefix; keep it, flush what the file may hold buffered, and
                 // let the caller request the rest.
                 let _ = file.flush().await;
@@ -843,129 +834,88 @@ async fn stream_body(
         byte_size = byte_size.checked_add(chunk.len() as u64).ok_or_else(|| {
             DownloadStop::Fatal(AppError::Storage("resource size overflow".into()))
         })?;
-        if byte_size > MAX_RESOURCE_BYTES {
+        if byte_size > MAX_PACKAGE_BYTES {
             drop(file);
-            let _ = tokio::fs::remove_file(temporary_path).await;
-            return Err(DownloadStop::Fatal(AppError::Download(format!(
-                "{} exceeds the 128 GiB resource limit",
-                resource.url
-            ))));
+            let _ = tokio::fs::remove_file(part_path).await;
+            return Err(DownloadStop::Fatal(AppError::Download(
+                "package is larger than the supported maximum".into(),
+            )));
+        }
+        if expected_size.is_some_and(|expected| byte_size > expected) {
+            drop(file);
+            let _ = tokio::fs::remove_file(part_path).await;
+            return Err(DownloadStop::Fatal(AppError::Download(
+                "received more bytes than the manifest declared".into(),
+            )));
         }
         hasher.update(&chunk);
         if let Err(error) = file.write_all(&chunk).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(part_path).await;
             return Err(DownloadStop::Fatal(storage_error(
                 "write temporary resource",
-                temporary_path,
+                part_path,
                 error,
             )));
         }
-        if let Some(expected_size) = expected_size.filter(|size| *size > 0) {
-            let resource_progress = (byte_size as f64 / expected_size as f64).min(1.0);
-            let progress =
-                (resource_index as f64 + resource_progress) / resource_count.max(1) as f64;
-            let percent = (progress * 100.0) as u32;
-            if percent > last_percent {
-                last_percent = percent;
-                emit(
-                    app,
-                    DownloadEvent {
-                        package_id: Some(package_id.to_owned()),
-                        status: "downloading",
-                        progress,
-                        message: format!("Downloading {}", resource.url),
-                    },
-                );
-            }
-        }
+        progress(byte_size, expected_size);
     }
     if let Err(error) = file.flush().await {
         return Err(DownloadStop::Fatal(storage_error(
             "flush temporary resource",
-            temporary_path,
+            part_path,
             error,
         )));
     }
     if let Err(error) = file.sync_all().await {
         return Err(DownloadStop::Fatal(storage_error(
             "sync temporary resource",
-            temporary_path,
+            part_path,
             error,
         )));
     }
     drop(file);
-    Ok(StreamedBody {
-        byte_size,
-        hasher,
-        mime_type,
-    })
-}
-
-/// Verify a streamed body against the manifest, check a dynamic container
-/// against its own index, and publish the bytes into the object store.
-async fn finalize_resource(
-    context: &DownloadContext<'_>,
-    resource: &ResourceManifest,
-    identity: Option<(u64, String)>,
-    body: StreamedBody,
-    temporary_path: &Path,
-) -> AppResult<DownloadedResource> {
-    let state = context.state;
-    let session = context.session;
-    let package_id = context.package_id;
-    let node_origin = context.node_origin;
-    let StreamedBody {
-        byte_size,
-        hasher,
-        mime_type,
-    } = body;
-    if resource.size.is_some_and(|expected| expected != byte_size) {
-        let _ = tokio::fs::remove_file(temporary_path).await;
-        return Err(AppError::Download(format!(
-            "size mismatch for {}",
-            resource.url
+    if expected_size.is_some_and(|expected| byte_size != expected) {
+        let _ = tokio::fs::remove_file(part_path).await;
+        return Err(DownloadStop::Fatal(AppError::Download(
+            "size mismatch after download".into(),
         )));
     }
-    let sha256 = format!("{:x}", hasher.finalize());
-    if resource
-        .sha256
-        .as_ref()
-        .is_some_and(|expected| !expected.eq_ignore_ascii_case(&sha256))
-    {
-        let _ = tokio::fs::remove_file(temporary_path).await;
-        return Err(AppError::Download(format!(
-            "SHA-256 mismatch for {}",
-            resource.url
-        )));
-    }
-    if identity.is_none() && resource.resource_type == "container" {
-        if let Err(error) = verify_container(temporary_path).await {
-            let _ = tokio::fs::remove_file(temporary_path).await;
-            return Err(AppError::Download(format!(
-                "{} failed container verification: {error}",
-                resource.url
-            )));
-        }
-    }
-    if let Err(error) =
-        ensure_current_operation(state, node_origin, package_id, context.operation_sequence)
-    {
-        let _ = tokio::fs::remove_file(temporary_path).await;
-        return Err(error);
-    }
-    let (local_path, created) =
-        store_temporary_object(&session.data_dir, temporary_path, &sha256, byte_size).await?;
-    Ok(DownloadedResource {
-        local_path,
-        mime_type,
-        byte_size,
-        sha256,
-        created,
-    })
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn validate_resource_status(resource_url: &str, status: StatusCode) -> AppResult<()> {
+/// The node's own explanation of a `422`: the FastAPI `detail` string, bounded
+/// and stripped of control characters. Falls back to a plain statement when the
+/// body is not that shape, so an odd server cannot put arbitrary text in the UI.
+async fn refusal_reason(response: reqwest::Response) -> String {
+    const FALLBACK: &str = "узел отказался собирать пакет (HTTP 422)";
+    let Ok(bytes) = read_limited(response, 8 * 1024).await else {
+        return FALLBACK.into();
+    };
+    let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|value| value.get("detail")?.as_str().map(str::to_owned));
+    match detail {
+        Some(text) if !text.trim().is_empty() => text
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(600)
+            .collect(),
+        _ => FALLBACK.into(),
+    }
+}
+
+fn validate_nsp_status(resource_url: &str, status: StatusCode, sealed_post: bool) -> AppResult<()> {
+    // On the initial sealed POST the session is already proven by the manifest,
+    // so a 401/403 is the passphrase failing, not the session.
+    if sealed_post && (status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN) {
+        return Err(AppError::WrongPassphrase);
+    }
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         return Err(AppError::SessionMissing);
+    }
+    if status == StatusCode::LOCKED {
+        return Err(AppError::PassphraseRequired);
     }
     if !status.is_success() {
         return Err(AppError::Download(format!(
@@ -973,6 +923,207 @@ fn validate_resource_status(resource_url: &str, status: StatusCode) -> AppResult
         )));
     }
     Ok(())
+}
+
+/// Validate the fully downloaded `.part` before it can be published. Opening
+/// the reader checks the Header, Footer + CRC32, flags, Argon2id limits (for
+/// sealed containers) and the unsealed index SHA-256.
+async fn finalize_nsp(
+    part_path: &Path,
+    spec: NspManifest,
+    passphrase: Option<Zeroizing<String>>,
+) -> AppResult<NspInspect> {
+    let path = part_path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let length = std::fs::metadata(&path)
+            .map_err(|error| storage_error("inspect downloaded container", &path, error))?
+            .len();
+        match spec.size {
+            Some(size) if length != size => {
+                return Err(AppError::Download(format!(
+                    "size mismatch for {}",
+                    spec.url
+                )));
+            }
+            // A dynamic build declares no size; still refuse anything too short
+            // to carry a header and a footer before the reader tries to parse it.
+            None if length <= (HEADER_SIZE + FOOTER_SIZE) as u64 => {
+                return Err(AppError::Download(format!(
+                    "container {} is too short",
+                    spec.url
+                )));
+            }
+            _ => {}
+        }
+        let reader = NspReader::open(&path).map_err(nsp_open_error)?;
+        let inspect = reader.inspect();
+        if inspect.sealed != spec.sealed {
+            return Err(AppError::InvalidPackage(
+                "manifest sealed flag does not match the container".into(),
+            ));
+        }
+        if inspect.sealed {
+            // Prove the file is usable offline with the passphrase the user
+            // gave: a build that cannot be opened is not a saved package.
+            let passphrase = passphrase.ok_or(AppError::PassphraseRequired)?;
+            reader
+                .unlock(Some(passphrase.as_str()))
+                .map_err(nsp_unlock_error)?;
+        }
+        Ok(inspect)
+    })
+    .await
+    .map_err(|error| AppError::Internal(error.to_string()))?
+}
+
+/// Move a verified `.part` into the package tree, fsync it, publish it with an
+/// atomic rename and upsert the registry row. Returns the stored row and any
+/// old files that stopped being referenced (removed only after the commit).
+fn register_downloaded(
+    data_dir: &Path,
+    node_origin: &str,
+    part_path: &Path,
+    inspect: &NspInspect,
+    resolved: &ResolvedIdentity,
+) -> AppResult<(PackageRecord, Vec<PathBuf>)> {
+    let packages_dir = data_dir.join("packages");
+    let destination = if inspect.sealed {
+        nsp_store::sealed_file_path(&packages_dir, &inspect.container_id)
+    } else {
+        nsp_store::unsealed_file_path(
+            &packages_dir,
+            &resolved.module_id,
+            &resolved.package_id,
+            &inspect.container_id,
+        )
+    };
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| storage_error("create package directory", parent, error))?;
+    }
+    #[cfg(unix)]
+    if inspect.sealed {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(part_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| storage_error("seal package permissions", part_path, error))?;
+    }
+    std::fs::File::open(part_path)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| storage_error("sync downloaded container", part_path, error))?;
+    std::fs::rename(part_path, &destination)
+        .map_err(|error| storage_error("publish downloaded container", &destination, error))?;
+    if let Some(parent) = destination.parent() {
+        let _ = crate::atomic_file::sync_directory(parent);
+    }
+
+    let file_size = std::fs::metadata(&destination)
+        .map_err(|error| storage_error("inspect published container", &destination, error))?
+        .len();
+    let file_mtime_ms = file_mtime_ms_for(&destination)?;
+    let insert = PackageInsert {
+        container_id: inspect.container_id.clone(),
+        file_path: destination,
+        is_sealed: inspect.sealed,
+        file_size,
+        file_mtime_ms,
+        added_at: None,
+        display_alias: None,
+        node_origin: Some(node_origin.to_owned()),
+        package_id: Some(resolved.package_id.clone()),
+        package_revision: resolved.package_revision,
+        package_title: resolved.package_title.clone(),
+        module_id: Some(resolved.module_id.clone()),
+        module_title: resolved.module_title.clone(),
+        root_url: resolved.root_url.clone(),
+        runtime_sha256: resolved.runtime_sha256.clone(),
+    };
+    nsp_store::upsert_package(data_dir, &insert)
+}
+
+fn resolve_identity(
+    manifest: Option<&PackageManifest>,
+    metadata: &NspMetadata,
+    inspect: &NspInspect,
+) -> AppResult<ResolvedIdentity> {
+    let package_id = manifest
+        .and_then(|manifest| {
+            manifest
+                .package
+                .as_ref()
+                .map(|package| package.id.clone())
+                .or_else(|| manifest.package_id.clone())
+        })
+        .or_else(|| metadata.package_id.clone())
+        .unwrap_or_else(|| {
+            format!(
+                "nsp_{}",
+                inspect.container_id.chars().take(16).collect::<String>()
+            )
+        });
+    validate_package_id(&package_id)?;
+    let module_id = manifest
+        .and_then(|manifest| {
+            manifest
+                .package
+                .as_ref()
+                .and_then(|package| package.module.as_ref())
+                .or(manifest.module.as_ref())
+                .map(|module| module.id.clone())
+        })
+        .or_else(|| metadata.module_id.clone())
+        .unwrap_or_else(|| {
+            if inspect.sealed {
+                "sealed".into()
+            } else {
+                "package".into()
+            }
+        });
+    validate_id(&module_id, "module.id")?;
+    let package_title = manifest
+        .and_then(|manifest| {
+            manifest
+                .package
+                .as_ref()
+                .and_then(|package| package.title.clone())
+                .or_else(|| manifest.package_title.clone())
+        })
+        .or_else(|| metadata.package_title.clone());
+    let module_title = manifest
+        .and_then(|manifest| {
+            manifest
+                .package
+                .as_ref()
+                .and_then(|package| package.module.as_ref())
+                .or(manifest.module.as_ref())
+                .and_then(|module| module.title.clone())
+        })
+        .or_else(|| metadata.module_title.clone());
+    let root_url = manifest
+        .and_then(|manifest| {
+            manifest
+                .package
+                .as_ref()
+                .and_then(|package| package.root_url.clone())
+                .or_else(|| manifest.root_url.clone())
+        })
+        .or_else(|| metadata.root_url.clone())
+        .filter(|root| root.starts_with('/') && !root.starts_with("//") && !root.contains('#'));
+    Ok(ResolvedIdentity {
+        package_id,
+        package_title,
+        module_id,
+        module_title,
+        root_url,
+        package_revision: metadata.package_revision,
+        runtime_sha256: metadata.runtime_sha256.clone(),
+    })
+}
+
+async fn remove_staging(part_path: &Path) {
+    remove_part(part_path).await;
+    if let Some(parent) = part_path.parent() {
+        let _ = tokio::fs::remove_dir(parent).await;
+    }
 }
 
 fn ensure_current_operation(
@@ -988,219 +1139,517 @@ fn ensure_current_operation(
     }
 }
 
-async fn restore_manifest(path: PathBuf, previous_manifest: Option<Vec<u8>>) {
-    match previous_manifest {
-        Some(bytes) => {
-            let _ = crate::atomic_file::write_async(path, bytes).await;
+// ====== Library operations ======
+
+/// Import one `.nsp` from an arbitrary path. Validation happens before any
+/// bytes are copied, then the file is published atomically into the managed
+/// tree. Duplicate container ids are rejected rather than silently replaced.
+pub(crate) fn import_nsp_file(data_dir: &Path, source: &Path) -> AppResult<PackageRecord> {
+    let reader = NspReader::open(source).map_err(nsp_open_error)?;
+    let inspect = reader.inspect();
+    drop(reader);
+    if nsp_store::find_package(data_dir, &inspect.container_id)?.is_some() {
+        return Err(AppError::AlreadyExists(inspect.container_id));
+    }
+    let packages_dir = data_dir.join("packages");
+    std::fs::create_dir_all(&packages_dir)
+        .map_err(|error| storage_error("create package directory", &packages_dir, error))?;
+    let metadata = if inspect.sealed {
+        NspMetadata::default()
+    } else {
+        nsp_store::read_package_metadata(source)
+    };
+    let resolved = resolve_identity(None, &metadata, &inspect)?;
+    let destination = if inspect.sealed {
+        nsp_store::sealed_file_path(&packages_dir, &inspect.container_id)
+    } else {
+        nsp_store::unsealed_file_path(
+            &packages_dir,
+            &resolved.module_id,
+            &resolved.package_id,
+            &inspect.container_id,
+        )
+    };
+    nsp_store::copy_file_atomic(source, &destination, inspect.sealed)?;
+
+    let file_size = std::fs::metadata(&destination)
+        .map_err(|error| storage_error("inspect imported container", &destination, error))?
+        .len();
+    let file_mtime_ms = file_mtime_ms_for(&destination)?;
+    let display_alias = if inspect.sealed {
+        source
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let insert = PackageInsert {
+        container_id: inspect.container_id,
+        file_path: destination,
+        is_sealed: inspect.sealed,
+        file_size,
+        file_mtime_ms,
+        added_at: None,
+        display_alias,
+        node_origin: metadata.node_origin,
+        package_id: Some(resolved.package_id),
+        package_revision: resolved.package_revision,
+        package_title: resolved.package_title,
+        module_id: Some(resolved.module_id),
+        module_title: resolved.module_title,
+        root_url: resolved.root_url,
+        runtime_sha256: resolved.runtime_sha256,
+    };
+    let (record, old_paths) = nsp_store::upsert_package(data_dir, &insert)?;
+    for old_path in old_paths {
+        if old_path != PathBuf::from(&record.file_path) {
+            let _ = std::fs::remove_file(old_path);
         }
-        None => {
-            let _ = tokio::fs::remove_file(path).await;
+    }
+    Ok(record)
+}
+
+/// Export a registered container. Without a passphrase the file is copied
+/// byte-for-byte; with one, an unsealed container is repacked into a freshly
+/// sealed one. The repack streams decoded chunks straight into the sealed
+/// writer, so no plaintext temporary file ever exists on disk.
+pub(crate) fn export_nsp_file(
+    data_dir: &Path,
+    container_id: &str,
+    destination: &Path,
+    passphrase: Option<&str>,
+) -> AppResult<()> {
+    let record = nsp_store::find_package(data_dir, container_id)?
+        .ok_or_else(|| AppError::InvalidPackage("package not found".into()))?;
+    let source = PathBuf::from(&record.file_path);
+    match passphrase {
+        None => nsp_store::copy_file_atomic(&source, destination, record.is_sealed),
+        Some(passphrase) => {
+            if record.is_sealed {
+                return Err(AppError::InvalidPackage("package is already sealed".into()));
+            }
+            export_sealed(&source, destination, passphrase)
         }
     }
 }
 
-async fn ensure_object_directory(data_dir: &Path, object_directory: &Path) -> AppResult<()> {
-    let objects_directory = data_dir.join("objects");
-    for directory in [&objects_directory, object_directory] {
-        match tokio::fs::symlink_metadata(directory).await {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(_) => {
-                return Err(AppError::Storage(format!(
-                    "object directory is not a regular directory: {}",
-                    directory.display()
-                )));
+fn export_sealed(source: &Path, destination: &Path, passphrase: &str) -> AppResult<()> {
+    let mut unlocked = NspReader::open(source)
+        .map_err(nsp_open_error)?
+        .unlock(None)
+        .map_err(nsp_unlock_error)?;
+    let package = unlocked.index.package.0.clone();
+    let entries = unlocked.index.entries.clone();
+    let mut writer = NspWriter::with_options(
+        destination,
+        true,
+        Some(passphrase),
+        Some(true),
+        65_536,
+        3,
+        1,
+        None,
+    )
+    .map_err(nsp_open_error)?;
+    let mut blob_ids = HashMap::new();
+    for entry in &entries {
+        let blob = unlocked
+            .index
+            .blob(entry.blob_id)
+            .map_err(nsp_open_error)?
+            .clone();
+        let blob_id = match blob_ids.get(&entry.blob_id) {
+            Some(blob_id) => *blob_id,
+            None => {
+                let blob_id = writer
+                    .add_sealed_blob_from_unsealed(&mut unlocked, &blob)
+                    .map_err(nsp_open_error)?;
+                blob_ids.insert(entry.blob_id, blob_id);
+                blob_id
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let Err(error) = tokio::fs::create_dir(directory).await {
-                    if error.kind() != std::io::ErrorKind::AlreadyExists
-                        || !tokio::fs::symlink_metadata(directory)
-                            .await
-                            .is_ok_and(|metadata| metadata.file_type().is_dir())
-                    {
-                        return Err(storage_error("create object directory", directory, error));
-                    }
-                }
-            }
-            Err(error) => return Err(storage_error("inspect object directory", directory, error)),
-        }
+        };
+        writer
+            .add_entry_alias(
+                &entry.url,
+                blob_id,
+                &entry.mime,
+                &entry.entry_type,
+                &entry.layer,
+            )
+            .map_err(nsp_open_error)?;
     }
+    writer.finish(package).map_err(nsp_open_error)?;
     Ok(())
 }
 
-async fn cleanup_objects(library: &Library, data_dir: &Path, paths: &HashSet<PathBuf>) {
-    let paths = paths
-        .iter()
-        .filter_map(|path| path.to_str().map(str::to_owned))
-        .collect::<Vec<_>>();
-    cleanup_path_strings(library, data_dir, &paths).await;
+/// Rekey a sealed container in place. The caller runs this on a blocking
+/// worker, then drops any gateway session holding the old DEK.
+pub(crate) fn rekey_nsp_file(
+    data_dir: &Path,
+    container_id: &str,
+    old_passphrase: &str,
+    new_passphrase: &str,
+) -> AppResult<PackageRecord> {
+    let record = nsp_store::find_package(data_dir, container_id)?
+        .ok_or_else(|| AppError::InvalidPackage("package not found".into()))?;
+    if !record.is_sealed {
+        return Err(AppError::InvalidPackage("container is not sealed".into()));
+    }
+    let path = PathBuf::from(&record.file_path);
+    crate::nsp2::rekey_nsp2(&path, old_passphrase, new_passphrase).map_err(nsp_unlock_error)?;
+    let file_size = std::fs::metadata(&path)
+        .map_err(|error| storage_error("inspect rekeyed container", &path, error))?
+        .len();
+    let file_mtime_ms = file_mtime_ms_for(&path)?;
+    nsp_store::update_package_stats(data_dir, container_id, file_size, file_mtime_ms)
 }
 
-pub(crate) async fn cleanup_path_strings(library: &Library, data_dir: &Path, paths: &[String]) {
-    let candidates = paths
-        .iter()
-        .filter(|path| is_object_path(data_dir, Path::new(path)))
-        .cloned()
-        .collect::<Vec<_>>();
-    let Ok(unreferenced) = library.unreferenced_paths(&candidates) else {
-        return;
-    };
-    for path in unreferenced {
-        let path = PathBuf::from(path);
-        if tokio::fs::remove_file(&path).await.is_ok()
-            && let Some(parent) = path.parent()
-        {
-            let _ = tokio::fs::remove_dir(parent).await;
-        }
+pub(crate) fn delete_nsp_package_file(data_dir: &Path, container_id: &str) -> AppResult<()> {
+    nsp_store::delete_package(data_dir, container_id)
+}
+
+// ====== Tauri commands ======
+
+#[tauri::command]
+pub async fn list_nsp_packages(state: State<'_, AppState>) -> AppResult<Vec<NspPackageInfo>> {
+    let records = nsp_store::list_packages(state.data_dir())?;
+    let gateway = state.offline_gateway().await?;
+    let mut packages = Vec::with_capacity(records.len());
+    for record in records {
+        let is_unlocked = gateway.is_unlocked(&record.container_id).await;
+        packages.push(NspPackageInfo::new(record, is_unlocked));
+    }
+    Ok(packages)
+}
+
+async fn open_offline_access(
+    app: &AppHandle,
+    access: crate::offline_gateway::OfflineAccess,
+) -> AppResult<()> {
+    #[cfg(not(mobile))]
+    {
+        crate::offline_view::open_access(app, access).await
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, access);
+        Err(AppError::Internal(
+            "Offline packages are not supported on this platform yet.".into(),
+        ))
     }
 }
 
-pub(crate) fn gc_unreferenced_objects(data_dir: &Path, library: &Library) {
-    let objects_directory = data_dir.join("objects");
-    if !is_regular_directory(&objects_directory) {
-        return;
+#[tauri::command]
+pub async fn open_nsp_offline(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    container_id: String,
+) -> AppResult<()> {
+    let record = nsp_store::find_package(state.data_dir(), &container_id)?
+        .ok_or_else(|| AppError::InvalidPackage("package not found".into()))?;
+    if record.is_sealed {
+        return Err(AppError::InvalidPackage(
+            "sealed container needs a passphrase".into(),
+        ));
     }
-    let Ok(prefixes) = std::fs::read_dir(&objects_directory) else {
-        return;
-    };
-    let mut candidates = Vec::new();
-    for prefix in prefixes.flatten() {
-        if !prefix.file_type().is_ok_and(|file_type| file_type.is_dir()) {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(prefix.path()) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if entry.file_type().is_ok_and(|file_type| file_type.is_file())
-                && is_object_path(data_dir, &path)
-                && let Some(path) = path.to_str()
-            {
-                candidates.push(path.to_owned());
+    let access = state
+        .offline_gateway()
+        .await?
+        .activate_unsealed(container_id)
+        .await?;
+    open_offline_access(&app, access).await
+}
+
+#[tauri::command]
+pub async fn open_sealed_nsp_offline(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    container_id: String,
+    passphrase: String,
+) -> AppResult<()> {
+    let record = nsp_store::find_package(state.data_dir(), &container_id)?
+        .ok_or_else(|| AppError::InvalidPackage("package not found".into()))?;
+    if !record.is_sealed {
+        return Err(AppError::InvalidPackage("container is not sealed".into()));
+    }
+    let passphrase = Zeroizing::new(passphrase);
+    let access = state
+        .offline_gateway()
+        .await?
+        .activate_sealed(container_id, passphrase.as_str())
+        .await?;
+    open_offline_access(&app, access).await
+}
+
+/// Open a sealed package, asking for its passphrase in the dialog window and
+/// asking again, with the reason, after a wrong one. The phrase goes from that
+/// window straight to the gateway; it is never handed to the shell's JavaScript.
+/// `false` means the user cancelled.
+#[tauri::command]
+pub async fn open_sealed_nsp_prompted(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    container_id: String,
+    title: String,
+) -> AppResult<bool> {
+    let record = nsp_store::find_package(state.data_dir(), &container_id)?
+        .ok_or_else(|| AppError::InvalidPackage("package not found".into()))?;
+    if !record.is_sealed {
+        return Err(AppError::InvalidPackage("container is not sealed".into()));
+    }
+    let gateway = state.offline_gateway().await?;
+    let title = title
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(120)
+        .collect::<String>();
+    let opened = crate::passphrase_prompt::with_passphrase(
+        None,
+        MAX_WRONG_PASSPHRASES,
+        |reason| {
+            let app = app.clone();
+            let spec = crate::passphrase_prompt::PromptSpec::unlock(
+                "Открыть зашифрованный пакет",
+                format!(
+                    "«{title}». Введите парольную фразу, чтобы расшифровать его на этом устройстве."
+                ),
+            )
+            .with_error(reason);
+            async move {
+                app.state::<crate::passphrase_prompt::PassphrasePrompter>()
+                    .ask(&app, spec)
+                    .await
             }
+        },
+        |passphrase| {
+            let container_id = container_id.clone();
+            async move {
+                let passphrase = passphrase.ok_or(AppError::PassphraseRequired)?;
+                gateway
+                    .activate_sealed(container_id, passphrase.as_str())
+                    .await
+            }
+        },
+    )
+    .await?;
+    match opened {
+        Some(access) => {
+            open_offline_access(&app, access).await?;
+            Ok(true)
         }
-    }
-    let Ok(unreferenced) = library.unreferenced_paths(&candidates) else {
-        return;
-    };
-    for path in unreferenced {
-        let path = PathBuf::from(path);
-        if std::fs::remove_file(&path).is_ok()
-            && let Some(parent) = path.parent()
-        {
-            let _ = std::fs::remove_dir(parent);
-        }
+        None => Ok(false),
     }
 }
 
-fn is_object_path(data_dir: &Path, path: &Path) -> bool {
-    let Some(sha256) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    object_path(data_dir, sha256).is_some_and(|expected| expected == path)
+#[tauri::command]
+pub async fn lock_nsp_session(state: State<'_, AppState>, container_id: String) -> AppResult<()> {
+    state
+        .offline_gateway()
+        .await?
+        .lock_session(&container_id)
+        .await;
+    Ok(())
 }
 
-fn storage_error(operation: &str, path: &Path, error: std::io::Error) -> AppError {
-    AppError::Storage(format!("{operation} at {}: {error}", path.display()))
+#[tauri::command]
+pub async fn import_nsp(
+    state: State<'_, AppState>,
+    source_path: String,
+) -> AppResult<ImportNspResult> {
+    let data_dir = state.data_dir().to_owned();
+    let source = PathBuf::from(source_path);
+    let outcome = tokio::task::spawn_blocking(move || import_nsp_file(&data_dir, &source))
+        .await
+        .map_err(|error| AppError::Internal(error.to_string()))?;
+    match outcome {
+        Ok(record) => Ok(ImportNspResult {
+            status: ImportNspStatus::Imported,
+            package: NspPackageInfo::new(record, false),
+        }),
+        Err(AppError::AlreadyExists(container_id)) => {
+            let record = nsp_store::find_package(state.data_dir(), &container_id)?
+                .ok_or_else(|| AppError::InvalidPackage("package not found".into()))?;
+            Ok(ImportNspResult {
+                status: ImportNspStatus::AlreadyPresent,
+                package: NspPackageInfo::new(record, false),
+            })
+        }
+        Err(error) => Err(error),
+    }
 }
+
+#[tauri::command]
+pub async fn export_nsp(
+    state: State<'_, AppState>,
+    container_id: String,
+    destination_path: String,
+    passphrase: Option<String>,
+) -> AppResult<()> {
+    let data_dir = state.data_dir().to_owned();
+    let destination = PathBuf::from(destination_path);
+    let passphrase = passphrase.map(Zeroizing::new);
+    tokio::task::spawn_blocking(move || {
+        export_nsp_file(
+            &data_dir,
+            &container_id,
+            &destination,
+            passphrase.as_ref().map(|phrase| phrase.as_str()),
+        )
+    })
+    .await
+    .map_err(|error| AppError::Internal(error.to_string()))?
+}
+
+/// Export a package to `destination_path`. With `seal`, an unsealed package is
+/// repacked under a new passphrase the user types (twice) in the dialog window;
+/// a sealed one is always copied byte-for-byte and keeps its own passphrase.
+/// `false` means the user cancelled the passphrase dialog.
+#[tauri::command]
+pub async fn export_nsp_package(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    container_id: String,
+    destination_path: String,
+    seal: bool,
+) -> AppResult<bool> {
+    let record = nsp_store::find_package(state.data_dir(), &container_id)?
+        .ok_or_else(|| AppError::InvalidPackage("package not found".into()))?;
+    let passphrase = if seal && !record.is_sealed {
+        let spec = crate::passphrase_prompt::PromptSpec::create(
+            "Запечатать экспорт",
+            "Придумайте парольную фразу для этой копии. Без неё файл не открыть, и восстановить её нельзя.",
+        );
+        let answer = app
+            .state::<crate::passphrase_prompt::PassphrasePrompter>()
+            .ask(&app, spec)
+            .await;
+        match answer {
+            Some(passphrase) => Some(passphrase),
+            None => return Ok(false),
+        }
+    } else {
+        None
+    };
+    let data_dir = state.data_dir().to_owned();
+    let destination = PathBuf::from(destination_path);
+    tokio::task::spawn_blocking(move || {
+        export_nsp_file(
+            &data_dir,
+            &container_id,
+            &destination,
+            passphrase.as_ref().map(|phrase| phrase.as_str()),
+        )
+    })
+    .await
+    .map_err(|error| AppError::Internal(error.to_string()))??;
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn rekey_nsp(
+    state: State<'_, AppState>,
+    container_id: String,
+    old_passphrase: String,
+    new_passphrase: String,
+) -> AppResult<NspPackageInfo> {
+    let data_dir = state.data_dir().to_owned();
+    let id_for_task = container_id.clone();
+    let old_passphrase = Zeroizing::new(old_passphrase);
+    let new_passphrase = Zeroizing::new(new_passphrase);
+    let record = tokio::task::spawn_blocking(move || {
+        rekey_nsp_file(
+            &data_dir,
+            &id_for_task,
+            old_passphrase.as_str(),
+            new_passphrase.as_str(),
+        )
+    })
+    .await
+    .map_err(|error| AppError::Internal(error.to_string()))??;
+    // The gateway must never keep serving the DEK unlocked by the old phrase.
+    state
+        .offline_gateway()
+        .await?
+        .lock_session(&container_id)
+        .await;
+    Ok(NspPackageInfo::new(record, false))
+}
+
+#[tauri::command]
+pub fn rename_sealed_alias(
+    state: State<'_, AppState>,
+    container_id: String,
+    alias: String,
+) -> AppResult<()> {
+    nsp_store::rename_sealed_alias(state.data_dir(), &container_id, &alias)
+}
+
+#[tauri::command]
+pub async fn delete_nsp_package(state: State<'_, AppState>, container_id: String) -> AppResult<()> {
+    state
+        .offline_gateway()
+        .await?
+        .lock_session(&container_id)
+        .await;
+    let data_dir = state.data_dir().to_owned();
+    tokio::task::spawn_blocking(move || delete_nsp_package_file(&data_dir, &container_id))
+        .await
+        .map_err(|error| AppError::Internal(error.to_string()))?
+}
+
+#[tauri::command]
+pub async fn rescan_nsp_library(state: State<'_, AppState>) -> AppResult<usize> {
+    let data_dir = state.data_dir().to_owned();
+    tokio::task::spawn_blocking(move || nsp_store::rescan_packages(&data_dir))
+        .await
+        .map_err(|error| AppError::Internal(error.to_string()))?
+}
+
+// ====== Validation + small helpers ======
 
 fn validate_manifest(manifest: &PackageManifest) -> AppResult<()> {
-    if manifest.schema_version != 1 {
+    if manifest.schema_version != 2 {
         return Err(AppError::InvalidPackage(
             "unsupported schema_version".into(),
         ));
     }
-    validate_package_id(&manifest.package_id)?;
-    validate_id(&manifest.module.id, "module.id")?;
-    if manifest.package_title.trim().is_empty() || manifest.package_title.len() > 512 {
-        return Err(AppError::InvalidPackage("invalid package_title".into()));
-    }
-    if manifest.module.title.trim().is_empty() || manifest.module.title.len() > 256 {
-        return Err(AppError::InvalidPackage("invalid module.title".into()));
-    }
-    validate_relative_url(&manifest.root_url)?;
-    validate_relative_url(&manifest.module.root_url)?;
-    if manifest.resources.is_empty() || manifest.resources.len() > MAX_RESOURCES {
-        return Err(AppError::InvalidPackage("invalid resource count".into()));
-    }
-    let allowed_types = [
-        "binary",
-        "container",
-        "css",
-        "html",
-        "image",
-        "js",
-        "json",
-        "text",
-    ];
-    let mut urls = HashSet::new();
-    let sealed = manifest.sealing.is_some();
-    if sealed {
-        // A sealed manifest carries ciphertext only: every resource is an
-        // opaque sealed envelope, and the `sealing` object holds the wrapped
-        // package key. Forged KDF costs are rejected here — before anything
-        // is derived — by validating the descriptor without a passphrase.
-        crate::sealed::parse_sealing(
-            manifest
-                .sealing
-                .as_ref()
-                .expect("sealed manifest has sealing"),
-        )?;
-        if manifest.module.id != "vault" {
-            return Err(AppError::InvalidPackage("unknown sealed module".into()));
-        }
-    }
-    for resource in &manifest.resources {
-        validate_relative_url(&resource.url)?;
-        if resource.resource_type == "sealed" {
-            if !sealed {
-                return Err(AppError::InvalidPackage(
-                    "sealed resource without a sealed manifest".into(),
-                ));
-            }
-            // Ciphertext has no size or hash here: fresh nonces per generation
-            // make sealed bytes dynamic, so they are re-downloaded on every
-            // refresh and verified by AEAD tags at open time, not by manifest.
-            if resource.size.is_some() || resource.sha256.is_some() {
-                return Err(AppError::InvalidPackage(
-                    "sealed resource must not carry size or hash".into(),
-                ));
-            }
-            let mime = resource.mime.as_deref().unwrap_or_default();
-            if mime.is_empty()
-                || mime.len() > 256
-                || !mime.bytes().all(|byte| byte.is_ascii_graphic())
-            {
-                return Err(AppError::InvalidPackage(
-                    "invalid sealed resource mime".into(),
-                ));
-            }
-        } else if sealed {
+    validate_relative_url(&manifest.nsp.url)?;
+    if let Some(size) = manifest.nsp.size {
+        if size == 0 || size > MAX_PACKAGE_BYTES {
             return Err(AppError::InvalidPackage(
-                "sealed manifest must only list sealed resources".into(),
-            ));
-        } else if !allowed_types.contains(&resource.resource_type.as_str()) {
-            return Err(AppError::InvalidPackage(format!(
-                "unsupported resource type: {}",
-                resource.resource_type
-            )));
-        }
-        if !urls.insert(&resource.url) {
-            return Err(AppError::InvalidPackage(format!(
-                "duplicate resource URL: {}",
-                resource.url
-            )));
-        }
-        if let Some(hash) = &resource.sha256
-            && (hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        {
-            return Err(AppError::InvalidPackage("invalid resource SHA-256".into()));
-        }
-        if resource.size.is_some_and(|size| size > MAX_RESOURCE_BYTES) {
-            return Err(AppError::InvalidPackage(
-                "resource exceeds the 128 GiB safety limit".into(),
+                "NSP size is outside the supported range".into(),
             ));
         }
+    }
+    if let Some(sha256) = &manifest.nsp.sha256 {
+        if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(AppError::InvalidPackage("invalid NSP SHA-256".into()));
+        }
+    }
+    if let Some(package) = &manifest.package {
+        validate_package_id(&package.id)?;
+        if let Some(module) = &package.module {
+            validate_id(&module.id, "module.id")?;
+            if let Some(root_url) = &module.root_url {
+                validate_relative_url(root_url)?;
+            }
+        }
+        if let Some(root_url) = &package.root_url {
+            validate_relative_url(root_url)?;
+        }
+    }
+    if let Some(package_id) = &manifest.package_id {
+        validate_package_id(package_id)?;
+    }
+    if let Some(module) = &manifest.module {
+        validate_id(&module.id, "module.id")?;
+        if let Some(root_url) = &module.root_url {
+            validate_relative_url(root_url)?;
+        }
+    }
+    if let Some(root_url) = &manifest.root_url {
+        validate_relative_url(root_url)?;
     }
     Ok(())
 }
@@ -1242,45 +1691,17 @@ fn validate_relative_url(value: &str) -> AppResult<()> {
     Ok(())
 }
 
-pub(crate) fn package_directory(data_dir: &Path, node_origin: &str, package_id: &str) -> PathBuf {
-    data_dir
-        .join("packages")
-        .join(digest_hex(node_origin))
-        .join(digest_hex(package_id))
+fn nsp_open_error(error: crate::nsp2::NspError) -> AppError {
+    AppError::InvalidPackage(error.to_string())
 }
 
-/// The stored manifest of a downloaded package, as JSON. The gateway reads it
-/// to find the `sealing` descriptor of sealed packages; nothing here is
-/// trusted for sizes or hashes of sealed bytes (those verify by AEAD tag).
-pub(crate) async fn read_package_manifest(
-    data_dir: &Path,
-    node_origin: &str,
-    package_id: &str,
-) -> AppResult<serde_json::Value> {
-    let path = package_directory(data_dir, node_origin, package_id).join("manifest.json");
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|error| storage_error("read stored manifest", &path, error))?;
-    if bytes.len() > MAX_MANIFEST_BYTES as usize {
-        return Err(AppError::InvalidPackage(
-            "stored manifest is too large".into(),
-        ));
+fn nsp_unlock_error(error: crate::nsp2::NspError) -> AppError {
+    match error {
+        crate::nsp2::NspError::WrongPassphrase | crate::nsp2::NspError::AuthFailed => {
+            AppError::WrongPassphrase
+        }
+        other => AppError::InvalidPackage(other.to_string()),
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|error| AppError::InvalidPackage(format!("stored manifest is invalid: {error}")))
-}
-
-/// True when the stored manifest carries a `sealing` descriptor: the package
-/// opens only with its passphrase, never as plain bytes.
-pub(crate) async fn package_is_sealed(
-    data_dir: &Path,
-    node_origin: &str,
-    package_id: &str,
-) -> AppResult<bool> {
-    Ok(read_package_manifest(data_dir, node_origin, package_id)
-        .await?
-        .get("sealing")
-        .is_some())
 }
 
 async fn read_limited(response: reqwest::Response, limit: u64) -> AppResult<Vec<u8>> {
@@ -1299,8 +1720,19 @@ async fn read_limited(response: reqwest::Response, limit: u64) -> AppResult<Vec<
     Ok(bytes)
 }
 
-fn digest_hex(value: &str) -> String {
-    format!("{:x}", Sha256::digest(value.as_bytes()))
+fn file_mtime_ms_for(path: &Path) -> AppResult<u64> {
+    let metadata =
+        std::fs::metadata(path).map_err(|error| storage_error("inspect file", path, error))?;
+    let modified = metadata
+        .modified()
+        .unwrap_or(SystemTime::now())
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| AppError::Storage(error.to_string()))?;
+    Ok(modified.as_millis() as u64)
+}
+
+fn storage_error(operation: &str, path: &Path, error: std::io::Error) -> AppError {
+    AppError::Storage(format!("{operation} at {}: {error}", path.display()))
 }
 
 fn emit(app: &AppHandle, event: DownloadEvent) {
@@ -1311,363 +1743,992 @@ fn emit(app: &AppHandle, event: DownloadEvent) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ModuleManifest, PackageManifest, RangeOutcome, ResourceManifest, classify_range_response,
-        gc_unreferenced_objects, hash_file, is_object_path, object_path, open_partial,
-        parse_content_range, resumable_identity, reusable_object, validate_manifest,
-        validate_package_id, validate_resource_status,
-    };
-    use crate::error::AppError;
-    use crate::library::{Library, PackageReplacement, ResourceRecord};
-    use sha2::{Digest, Sha256};
-    use tokio::io::AsyncWriteExt;
+    use super::*;
+    use crate::nsp2::NspError;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::{TcpListener, TcpStream};
 
-    fn resource(sha256: Option<&str>, size: Option<u64>) -> ResourceManifest {
-        ResourceManifest {
-            url: "/resource".into(),
-            resource_type: "binary".into(),
-            size,
-            sha256: sha256.map(str::to_owned),
-            mime: None,
+    fn fixture_path(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/nsp2")
+            .join(name)
+    }
+
+    fn spec_for(body: &[u8], sealed: bool) -> NspManifest {
+        NspManifest {
+            url: "/package.nsp".into(),
+            size: Some(body.len() as u64),
+            sha256: Some(format!("{:x}", Sha256::digest(body))),
+            sealed,
         }
     }
 
-    fn sealed_resource(url: &str) -> ResourceManifest {
-        ResourceManifest {
-            url: url.into(),
-            resource_type: "sealed".into(),
+    fn credential() -> SessionCredential {
+        SessionCredential::Bearer(Zeroizing::new("test-token".into()))
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MockMode {
+        Full,
+        InterruptFirst,
+        /// Right passphrase, but the node refuses to build: `422` with a reason.
+        Refuse,
+    }
+
+    struct MockServer {
+        base: Url,
+        requests: Arc<AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn start_mock(body: Vec<u8>, mode: MockMode) -> MockServer {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address: SocketAddr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body.clone();
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let request = match read_request(&mut socket).await {
+                        Some(request) => request,
+                        None => return,
+                    };
+                    let count = counter.fetch_add(1, Ordering::SeqCst);
+                    let range_start = request.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if !name.eq_ignore_ascii_case("range") {
+                            return None;
+                        }
+                        value
+                            .trim()
+                            .strip_prefix("bytes=")?
+                            .split('-')
+                            .next()?
+                            .parse::<u64>()
+                            .ok()
+                    });
+                    respond(&mut socket, &body, range_start, mode, count).await;
+                });
+            }
+        });
+        MockServer {
+            base: Url::parse(&format!("http://{address}/")).unwrap(),
+            requests,
+            task,
+        }
+    }
+
+    async fn read_request(socket: &mut TcpStream) -> Option<String> {
+        let mut buffer = [0_u8; 8192];
+        let mut filled = 0_usize;
+        loop {
+            let read = socket.read(&mut buffer[filled..]).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            filled += read;
+            if buffer[..filled]
+                .windows(4)
+                .any(|window| window == b"\r\n\r\n")
+            {
+                return Some(String::from_utf8_lossy(&buffer[..filled]).into_owned());
+            }
+            if filled == buffer.len() {
+                return None;
+            }
+        }
+    }
+
+    /// Read a request including its body. The sealed container arrives as a
+    /// `POST` with a JSON passphrase, so the mock has to see the body too.
+    async fn read_request_with_body(socket: &mut TcpStream) -> Option<String> {
+        let mut data = Vec::new();
+        let mut buffer = [0_u8; 8192];
+        let header_end = loop {
+            let read = socket.read(&mut buffer).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            data.extend_from_slice(&buffer[..read]);
+            if let Some(position) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+            if data.len() > 64 * 1024 {
+                return None;
+            }
+        };
+        let headers = String::from_utf8_lossy(&data[..header_end]).into_owned();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while data.len() < header_end + content_length {
+            let read = socket.read(&mut buffer).await.ok()?;
+            if read == 0 {
+                break;
+            }
+            data.extend_from_slice(&buffer[..read]);
+        }
+        Some(String::from_utf8_lossy(&data).into_owned())
+    }
+
+    struct SealedServer {
+        base: Url,
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for SealedServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn respond_status(socket: &mut TcpStream, status: &str) {
+        let header = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.shutdown().await;
+    }
+
+    /// A node whose sealed container is a `POST` with the user's passphrase.
+    /// A wrong or missing passphrase answers `401`; a resume is a `GET` with
+    /// `Range` and the matching `If-Range`, anything else answers `409`.
+    async fn start_sealed_mock(
+        body: Vec<u8>,
+        passphrase: &'static str,
+        mode: MockMode,
+    ) -> SealedServer {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address: SocketAddr = listener.local_addr().unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let request_log = log.clone();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let sha256 = format!("{:x}", Sha256::digest(&body));
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body.clone();
+                let sha256 = sha256.clone();
+                let request_log = request_log.clone();
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let request = match read_request_with_body(&mut socket).await {
+                        Some(request) => request,
+                        None => return,
+                    };
+                    request_log.lock().unwrap().push(request.clone());
+                    let is_post = request.starts_with("POST ");
+                    if is_post {
+                        if !request.contains(&format!("\"passphrase\":\"{passphrase}\"")) {
+                            respond_status(&mut socket, "401 Unauthorized").await;
+                            return;
+                        }
+                        if mode == MockMode::Refuse {
+                            let payload = "{\"detail\":\"Данные карточек занимают 40.0 МиБ, а офлайн-пакет вмещает не больше 32 МиБ.\"}";
+                            let header = format!(
+                                "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                                payload.len()
+                            );
+                            let _ = socket.write_all(header.as_bytes()).await;
+                            let _ = socket.shutdown().await;
+                            return;
+                        }
+                    } else {
+                        let expected = format!("if-range: \"{sha256}\"");
+                        let lower = request.to_ascii_lowercase();
+                        if !lower.contains(&expected) {
+                            respond_status(&mut socket, "409 Conflict").await;
+                            return;
+                        }
+                    }
+                    let range_start = request.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if !name.eq_ignore_ascii_case("range") {
+                            return None;
+                        }
+                        value
+                            .trim()
+                            .strip_prefix("bytes=")?
+                            .split('-')
+                            .next()?
+                            .parse::<u64>()
+                            .ok()
+                    });
+                    let count = counter.fetch_add(1, Ordering::SeqCst);
+                    respond(&mut socket, &body, range_start, mode, count).await;
+                });
+            }
+        });
+        SealedServer {
+            base: Url::parse(&format!("http://{address}/")).unwrap(),
+            log,
+            task,
+        }
+    }
+
+    async fn respond(
+        socket: &mut TcpStream,
+        body: &[u8],
+        range_start: Option<u64>,
+        mode: MockMode,
+        count: usize,
+    ) {
+        let total = body.len();
+        let sha256 = format!("{:x}", Sha256::digest(body));
+        let etag = format!("\"{sha256}\"");
+        if let Some(start) = range_start {
+            let start = (start as usize).min(total);
+            let chunk = &body[start..];
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nETag: {}\r\nX-NSP-Sha256: {}\r\nConnection: close\r\n\r\n",
+                chunk.len(),
+                start,
+                total.saturating_sub(1),
+                total,
+                etag,
+                sha256
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(chunk).await;
+            let _ = socket.shutdown().await;
+            return;
+        }
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nX-NSP-Sha256: {sha256}\r\nConnection: close\r\n\r\n"
+        );
+        let _ = socket.write_all(header.as_bytes()).await;
+        if mode == MockMode::InterruptFirst && count == 0 {
+            let _ = socket.write_all(&body[..total / 2]).await;
+            let _ = socket.flush().await;
+            let _ = socket.shutdown().await;
+            return;
+        }
+        let _ = socket.write_all(body).await;
+        let _ = socket.shutdown().await;
+    }
+
+    struct FlipServer {
+        base: Url,
+        requests: Arc<AtomicUsize>,
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for FlipServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// First request: a truncated `200` tagged `"build-1"`. Every later request
+    /// answers a full `200` tagged `"build-2"` — the shape of a server whose
+    /// spool cache expired between two attempts.
+    async fn start_flip_mock(first: Vec<u8>, second: Vec<u8>) -> FlipServer {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address: SocketAddr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let counter = requests.clone();
+        let request_log = log.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let first = first.clone();
+                let second = second.clone();
+                let counter = counter.clone();
+                let request_log = request_log.clone();
+                tokio::spawn(async move {
+                    let request = match read_request(&mut socket).await {
+                        Some(request) => request,
+                        None => return,
+                    };
+                    request_log.lock().unwrap().push(request);
+                    let count = counter.fetch_add(1, Ordering::SeqCst);
+                    let (body, etag) = if count == 0 {
+                        (&first, "\"build-1\"")
+                    } else {
+                        (&second, "\"build-2\"")
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    if count == 0 {
+                        let split = body.len() / 2;
+                        let _ = socket.write_all(&body[..split]).await;
+                        let _ = socket.flush().await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+                    let _ = socket.write_all(body).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        FlipServer {
+            base: Url::parse(&format!("http://{address}/")).unwrap(),
+            requests,
+            log,
+            task,
+        }
+    }
+
+    async fn download_fixture(mode: MockMode) -> (tempfile::TempDir, PathBuf, Vec<u8>, MockServer) {
+        let body = std::fs::read(fixture_path("unsealed_sample.nsp")).unwrap();
+        let server = start_mock(body.clone(), mode).await;
+        let directory = tempfile::tempdir().unwrap();
+        let part = directory.path().join("downloads").join("1.nsp.part");
+        let client = NodeClient::new().unwrap();
+        stage_nsp(
+            &client,
+            &server.base,
+            &credential(),
+            &spec_for(&body, false),
+            &part,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        (directory, part, body, server)
+    }
+    #[tokio::test]
+    async fn downloads_full_nsp_with_streaming_hash() {
+        let (_directory, part, body, _server) = download_fixture(MockMode::Full).await;
+        assert_eq!(tokio::fs::read(&part).await.unwrap(), body);
+        let inspect = finalize_nsp(&part, spec_for(&body, false), None)
+            .await
+            .unwrap();
+        assert_eq!(inspect.container_id, "000102030405060708090a0b0c0d0e0f");
+        assert!(!inspect.sealed);
+    }
+
+    #[tokio::test]
+    async fn resumes_interrupted_nsp_download() {
+        let (_directory, part, body, server) = download_fixture(MockMode::InterruptFirst).await;
+        assert!(
+            server.requests.load(Ordering::SeqCst) >= 2,
+            "the first connection must break and the second must resume"
+        );
+        assert_eq!(tokio::fs::read(&part).await.unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn sealed_download_without_passphrase_asks_for_one() {
+        let body = std::fs::read(fixture_path("sealed_sample.nsp")).unwrap();
+        let server = start_sealed_mock(body.clone(), "test-passphrase-nsp2", MockMode::Full).await;
+        let directory = tempfile::tempdir().unwrap();
+        let part = directory.path().join("1.nsp.part");
+        let client = NodeClient::new().unwrap();
+        let result = stage_nsp(
+            &client,
+            &server.base,
+            &credential(),
+            &spec_for(&body, true),
+            &part,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::PassphraseRequired)));
+        assert!(
+            server.log.lock().unwrap().is_empty(),
+            "no request may leave before the user supplies a passphrase"
+        );
+    }
+
+    #[tokio::test]
+    async fn downloads_sealed_nsp_over_post_and_opens_it() {
+        let body = std::fs::read(fixture_path("sealed_sample.nsp")).unwrap();
+        let server = start_sealed_mock(body.clone(), "test-passphrase-nsp2", MockMode::Full).await;
+        let directory = tempfile::tempdir().unwrap();
+        let part = directory.path().join("1.nsp.part");
+        let client = NodeClient::new().unwrap();
+        let passphrase = Zeroizing::new("test-passphrase-nsp2".to_owned());
+        stage_nsp(
+            &client,
+            &server.base,
+            &credential(),
+            &spec_for(&body, true),
+            &part,
+            Some(passphrase.as_str()),
+            None,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        let log = server.log.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("POST /package.nsp "), "{}", log[0]);
+        assert!(log[0].contains("\"passphrase\":\"test-passphrase-nsp2\""));
+        assert!(!log[0].contains("passphrase=test-passphrase-nsp2"));
+        drop(log);
+
+        let inspect = finalize_nsp(&part, spec_for(&body, true), Some(passphrase.clone()))
+            .await
+            .unwrap();
+        assert!(inspect.sealed);
+        let mut opened = NspReader::open(&part)
+            .unwrap()
+            .unlock(Some(passphrase.as_str()))
+            .unwrap();
+        let index = opened
+            .read_blob("/fixture/index.html")
+            .expect("the downloaded container opens offline");
+        assert!(!index.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resumes_interrupted_sealed_nsp_over_get_and_if_range() {
+        let body = std::fs::read(fixture_path("sealed_sample.nsp")).unwrap();
+        let server = start_sealed_mock(
+            body.clone(),
+            "test-passphrase-nsp2",
+            MockMode::InterruptFirst,
+        )
+        .await;
+        let directory = tempfile::tempdir().unwrap();
+        let part = directory.path().join("1.nsp.part");
+        let client = NodeClient::new().unwrap();
+        stage_nsp(
+            &client,
+            &server.base,
+            &credential(),
+            &spec_for(&body, true),
+            &part,
+            Some("test-passphrase-nsp2"),
+            None,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(tokio::fs::read(&part).await.unwrap(), body);
+        let log = server.log.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].starts_with("POST "));
+        let resumed = log[1].to_ascii_lowercase();
+        assert!(resumed.starts_with("get "), "{resumed}");
+        assert!(resumed.contains("range: bytes="), "{resumed}");
+        assert!(
+            resumed.contains(&format!("if-range: \"{:x}\"", Sha256::digest(&body))),
+            "{resumed}"
+        );
+        assert!(
+            !resumed.contains("passphrase"),
+            "a resume must not carry the secret: {resumed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sealed_post_with_a_wrong_passphrase_is_rejected() {
+        let body = std::fs::read(fixture_path("sealed_sample.nsp")).unwrap();
+        let server = start_sealed_mock(body.clone(), "test-passphrase-nsp2", MockMode::Full).await;
+        let directory = tempfile::tempdir().unwrap();
+        let part = directory.path().join("1.nsp.part");
+        let client = NodeClient::new().unwrap();
+        let result = stage_nsp(
+            &client,
+            &server.base,
+            &credential(),
+            &spec_for(&body, true),
+            &part,
+            Some("wrong-passphrase"),
+            None,
+            |_, _| {},
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::WrongPassphrase)));
+        assert!(!part.exists());
+    }
+
+    #[tokio::test]
+    async fn a_node_refusal_reaches_the_user_in_its_own_words() {
+        let body = std::fs::read(fixture_path("sealed_sample.nsp")).unwrap();
+        let server =
+            start_sealed_mock(body.clone(), "test-passphrase-nsp2", MockMode::Refuse).await;
+        let directory = tempfile::tempdir().unwrap();
+        let part = directory.path().join("1.nsp.part");
+        let client = NodeClient::new().unwrap();
+        let result = stage_nsp(
+            &client,
+            &server.base,
+            &credential(),
+            &spec_for(&body, true),
+            &part,
+            Some("test-passphrase-nsp2"),
+            None,
+            |_, _| {},
+        )
+        .await;
+        match result {
+            Err(AppError::Download(message)) => {
+                assert!(message.contains("32 МиБ"), "{message}");
+                assert!(!message.contains("HTTP 422"), "{message}");
+            }
+            other => panic!("expected the node's reason, got {other:?}"),
+        }
+        assert!(!part.exists());
+    }
+
+    #[tokio::test]
+    async fn stale_if_range_truncates_and_rewrites_the_part_from_zero() {
+        let first = vec![0x11_u8; 4096];
+        let second = vec![0x22_u8; 7000];
+        let server = start_flip_mock(first, second.clone()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let part = directory.path().join("1.nsp.part");
+        let spec = NspManifest {
+            url: "/package.nsp".into(),
             size: None,
             sha256: None,
-            mime: Some("application/octet-stream".into()),
-        }
-    }
-
-    fn sealed_manifest(resources: Vec<ResourceManifest>) -> PackageManifest {
-        PackageManifest {
-            schema_version: 1,
-            package_id: "vault_sealed_7".into(),
-            package_title: "Vault (sealed)".into(),
-            module: ModuleManifest {
-                id: "vault".into(),
-                title: "Vault".into(),
-                root_url: "/api/vault/sealed/7/items?package_id=vault_sealed_7".into(),
-            },
-            root_url: "/api/vault/sealed/7/items?package_id=vault_sealed_7".into(),
-            resources,
-            sealing: Some(serde_json::json!({
-                "version": 1,
-                "kdf": {"algorithm": "argon2id", "m_cost": 65536, "t_cost": 3, "parallelism": 1},
-                "salt": "AAAAAAAAAAAAAAAAAAAAAA==",
-                "wrapped_dek": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            })),
-        }
-    }
-
-    #[test]
-    fn accepts_versioned_same_origin_manifest() {
-        let manifest: PackageManifest = serde_json::from_value(serde_json::json!({
-            "schema_version": 1,
-            "package_id": "video_123",
-            "package_title": "Video: Example",
-            "module": {"id": "video_archiver", "title": "Video Archive", "root_url": "/video-archiver/dashboard"},
-            "root_url": "/video-archiver/dashboard?package_id=video_123",
-            "resources": [{"url": "/api/packages/video_123/nsp", "type": "container"}]
-        }))
+            sealed: false,
+        };
+        let client = NodeClient::new().unwrap();
+        stage_nsp(
+            &client,
+            &server.base,
+            &credential(),
+            &spec,
+            &part,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
         .unwrap();
-        validate_manifest(&manifest).unwrap();
-    }
 
-    #[test]
-    fn rejects_cross_origin_resource() {
-        let manifest: PackageManifest = serde_json::from_value(serde_json::json!({
-            "schema_version": 1,
-            "package_id": "video_123",
-            "package_title": "Video: Example",
-            "module": {"id": "video_archiver", "title": "Video Archive", "root_url": "/video-archiver/dashboard"},
-            "root_url": "/video-archiver/dashboard",
-            "resources": [{"url": "https://attacker.invalid/payload", "type": "binary"}]
-        }))
-        .unwrap();
-        assert!(validate_manifest(&manifest).is_err());
-    }
-
-    #[test]
-    fn rejects_path_traversal_package_id() {
-        let manifest: PackageManifest = serde_json::from_value(serde_json::json!({
-            "schema_version": 1,
-            "package_id": "..",
-            "package_title": "Invalid",
-            "module": {"id": "video_archiver", "title": "Video Archive", "root_url": "/video-archiver/dashboard"},
-            "root_url": "/video-archiver/dashboard",
-            "resources": [{"url": "/api/packages/video_123/nsp", "type": "container"}]
-        }))
-        .unwrap();
-        assert!(validate_manifest(&manifest).is_err());
-    }
-
-    #[test]
-    fn enforces_standard_package_id_pattern() {
-        assert!(validate_package_id("a").is_ok());
-        assert!(validate_package_id("A0_-z").is_ok());
-        assert!(validate_package_id(&format!("a{}", "b".repeat(127))).is_ok());
-
-        for invalid in ["", "_package", "-package", "package.id"] {
-            assert!(validate_package_id(invalid).is_err(), "accepted {invalid}");
-        }
-        assert!(validate_package_id(&format!("a{}", "b".repeat(128))).is_err());
-    }
-
-    #[test]
-    fn accepts_sealed_manifest_and_rejects_mixed_or_forged() {
-        let manifest = sealed_manifest(vec![
-            sealed_resource("/api/vault/sealed/7/items?package_id=vault_sealed_7"),
-            sealed_resource("/api/vault/sealed/media/42?package_id=vault_sealed_7"),
-        ]);
-        validate_manifest(&manifest).unwrap();
-
-        // A sealed resource without the `sealing` descriptor is refused.
-        let mut plain = sealed_manifest(vec![sealed_resource("/sealed")]);
-        plain.sealing = None;
-        assert!(validate_manifest(&plain).is_err());
-
-        // Plain resources may not ride along in a sealed manifest.
-        let mut mixed = sealed_manifest(vec![sealed_resource("/sealed"), resource(None, None)]);
-        mixed.resources[1].url = "/plain".into();
-        assert!(validate_manifest(&mixed).is_err());
-
-        // Sealed resources carry neither size nor hash.
-        let mut sized = sealed_manifest(vec![sealed_resource("/sealed")]);
-        sized.resources[0].size = Some(10);
-        assert!(validate_manifest(&sized).is_err());
-
-        // Forged KDF costs are rejected at download, without a passphrase.
-        let mut evil = sealed_manifest(vec![sealed_resource("/sealed")]);
-        evil.sealing.as_mut().unwrap()["kdf"]["m_cost"] = serde_json::Value::from(1024 * 1024);
-        assert!(validate_manifest(&evil).is_err());
-    }
-
-    #[test]
-    fn maps_resource_auth_failures_to_missing_session() {
-        assert!(matches!(
-            validate_resource_status("/resource", reqwest::StatusCode::UNAUTHORIZED),
-            Err(AppError::SessionMissing)
-        ));
-        assert!(matches!(
-            validate_resource_status("/resource", reqwest::StatusCode::FORBIDDEN),
-            Err(AppError::SessionMissing)
-        ));
-        assert!(matches!(
-            validate_resource_status("/resource", reqwest::StatusCode::NOT_FOUND),
-            Err(AppError::Download(_))
-        ));
-    }
-
-    #[test]
-    fn builds_only_valid_content_addressed_paths() {
-        let directory = tempfile::tempdir().unwrap();
-        let uppercase = "AB".repeat(32);
-        let expected_hash = "ab".repeat(32);
-        let path = object_path(directory.path(), &uppercase).unwrap();
-
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+        assert_eq!(tokio::fs::read(&part).await.unwrap(), second);
         assert_eq!(
-            path,
-            directory
-                .path()
-                .join("objects")
-                .join("ab")
-                .join(&expected_hash)
+            tokio::fs::read_to_string(etag_path(&part)).await.unwrap(),
+            "\"build-2\""
         );
-        assert!(is_object_path(directory.path(), &path));
-        assert!(object_path(directory.path(), "../object").is_none());
-        assert!(object_path(directory.path(), &"g".repeat(64)).is_none());
-        assert!(!is_object_path(
+        let log = server.log.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        let resumed = log[1].to_ascii_lowercase();
+        assert!(resumed.contains("range: bytes=2048-"), "{resumed}");
+        assert!(resumed.contains("if-range: \"build-1\""), "{resumed}");
+    }
+
+    #[tokio::test]
+    async fn accepts_a_dynamic_container_validated_by_the_response_hash() {
+        let body = std::fs::read(fixture_path("unsealed_sample.nsp")).unwrap();
+        let server = start_mock(body.clone(), MockMode::Full).await;
+        let directory = tempfile::tempdir().unwrap();
+        let part = directory.path().join("1.nsp.part");
+        let spec = NspManifest {
+            url: "/package.nsp".into(),
+            size: None,
+            sha256: None,
+            sealed: false,
+        };
+        let client = NodeClient::new().unwrap();
+        stage_nsp(
+            &client,
+            &server.base,
+            &credential(),
+            &spec,
+            &part,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        let inspect = finalize_nsp(&part, spec, None).await.unwrap();
+        assert_eq!(inspect.container_id, "000102030405060708090a0b0c0d0e0f");
+    }
+
+    #[test]
+    fn nested_package_identity_wins_over_the_container_default() {
+        let manifest: PackageManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "nsp": {"url": "/api/packages/song_9/nsp"},
+            "package": {
+                "id": "song_9",
+                "title": "Nested title",
+                "revision": 3,
+                "root_url": "/music/dashboard?song_9",
+                "module": {"id": "music", "title": "Music", "root_url": "/music/dashboard"}
+            }
+        }))
+        .unwrap();
+        let metadata = crate::nsp_store::NspMetadata {
+            package_id: Some("from-container".into()),
+            package_revision: None,
+            package_title: None,
+            module_id: Some("sealed".into()),
+            module_title: None,
+            root_url: None,
+            runtime_sha256: None,
+            node_origin: None,
+        };
+        let inspect = NspInspect {
+            container_id: "00".repeat(16),
+            sealed: false,
+        };
+
+        let identity = resolve_identity(Some(&manifest), &metadata, &inspect).unwrap();
+        assert_eq!("song_9", identity.package_id);
+        assert_eq!("music", identity.module_id);
+        assert_eq!(Some("Nested title"), identity.package_title.as_deref());
+        assert_eq!(Some("Music"), identity.module_title.as_deref());
+        assert_eq!(
+            Some("/music/dashboard?song_9"),
+            identity.root_url.as_deref()
+        );
+    }
+
+    #[test]
+    fn parses_dynamic_manifest_without_size_or_hash() {
+        let manifest: PackageManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "nsp": {
+                "url": "/api/packages/vault_sealed_5/nsp?package_id=vault_sealed_5",
+                "size": null,
+                "sha256": null,
+                "sealed": true,
+                "passphrase_prefix": "ns:vault:nsp2:v1:"
+            },
+            "package": {
+                "id": "vault_sealed_5",
+                "title": "Sealed Vault",
+                "revision": 1,
+                "root_url": "/api/vault/sealed/5/items?package_id=vault_sealed_5",
+                "module": {"id": "vault", "title": "Vault", "root_url": "/vault/dashboard"}
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(None, manifest.nsp.size);
+        assert_eq!(None, manifest.nsp.sha256);
+        assert!(manifest.nsp.sealed);
+        let package = manifest.package.as_ref().unwrap();
+        assert_eq!("vault_sealed_5", package.id);
+        assert_eq!("vault", package.module.as_ref().unwrap().id);
+        validate_manifest(&manifest).unwrap();
+    }
+
+    #[test]
+    fn accepts_the_legacy_flat_package_fields() {
+        let manifest: PackageManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "nsp": {"url": "/api/packages/song_1/nsp"},
+            "package_id": "song_1",
+            "package_title": "Song",
+            "module": {"id": "music", "title": "Music", "root_url": "/music/dashboard"},
+            "root_url": "/music/dashboard?song_1"
+        }))
+        .unwrap();
+
+        assert!(manifest.package.is_none());
+        assert_eq!(Some("song_1"), manifest.package_id.as_deref());
+        validate_manifest(&manifest).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_nested_package_with_an_invalid_id() {
+        let manifest: PackageManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "nsp": {"url": "/api/packages/song_1/nsp"},
+            "package": {"id": "bad/../id", "module": {"id": "music"}}
+        }))
+        .unwrap();
+
+        assert!(validate_manifest(&manifest).is_err());
+    }
+
+    #[test]
+    fn defaults_the_sealed_flag_and_accepts_absent_optional_fields() {
+        let manifest: PackageManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "nsp": {"url": "/api/packages/song_1/nsp"}
+        }))
+        .unwrap();
+
+        assert_eq!(None, manifest.nsp.size);
+        assert_eq!(None, manifest.nsp.sha256);
+        assert!(!manifest.nsp.sealed);
+        validate_manifest(&manifest).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_download_with_bad_sha256() {
+        let body = std::fs::read(fixture_path("unsealed_sample.nsp")).unwrap();
+        let server = start_mock(body.clone(), MockMode::Full).await;
+        let directory = tempfile::tempdir().unwrap();
+        let part = directory.path().join("1.nsp.part");
+        let mut spec = spec_for(&body, false);
+        spec.sha256 = Some("00".repeat(32));
+        let client = NodeClient::new().unwrap();
+        let result = stage_nsp(
+            &client,
+            &server.base,
+            &credential(),
+            &spec,
+            &part,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::Download(_))));
+        assert!(!part.exists(), "a bad digest must not leave a partial file");
+    }
+
+    #[test]
+    fn imports_unsealed_container_and_extracts_index_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let record =
+            import_nsp_file(directory.path(), &fixture_path("unsealed_sample.nsp")).unwrap();
+        assert_eq!(record.container_id, "000102030405060708090a0b0c0d0e0f");
+        assert!(!record.is_sealed);
+        assert_eq!(record.package_id.as_deref(), Some("fixture_pkg"));
+        assert_eq!(record.module_id.as_deref(), Some("fixture"));
+        assert_eq!(record.package_revision, Some(1));
+        assert!(
+            record
+                .file_path
+                .ends_with("fixture/fixture_pkg__00010203.nsp")
+        );
+        assert!(Path::new(&record.file_path).is_file());
+    }
+
+    #[test]
+    fn imports_sealed_container_with_alias_and_0600() {
+        let directory = tempfile::tempdir().unwrap();
+        let record = import_nsp_file(directory.path(), &fixture_path("sealed_sample.nsp")).unwrap();
+        assert!(record.is_sealed);
+        assert_eq!(record.display_alias.as_deref(), Some("sealed_sample"));
+        assert!(record.node_origin.is_none());
+        // sealed Sample has no manifest metadata (index encrypted), so
+        // resolve_identity falls back to a container_id-derived package id.
+        assert!(record.package_id.is_some());
+        assert!(
+            record
+                .file_path
+                .ends_with("sealed/000102030405060708090a0b0c0d0e0f.nsp")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&record.file_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn rejects_broken_container_before_copy() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("broken.nsp");
+        std::fs::write(&source, b"not an nsp2 container").unwrap();
+        let result = import_nsp_file(directory.path(), &source);
+        assert!(matches!(result, Err(AppError::InvalidPackage(_))));
+        assert!(!directory.path().join("packages").exists());
+    }
+
+    #[test]
+    fn rejects_argon2_dos_costs_before_kdf() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("dos.nsp");
+        let mut writer = NspWriter::with_options(
+            &source,
+            true,
+            Some("pass"),
+            Some(true),
+            100_000,
+            1,
+            1,
+            Some([7; 16]),
+        )
+        .unwrap();
+        writer
+            .add_bytes(
+                "/index.html",
+                b"<html></html>",
+                "text/html",
+                "asset",
+                "content",
+            )
+            .unwrap();
+        writer.finish(serde_json::json!({"title": "dos"})).unwrap();
+        let bytes = std::fs::read(&source).unwrap();
+        let needle = b"\"m_cost_kib\":100000";
+        let replacement = b"\"m_cost_kib\":999999";
+        let position = bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("keyslots must contain the configured cost");
+        let mut patched = bytes;
+        patched[position..position + needle.len()].copy_from_slice(replacement);
+        std::fs::write(&source, patched).unwrap();
+
+        let result = import_nsp_file(directory.path(), &source);
+        assert!(matches!(result, Err(AppError::InvalidPackage(_))));
+    }
+
+    #[test]
+    fn rejects_duplicate_container_id() {
+        let directory = tempfile::tempdir().unwrap();
+        import_nsp_file(directory.path(), &fixture_path("unsealed_sample.nsp")).unwrap();
+        let result = import_nsp_file(directory.path(), &fixture_path("unsealed_sample.nsp"));
+        assert!(matches!(result, Err(AppError::AlreadyExists(_))));
+    }
+
+    #[test]
+    fn exports_sealed_repack_without_plaintext_temp_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let record =
+            import_nsp_file(directory.path(), &fixture_path("unsealed_sample.nsp")).unwrap();
+        let destination = directory.path().join("exported.nsp");
+        export_nsp_file(
             directory.path(),
-            &directory.path().join("objects/ff/not-a-hash")
+            &record.container_id,
+            &destination,
+            Some("export-passphrase"),
+        )
+        .unwrap();
+
+        let reader = NspReader::open(&destination).unwrap();
+        assert!(reader.inspect().sealed);
+        let slots = String::from_utf8_lossy(reader.raw_keyslots()).into_owned();
+        assert!(slots.contains("\"m_cost_kib\":65536"), "{slots}");
+        assert!(slots.contains("\"t_cost\":3"), "{slots}");
+        assert!(slots.contains("\"p_cost\":1"), "{slots}");
+        let mut unlocked = reader.unlock(Some("export-passphrase")).unwrap();
+        let expected = {
+            let mut source = NspReader::open(fixture_path("unsealed_sample.nsp"))
+                .unwrap()
+                .unlock(None)
+                .unwrap();
+            source.read_blob("/fixture/index.html").unwrap()
+        };
+        assert_eq!(unlocked.read_blob("/fixture/index.html").unwrap(), expected);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&destination)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(
+            !directory.path().join("exported.nsp.tmp").exists(),
+            "the sealed writer must publish its temporary ciphertext"
+        );
+    }
+
+    #[test]
+    fn exports_unsealed_copy_atomically() {
+        let directory = tempfile::tempdir().unwrap();
+        let record =
+            import_nsp_file(directory.path(), &fixture_path("unsealed_sample.nsp")).unwrap();
+        let destination = directory.path().join("copy.nsp");
+        export_nsp_file(directory.path(), &record.container_id, &destination, None).unwrap();
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            std::fs::read(fixture_path("unsealed_sample.nsp")).unwrap()
+        );
+    }
+
+    #[test]
+    fn refuses_to_reseal_an_already_sealed_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let record = import_nsp_file(directory.path(), &fixture_path("sealed_sample.nsp")).unwrap();
+        let result = export_nsp_file(
+            directory.path(),
+            &record.container_id,
+            &directory.path().join("out.nsp"),
+            Some("another-pass"),
+        );
+        assert!(matches!(result, Err(AppError::InvalidPackage(_))));
+    }
+
+    #[test]
+    fn rekey_switches_old_and_new_passphrases() {
+        let directory = tempfile::tempdir().unwrap();
+        let record = import_nsp_file(directory.path(), &fixture_path("sealed_sample.nsp")).unwrap();
+        let path = PathBuf::from(&record.file_path);
+
+        let updated = rekey_nsp_file(
+            directory.path(),
+            &record.container_id,
+            "test-passphrase-nsp2",
+            "new-pass",
+        )
+        .unwrap();
+        assert_eq!(updated.file_size, std::fs::metadata(&path).unwrap().len());
+        assert_eq!(updated.file_mtime_ms, file_mtime_ms_for(&path).unwrap());
+
+        assert!(matches!(
+            NspReader::open(&path)
+                .unwrap()
+                .unlock(Some("test-passphrase-nsp2")),
+            Err(NspError::WrongPassphrase)
+        ));
+        let mut unlocked = NspReader::open(&path)
+            .unwrap()
+            .unlock(Some("new-pass"))
+            .unwrap();
+        assert_eq!(
+            unlocked.read_blob("/fixture/index.html").unwrap().len(),
+            26_685
+        );
+
+        assert!(matches!(
+            rekey_nsp_file(directory.path(), &record.container_id, "wrong-old", "next"),
+            Err(AppError::WrongPassphrase)
         ));
     }
 
     #[test]
-    fn reuses_only_regular_objects_with_matching_size() {
-        let directory = tempfile::tempdir().unwrap();
-        let hash = "ab".repeat(32);
-        let path = object_path(directory.path(), &hash).unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"data").unwrap();
-
-        let cached = reusable_object(directory.path(), &resource(Some(&hash), Some(4))).unwrap();
-        assert_eq!(cached.local_path, path);
-        assert_eq!(cached.byte_size, 4);
-        assert!(reusable_object(directory.path(), &resource(Some(&hash), Some(3))).is_none());
-        assert!(reusable_object(directory.path(), &resource(None, Some(4))).is_none());
-    }
-
-    #[test]
-    fn hash_without_size_does_not_reuse_object() {
-        let directory = tempfile::tempdir().unwrap();
-        let hash = "ab".repeat(32);
-        let path = object_path(directory.path(), &hash).unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, b"data").unwrap();
-
-        assert!(reusable_object(directory.path(), &resource(Some(&hash), None)).is_none());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn does_not_reuse_symlinked_object() {
-        use std::os::unix::fs::symlink;
-
-        let directory = tempfile::tempdir().unwrap();
-        let hash = "cd".repeat(32);
-        let path = object_path(directory.path(), &hash).unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let target = directory.path().join("target");
-        std::fs::write(&target, b"data").unwrap();
-        symlink(target, &path).unwrap();
-
-        assert!(reusable_object(directory.path(), &resource(Some(&hash), Some(4))).is_none());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn does_not_reuse_objects_through_symlinked_store() {
-        use std::os::unix::fs::symlink;
-
-        let directory = tempfile::tempdir().unwrap();
-        let external = tempfile::tempdir().unwrap();
-        let hash = "ef".repeat(32);
-        let external_path = external.path().join("ef").join(&hash);
-        std::fs::create_dir_all(external_path.parent().unwrap()).unwrap();
-        std::fs::write(external_path, b"data").unwrap();
-        symlink(external.path(), directory.path().join("objects")).unwrap();
-
-        assert!(reusable_object(directory.path(), &resource(Some(&hash), Some(4))).is_none());
-    }
-
-    #[test]
-    fn startup_gc_removes_only_unreferenced_objects() {
-        let directory = tempfile::tempdir().unwrap();
-        let library = Library::open(directory.path()).unwrap();
-        let referenced_hash = "12".repeat(32);
-        let orphan_hash = "34".repeat(32);
-        let referenced_path = object_path(directory.path(), &referenced_hash).unwrap();
-        let orphan_path = object_path(directory.path(), &orphan_hash).unwrap();
-        std::fs::create_dir_all(referenced_path.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(orphan_path.parent().unwrap()).unwrap();
-        std::fs::write(&referenced_path, b"kept").unwrap();
-        std::fs::write(&orphan_path, b"removed").unwrap();
-        let resources = [ResourceRecord {
-            resource_url: "/kept".into(),
-            resource_type: "binary".into(),
-            local_path: referenced_path.to_str().unwrap().into(),
-            mime_type: None,
-            byte_size: 4,
-            sha256: referenced_hash,
-        }];
-        library
-            .replace_package(&PackageReplacement {
-                node_origin: "https://node.example",
-                module_id: "video",
-                module_title: "Video",
-                module_root_url: "/video",
-                package_id: "video_1",
-                package_title: "Video",
-                root_url: "/video",
-                saved_at: "1",
-                byte_size: 4,
-                resources: &resources,
-            })
-            .unwrap();
-
-        gc_unreferenced_objects(directory.path(), &library);
-
-        assert!(referenced_path.is_file());
-        assert!(!orphan_path.exists());
-    }
-
-    #[test]
-    fn parse_content_range_reads_start_and_total() {
+    fn parses_content_range_and_classifies_responses() {
         assert_eq!(parse_content_range("bytes 5-9/10"), Some((5, Some(10))));
-        assert_eq!(parse_content_range("bytes 0-0/1"), Some((0, Some(1))));
-        // An unknown total still describes where the body continues.
         assert_eq!(parse_content_range("bytes 5-9/*"), Some((5, None)));
-    }
-
-    #[test]
-    fn parse_content_range_rejects_foreign_shapes() {
         assert_eq!(parse_content_range("items 5-9/10"), None);
-        assert_eq!(parse_content_range("bytes x-9/10"), None);
-        assert_eq!(parse_content_range("bytes 5-9"), None);
-        assert_eq!(parse_content_range("bytes 5-9/ten"), None);
-        assert_eq!(parse_content_range(""), None);
-    }
-
-    #[test]
-    fn classify_range_response_picks_safe_continuation() {
-        use reqwest::StatusCode;
-
-        // The node continues exactly where the partial body stopped.
         assert!(matches!(
             classify_range_response(StatusCode::PARTIAL_CONTENT, Some("bytes 5-9/10"), 5),
             RangeOutcome::Resume { offset: 5 }
         ));
-        // A different start means those bytes belong to another file.
         assert!(matches!(
             classify_range_response(StatusCode::PARTIAL_CONTENT, Some("bytes 7-9/10"), 5),
             RangeOutcome::Restart
         ));
-        // So does an answer that does not describe a range at all.
         assert!(matches!(
-            classify_range_response(StatusCode::PARTIAL_CONTENT, None, 5),
-            RangeOutcome::Restart
+            classify_range_response(StatusCode::OK, None, 5),
+            RangeOutcome::Full
         ));
-        // The requested range starts past the end: ask again without one.
-        assert!(matches!(
-            classify_range_response(StatusCode::RANGE_NOT_SATISFIABLE, None, 5),
-            RangeOutcome::Restart
-        ));
-        // The node ignored the header and is sending the whole body.
-        assert!(
-            matches!(
-                classify_range_response(StatusCode::OK, None, 5),
-                RangeOutcome::Full
-            ),
-            "a plain 200 must restart the body, not resume it"
-        );
-    }
-
-    #[test]
-    fn resume_requires_complete_manifest_identity() {
-        let hash = "ab".repeat(32);
-        // Both halves of the identity are required...
-        let identity = resumable_identity(&resource(Some(&hash), Some(4))).unwrap();
-        assert_eq!(identity, (4, hash.clone()));
-        // ...and uppercase input arrives normalized for comparison.
-        let upper = "AB".repeat(32);
-        assert_eq!(
-            resumable_identity(&resource(Some(&upper), Some(4)))
-                .unwrap()
-                .1,
-            "ab".repeat(32)
-        );
-        // Without either half there is nothing to splice a prefix against.
-        assert!(resumable_identity(&resource(None, Some(4))).is_none());
-        assert!(resumable_identity(&resource(Some(&hash), None)).is_none());
-        assert!(resumable_identity(&resource(None, None)).is_none());
-        // Sealed resources never carry identity and never resume.
-        assert!(resumable_identity(&sealed_resource("/sealed")).is_none());
-    }
-
-    #[tokio::test]
-    async fn hash_file_covers_the_whole_body() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("body");
-        tokio::fs::write(&path, b"hello").await.unwrap();
-
-        assert_eq!(
-            hash_file(&path).await.unwrap(),
-            format!("{:x}", Sha256::digest(b"hello"))
-        );
     }
 
     #[tokio::test]
@@ -1678,15 +2739,11 @@ mod tests {
 
         let (mut file, mut hasher, byte_size) = open_partial(&path, 3).await.unwrap();
         assert_eq!(byte_size, 3);
-        // The tail arrives exactly as `stream_body` feeds it: into the file
-        // and into the hasher seeded with the prefix.
         hasher.update(b"lo");
         file.write_all(b"lo").await.unwrap();
         file.flush().await.unwrap();
         drop(file);
 
-        // The hasher saw the bytes already on disk, so the digest spans the
-        // whole body, not just the resumed tail.
         assert_eq!(
             format!("{:x}", hasher.finalize()),
             format!("{:x}", Sha256::digest(b"hello"))

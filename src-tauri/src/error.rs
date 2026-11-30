@@ -31,6 +31,12 @@ pub enum AppError {
     InvalidPackage(String),
     #[error("Неверная парольная фраза sealed-пакета или пакет повреждён.")]
     SealedUnlock,
+    #[error("Для скачивания sealed-пакета нужен пароль.")]
+    PassphraseRequired,
+    #[error("Неверная парольная фраза sealed-контейнера.")]
+    WrongPassphrase,
+    #[error("Этот NSP-пакет уже есть в библиотеке: {0}")]
+    AlreadyExists(String),
     #[error("Не удалось скачать offline package: {0}")]
     Download(String),
     #[error("Offline package operation was superseded by a newer request")]

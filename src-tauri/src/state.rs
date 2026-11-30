@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 use crate::config::{ConfigStore, StoredConfig, normalize_node_url};
 use crate::credentials::CredentialStore;
 use crate::error::{AppError, AppResult};
-use crate::library::{Library, SavedModule};
+use crate::library::Library;
 use crate::node::{DesktopSession, NodeClient, SessionCredential};
 
 #[derive(Debug, Deserialize)]
@@ -58,7 +58,6 @@ impl ConnectionState {
 #[derive(Debug, Serialize)]
 pub struct BootstrapState {
     pub(crate) connection: ConnectionState,
-    pub(crate) modules: Vec<SavedModule>,
     pub(crate) vault_exists: bool,
 }
 
@@ -81,7 +80,6 @@ pub struct AppState {
     active_downloads: Mutex<HashSet<String>>,
     operation_sequence: AtomicU64,
     package_operations: Mutex<HashMap<(String, String), u64>>,
-    object_store: tokio::sync::Mutex<()>,
     offline_gateway: tokio::sync::OnceCell<crate::offline_gateway::OfflineGateway>,
     active_view: Mutex<ActiveView>,
     session_generation: AtomicU64,
@@ -108,7 +106,6 @@ impl AppState {
         let config = config_store.load()?;
         let credentials = CredentialStore::new(data_dir);
         let library = Arc::new(Library::open(data_dir)?);
-        crate::downloads::gc_unreferenced_objects(data_dir, &library);
         Ok(Self {
             config_store,
             credentials,
@@ -121,7 +118,6 @@ impl AppState {
             active_downloads: Mutex::new(HashSet::new()),
             operation_sequence: AtomicU64::new(1),
             package_operations: Mutex::new(HashMap::new()),
-            object_store: tokio::sync::Mutex::new(()),
             offline_gateway: tokio::sync::OnceCell::new(),
             active_view: Mutex::new(ActiveView::Desktop),
             session_generation: AtomicU64::new(1),
@@ -152,7 +148,6 @@ impl AppState {
         };
         Ok(BootstrapState {
             connection,
-            modules: self.library.modules()?,
             vault_exists,
         })
     }
@@ -404,10 +399,6 @@ impl AppState {
         &self.node_client
     }
 
-    pub(crate) async fn lock_object_store(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.object_store.lock().await
-    }
-
     pub(crate) fn register_package_refresh(
         &self,
         node_origin: &str,
@@ -471,18 +462,6 @@ impl AppState {
             .map_err(|_| AppError::Internal("package operation sequence exhausted".into()))
     }
 
-    fn register_package_delete(&self, node_origin: &str, package_id: &str) -> AppResult<u64> {
-        let operation_sequence = self.next_operation_sequence()?;
-        self.package_operations
-            .lock()
-            .map_err(|_| AppError::Internal("блокировка операций packages повреждена".into()))?
-            .insert(
-                package_operation_key(node_origin, package_id),
-                operation_sequence,
-            );
-        Ok(operation_sequence)
-    }
-
     pub async fn diagnose_node(
         &self,
         raw_url: String,
@@ -507,33 +486,9 @@ impl AppState {
             .await
     }
 
-    pub fn saved_modules(&self) -> AppResult<Vec<SavedModule>> {
-        self.library.modules()
-    }
-
-    pub async fn delete_package(
-        &self,
-        node_origin: String,
-        package_id: String,
-    ) -> AppResult<Vec<SavedModule>> {
-        crate::downloads::validate_package_id(&package_id)?;
-        let node_origin = normalize_node_origin(&node_origin);
-        self.register_package_delete(&node_origin, &package_id)?;
-        let _object_store = self.lock_object_store().await;
-        let orphaned_files = self.library.delete_package(&node_origin, &package_id)?;
-        crate::downloads::cleanup_path_strings(&self.library, &self.data_dir, &orphaned_files)
-            .await;
-        let package_dir =
-            crate::downloads::package_directory(&self.data_dir, &node_origin, &package_id);
-        let _ = tokio::fs::remove_dir_all(package_dir).await;
-        self.library.modules()
-    }
-
     pub async fn offline_gateway(&self) -> AppResult<&crate::offline_gateway::OfflineGateway> {
         self.offline_gateway
-            .get_or_try_init(|| {
-                crate::offline_gateway::OfflineGateway::start(self.library.clone(), &self.data_dir)
-            })
+            .get_or_try_init(|| crate::offline_gateway::OfflineGateway::start(&self.data_dir))
             .await
     }
 
@@ -641,12 +596,11 @@ impl AppState {
     }
 }
 
-fn normalize_node_origin(node_origin: &str) -> String {
-    node_origin.trim_end_matches('/').to_owned()
-}
-
 fn package_operation_key(node_origin: &str, package_id: &str) -> (String, String) {
-    (normalize_node_origin(node_origin), package_id.to_owned())
+    (
+        node_origin.trim_end_matches('/').to_owned(),
+        package_id.to_owned(),
+    )
 }
 
 fn disconnected_state(node_url: Option<String>, message: Option<String>) -> ConnectionState {
@@ -660,45 +614,17 @@ fn disconnected_state(node_url: Option<String>, message: Option<String>) -> Conn
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use crate::library::PackageReplacement;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::AppState;
 
-    fn publish(state: &AppState, title: &str, root_url: &str) {
-        state
-            .library()
-            .replace_package(&PackageReplacement {
-                node_origin: "https://node.example",
-                module_id: "video",
-                module_title: "Video",
-                module_root_url: "/video",
-                package_id: "video_1",
-                package_title: title,
-                root_url,
-                saved_at: "1",
-                byte_size: 0,
-                resources: &[],
-            })
-            .unwrap();
-    }
-
-    fn publish_if_current(
-        state: &AppState,
-        operation_sequence: u64,
-        title: &str,
-        root_url: &str,
-    ) -> bool {
+    fn publish_if_current(state: &AppState, operation_sequence: u64) -> bool {
         state
             .publish_package_if_current(
                 "https://node.example",
                 "video_1",
                 operation_sequence,
-                || {
-                    publish(state, title, root_url);
-                    Ok(())
-                },
+                || Ok(()),
             )
             .unwrap()
             .is_some()
@@ -711,6 +637,16 @@ mod tests {
 
         assert!(state.reserve_download("/manifest-a").unwrap().is_some());
         assert!(state.reserve_download("/manifest-a").unwrap().is_none());
+    }
+
+    #[test]
+    fn releases_manifest_url_after_a_finished_download() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(directory.path()).unwrap();
+
+        assert!(state.reserve_download("/manifest-a").unwrap().is_some());
+        state.release_download("/manifest-a");
+        assert!(state.reserve_download("/manifest-a").unwrap().is_some());
     }
 
     #[test]
@@ -730,128 +666,40 @@ mod tests {
                 .unwrap()
         );
 
-        assert!(!publish_if_current(
-            &state,
-            older,
-            "Older manifest",
-            "/manifest-a"
-        ));
-        assert!(publish_if_current(
-            &state,
-            newer,
-            "Newer manifest",
-            "/manifest-b"
-        ));
-        assert_eq!(
-            state
-                .library()
-                .package_root_url("https://node.example", "video_1")
-                .unwrap(),
-            "/manifest-b"
-        );
+        assert!(!publish_if_current(&state, older));
+        assert!(publish_if_current(&state, newer));
     }
 
     #[test]
-    fn delete_after_refresh_prevents_resurrection() {
+    fn stale_operation_does_not_run_the_publish_closure() {
         let directory = tempfile::tempdir().unwrap();
         let state = AppState::new(directory.path()).unwrap();
-        publish(&state, "Existing", "/existing");
         let older = state.reserve_download("/manifest-a").unwrap().unwrap();
-        assert!(
-            state
-                .register_package_refresh("https://node.example", "video_1", older)
-                .unwrap()
-        );
+        let newer = state.reserve_download("/manifest-b").unwrap().unwrap();
+        state
+            .register_package_refresh("https://node.example", "video_1", older)
+            .unwrap();
+        state
+            .register_package_refresh("https://node.example", "video_1", newer)
+            .unwrap();
 
-        tauri::async_runtime::block_on(
-            state.delete_package("https://node.example/".into(), "video_1".into()),
-        )
-        .unwrap();
-
-        assert!(!publish_if_current(
-            &state,
-            older,
-            "Stale manifest",
-            "/stale"
-        ));
-        assert!(
-            state
-                .library()
-                .package_root_url("https://node.example", "video_1")
-                .is_err()
-        );
+        let calls = AtomicUsize::new(0);
+        let published = state
+            .publish_package_if_current("https://node.example", "video_1", older, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+        assert!(published.is_none());
+        assert_eq!(0, calls.load(Ordering::SeqCst));
     }
 
     #[test]
-    fn refresh_requested_after_delete_can_reinstall() {
+    fn operation_sequence_advances_for_each_reservation() {
         let directory = tempfile::tempdir().unwrap();
         let state = AppState::new(directory.path()).unwrap();
-        publish(&state, "Existing", "/existing");
-        tauri::async_runtime::block_on(
-            state.delete_package("https://node.example".into(), "video_1".into()),
-        )
-        .unwrap();
-        let reinstall = state.reserve_download("/manifest-new").unwrap().unwrap();
-        assert!(
-            state
-                .register_package_refresh("https://node.example", "video_1", reinstall)
-                .unwrap()
-        );
-
-        assert!(publish_if_current(
-            &state,
-            reinstall,
-            "Reinstalled",
-            "/reinstalled"
-        ));
-        assert_eq!(
-            state
-                .library()
-                .package_root_url("https://node.example", "video_1")
-                .unwrap(),
-            "/reinstalled"
-        );
-    }
-
-    #[test]
-    fn serializes_same_package_updates_from_different_manifests() {
-        let directory = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState::new(directory.path()).unwrap());
-        assert!(state.reserve_download("/manifest-a").unwrap().is_some());
-        assert!(state.reserve_download("/manifest-b").unwrap().is_some());
-
-        tauri::async_runtime::block_on(async {
-            let first_update = state.lock_object_store().await;
-            let second_state = state.clone();
-            let (attempted_tx, attempted_rx) = tokio::sync::oneshot::channel();
-            let (published_tx, mut published_rx) = tokio::sync::oneshot::channel();
-            let second_update = tauri::async_runtime::spawn(async move {
-                let _ = attempted_tx.send(());
-                let _object_store = second_state.lock_object_store().await;
-                publish(&second_state, "Second manifest", "/manifest-b");
-                let _ = published_tx.send(());
-            });
-            attempted_rx.await.unwrap();
-            tokio::task::yield_now().await;
-            assert!(matches!(
-                published_rx.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-            ));
-
-            publish(&state, "First manifest", "/manifest-a");
-            drop(first_update);
-            published_rx.await.unwrap();
-            second_update.await.unwrap();
-        });
-
-        assert_eq!(
-            state
-                .library()
-                .package_root_url("https://node.example", "video_1")
-                .unwrap(),
-            "/manifest-b"
-        );
-        state.release_download("/manifest-a");
-        state.release_download("/manifest-b");
+        let first = state.reserve_download("/manifest-a").unwrap().unwrap();
+        let second = state.reserve_download("/manifest-b").unwrap().unwrap();
+        assert!(second > first);
     }
 }

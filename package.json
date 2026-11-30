@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "@tauri-apps/api": "2.11.1",
+    "@tauri-apps/plugin-dialog": "^2.8.4",
     "svelte": "5.56.9"
   },
   "devDependencies": {
