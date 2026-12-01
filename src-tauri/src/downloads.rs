@@ -1325,15 +1325,32 @@ pub async fn list_nsp_packages(state: State<'_, AppState>) -> AppResult<Vec<NspP
 
 async fn open_offline_access(
     app: &AppHandle,
+    record: &nsp_store::PackageRecord,
     access: crate::offline_gateway::OfflineAccess,
 ) -> AppResult<()> {
     #[cfg(not(mobile))]
     {
+        let _ = record;
         crate::offline_view::open_access(app, access).await
     }
-    #[cfg(mobile)]
+    #[cfg(target_os = "android")]
     {
-        let _ = (app, access);
+        // The package opens in the same native WebView as a live node, pointed
+        // at the loopback gateway with its capability cookie. The "node" origin
+        // is the gateway itself: there is no remote node behind a local file.
+        crate::mobile_node::open_offline(
+            app,
+            &access.url,
+            &access.origin,
+            record.module_id.as_deref().unwrap_or(""),
+            record.module_title.as_deref().unwrap_or(""),
+            "",
+            &access.token,
+        )
+    }
+    #[cfg(all(mobile, not(target_os = "android")))]
+    {
+        let _ = (app, record, access);
         Err(AppError::Internal(
             "Offline packages are not supported on this platform yet.".into(),
         ))
@@ -1358,7 +1375,7 @@ pub async fn open_nsp_offline(
         .await?
         .activate_unsealed(container_id)
         .await?;
-    open_offline_access(&app, access).await
+    open_offline_access(&app, &record, access).await
 }
 
 #[tauri::command]
@@ -1379,7 +1396,7 @@ pub async fn open_sealed_nsp_offline(
         .await?
         .activate_sealed(container_id, passphrase.as_str())
         .await?;
-    open_offline_access(&app, access).await
+    open_offline_access(&app, &record, access).await
 }
 
 /// Open a sealed package, asking for its passphrase in the dialog window and
@@ -1435,7 +1452,7 @@ pub async fn open_sealed_nsp_prompted(
     .await?;
     match opened {
         Some(access) => {
-            open_offline_access(&app, access).await?;
+            open_offline_access(&app, &record, access).await?;
             Ok(true)
         }
         None => Ok(false),
