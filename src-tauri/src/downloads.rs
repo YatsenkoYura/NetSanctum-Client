@@ -516,12 +516,12 @@ async fn stage_nsp<F>(
 where
     F: FnMut(u64, Option<u64>) + Send,
 {
-    if let Some(size) = spec.size {
-        if size == 0 || size > MAX_PACKAGE_BYTES {
-            return Err(AppError::InvalidPackage(
-                "NSP size is outside the supported range".into(),
-            ));
-        }
+    if let Some(size) = spec.size
+        && (size == 0 || size > MAX_PACKAGE_BYTES)
+    {
+        return Err(AppError::InvalidPackage(
+            "NSP size is outside the supported range".into(),
+        ));
     }
     if let Some(parent) = part_path.parent() {
         tokio::fs::create_dir_all(parent)
@@ -629,14 +629,14 @@ where
                 "NSP size is outside the supported range".into(),
             ));
         }
-        if let (Some(total), Some(length)) = (expected_total, content_length) {
-            if resume_from.saturating_add(length) != total {
-                remove_part(part_path).await;
-                return Err(AppError::Download(format!(
-                    "size mismatch for {}",
-                    spec.url
-                )));
-            }
+        if let (Some(total), Some(length)) = (expected_total, content_length)
+            && resume_from.saturating_add(length) != total
+        {
+            remove_part(part_path).await;
+            return Err(AppError::Download(format!(
+                "size mismatch for {}",
+                spec.url
+            )));
         }
 
         match stream_part(
@@ -654,14 +654,14 @@ where
                     .as_deref()
                     .or(response_sha256.as_deref())
                     .map(str::to_ascii_lowercase);
-                if let Some(expected) = expected_digest {
-                    if digest != expected {
-                        remove_part(part_path).await;
-                        return Err(AppError::Download(format!(
-                            "SHA-256 mismatch for {}",
-                            spec.url
-                        )));
-                    }
+                if let Some(expected) = expected_digest
+                    && digest != expected
+                {
+                    remove_part(part_path).await;
+                    return Err(AppError::Download(format!(
+                        "SHA-256 mismatch for {}",
+                        spec.url
+                    )));
                 }
                 return Ok(());
             }
@@ -1633,17 +1633,17 @@ fn validate_manifest(manifest: &PackageManifest) -> AppResult<()> {
         ));
     }
     validate_relative_url(&manifest.nsp.url)?;
-    if let Some(size) = manifest.nsp.size {
-        if size == 0 || size > MAX_PACKAGE_BYTES {
-            return Err(AppError::InvalidPackage(
-                "NSP size is outside the supported range".into(),
-            ));
-        }
+    if let Some(size) = manifest.nsp.size
+        && (size == 0 || size > MAX_PACKAGE_BYTES)
+    {
+        return Err(AppError::InvalidPackage(
+            "NSP size is outside the supported range".into(),
+        ));
     }
-    if let Some(sha256) = &manifest.nsp.sha256 {
-        if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(AppError::InvalidPackage("invalid NSP SHA-256".into()));
-        }
+    if let Some(sha256) = &manifest.nsp.sha256
+        && (sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err(AppError::InvalidPackage("invalid NSP SHA-256".into()));
     }
     if let Some(package) = &manifest.package {
         validate_package_id(&package.id)?;

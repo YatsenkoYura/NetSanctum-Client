@@ -173,10 +173,9 @@ pub fn unwrap_dek(slots: &KeySlots, header: &Header, pass: &str) -> Result<Zeroi
                     msg: &s.wrapped_dek,
                     aad: &aad,
                 },
-            ) {
-                if let Ok(key) = <[u8; 32]>::try_from(pt.as_slice()) {
-                    return Ok(Zeroizing::new(key));
-                }
+            ) && let Ok(key) = <[u8; 32]>::try_from(pt.as_slice())
+            {
+                return Ok(Zeroizing::new(key));
             }
         }
     }

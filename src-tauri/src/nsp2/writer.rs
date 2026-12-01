@@ -480,10 +480,10 @@ impl NspWriter {
             fs::set_permissions(&self.tmp, fs::Permissions::from_mode(0o600))?;
         }
         fs::rename(&self.tmp, &self.target)?;
-        if let Some(parent) = self.target.parent() {
-            if let Ok(d) = File::open(parent) {
-                let _ = d.sync_all();
-            }
+        if let Some(parent) = self.target.parent()
+            && let Ok(d) = File::open(parent)
+        {
+            let _ = d.sync_all();
         }
         Ok(total)
     }
@@ -684,10 +684,10 @@ pub fn rekey_nsp2(
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     }
     fs::rename(&tmp, path)?;
-    if let Some(p) = path.parent() {
-        if let Ok(d) = File::open(p) {
-            let _ = d.sync_all();
-        }
+    if let Some(p) = path.parent()
+        && let Ok(d) = File::open(p)
+    {
+        let _ = d.sync_all();
     }
     Ok(total)
 }

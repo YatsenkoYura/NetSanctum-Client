@@ -79,7 +79,7 @@ See [the architecture document](docs/architecture.md) and [security policy](SECU
 Requirements:
 
 - Node.js 24
-- Rust 1.88 (installed automatically by `rust-toolchain.toml`)
+- Rust 1.89 (installed automatically by `rust-toolchain.toml`)
 - npm
 - platform WebView/build dependencies
 
