@@ -46,6 +46,7 @@ impl NspWriter {
     ) -> Result<Self> {
         Self::with_options(path, sealed, passphrase, padded, 65536, 3, 1, None)
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn with_options(
         path: impl AsRef<Path>,
         sealed: bool,
@@ -61,7 +62,7 @@ impl NspWriter {
                 "sealed writer needs passphrase".into(),
             ));
         }
-        if sealed && (m < 16384 || m > 524288 || t == 0 || t > 16 || p == 0 || p > 8) {
+        if sealed && (!(16384..=524288).contains(&m) || t == 0 || t > 16 || p == 0 || p > 8) {
             return Err(NspError::Argon2LimitExceeded);
         }
         let target = path.as_ref().to_owned();

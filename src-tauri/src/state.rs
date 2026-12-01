@@ -95,6 +95,7 @@ pub struct DownloadSession {
     pub node_url: url::Url,
     pub credential: SessionCredential,
     pub data_dir: PathBuf,
+    #[allow(dead_code)]
     pub generation: u64,
 }
 
@@ -356,6 +357,7 @@ impl AppState {
         })
     }
 
+    #[allow(dead_code)]
     pub fn session_is_current(&self, generation: u64) -> bool {
         self.session_generation.load(Ordering::SeqCst) == generation
     }

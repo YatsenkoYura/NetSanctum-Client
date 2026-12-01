@@ -321,7 +321,7 @@ pub fn plan_diff(
             let rv = remote_entry.and_then(|x| x.blob_sha256.as_deref());
             let c = PlannedChange {
                 relative_path: p.to_owned(),
-                action: action.clone(),
+                action,
                 local_sha256: lv.map(str::to_owned),
                 remote_sha256: rv.map(str::to_owned),
                 remote_revision: r.get(p).map(|n| n.revision),
@@ -697,6 +697,8 @@ mod tests {
     }
 }
 
+// The variants are the wire names the UI sends (`KeepLocal`, `KeepRemote`, ...).
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum ConflictResolution {

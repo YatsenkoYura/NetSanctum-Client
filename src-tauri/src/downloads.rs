@@ -502,6 +502,7 @@ async fn run(
 /// server's strong `ETag` is persisted next to `.part` and replayed as
 /// `If-Range`. If the answer is `200` instead of `206`, the build changed and
 /// the `.part` is truncated before the new body is written from byte zero.
+#[allow(clippy::too_many_arguments)]
 async fn stage_nsp<F>(
     client: &NodeClient,
     node_url: &Url,
@@ -2199,12 +2200,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let log = server.log.lock().unwrap();
-        assert_eq!(log.len(), 1);
-        assert!(log[0].starts_with("POST /package.nsp "), "{}", log[0]);
-        assert!(log[0].contains("\"passphrase\":\"test-passphrase-nsp2\""));
-        assert!(!log[0].contains("passphrase=test-passphrase-nsp2"));
-        drop(log);
+        {
+            let log = server.log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert!(log[0].starts_with("POST /package.nsp "), "{}", log[0]);
+            assert!(log[0].contains("\"passphrase\":\"test-passphrase-nsp2\""));
+            assert!(!log[0].contains("passphrase=test-passphrase-nsp2"));
+        }
 
         let inspect = finalize_nsp(&part, spec_for(&body, true), Some(passphrase.clone()))
             .await

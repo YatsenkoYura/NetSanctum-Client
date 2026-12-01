@@ -4,10 +4,9 @@ pub mod index;
 pub mod reader;
 pub mod spec;
 pub mod writer;
-pub use error::{NspError, Result};
-pub use index::{BlobMeta, EntryMeta, NspIndex, PackageMeta, RuntimeMeta};
+pub use error::NspError;
+pub use index::NspIndex;
 pub use reader::{NspInspect, NspReader, UnlockedNsp};
-pub use spec::{FLAG_PADDED, FLAG_SEALED, Footer, HEADER_SIZE, Header};
 pub use writer::{NspWriter, rekey_nsp2};
 
 #[cfg(test)]
@@ -15,7 +14,7 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use sha2::{Digest, Sha256};
-    use std::{fs, io::Cursor};
+    use std::fs;
     fn digest(b: &[u8]) -> String {
         format!("{:x}", Sha256::digest(b))
     }

@@ -160,6 +160,7 @@ pub async fn mirror_workspace(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn mirror_pc_to_server(
     node: &NodeClient,
     session: &DownloadSession,
@@ -328,6 +329,7 @@ async fn mirror_pc_to_server(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn mirror_server_to_pc(
     node: &NodeClient,
     session: &DownloadSession,

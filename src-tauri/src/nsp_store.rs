@@ -217,6 +217,7 @@ pub(crate) fn read_package_metadata(path: &Path) -> NspMetadata {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn package_revision(path: &Path) -> Option<i64> {
     read_package_metadata(path).package_revision
 }
@@ -407,15 +408,6 @@ pub fn get_package(data_dir: &Path, container_id: &str) -> AppResult<PackageReco
         .ok_or_else(|| AppError::Storage("package not found".into()))
 }
 
-pub fn package_by_origin_id(
-    data_dir: &Path,
-    node_origin: &str,
-    package_id: &str,
-) -> AppResult<Option<PackageRecord>> {
-    let conn = open_library(data_dir)?;
-    get_by_identity(&conn, node_origin, package_id)
-}
-
 pub fn update_package_stats(
     data_dir: &Path,
     container_id: &str,
@@ -434,16 +426,6 @@ pub fn update_package_stats(
         return Err(AppError::Storage("package not found".into()));
     }
     get_from(&conn, container_id)?.ok_or_else(|| AppError::Storage("package not found".into()))
-}
-
-pub fn path_is_referenced(data_dir: &Path, path: &Path) -> AppResult<bool> {
-    let conn = open_library(data_dir)?;
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM nsp_packages WHERE file_path = ?1)",
-        params![path.to_string_lossy()],
-        |row| row.get(0),
-    )
-    .map_err(|error| AppError::Storage(error.to_string()))
 }
 
 pub fn rename_sealed_alias(data_dir: &Path, container_id: &str, alias: &str) -> AppResult<()> {
@@ -507,6 +489,7 @@ pub(crate) fn copy_file_atomic(source: &Path, destination: &Path, sealed: bool) 
     crate::atomic_file::sync_directory(parent)
 }
 
+#[cfg(test)]
 fn store_nsp_file(
     src_path: &Path,
     container_id: &str,
@@ -537,6 +520,7 @@ fn store_nsp_file(
 
 /// Register an existing `.nsp` file, copying it into the managed package tree.
 /// Sealed containers carry no public metadata in SQLite.
+#[cfg(test)]
 pub fn register_nsp(
     data_dir: &Path,
     path: &Path,
@@ -571,7 +555,7 @@ pub fn register_nsp(
         file_mtime_ms: file_mtime_ms(path)?,
         added_at: None,
         display_alias: display_alias.map(str::to_owned),
-        node_origin: node_origin,
+        node_origin,
         package_id: metadata.package_id,
         package_revision: package_revision(path),
         package_title: metadata.package_title,

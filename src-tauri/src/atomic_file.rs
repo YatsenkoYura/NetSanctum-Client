@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::error::{AppError, AppResult};
 
@@ -62,12 +62,6 @@ pub fn write_user_stream<R: Read>(path: &Path, reader: &mut R) -> AppResult<()> 
     sync_directory(parent)
 }
 
-pub async fn write_async(path: PathBuf, bytes: Vec<u8>) -> AppResult<()> {
-    tokio::task::spawn_blocking(move || write(&path, &bytes))
-        .await
-        .map_err(|error| AppError::Internal(error.to_string()))?
-}
-
 #[cfg(unix)]
 pub fn sync_directory(path: &Path) -> AppResult<()> {
     std::fs::File::open(path)
@@ -78,12 +72,6 @@ pub fn sync_directory(path: &Path) -> AppResult<()> {
 #[cfg(not(unix))]
 pub fn sync_directory(_path: &Path) -> AppResult<()> {
     Ok(())
-}
-
-pub async fn sync_directory_async(path: PathBuf) -> AppResult<()> {
-    tokio::task::spawn_blocking(move || sync_directory(&path))
-        .await
-        .map_err(|error| AppError::Internal(error.to_string()))?
 }
 
 #[cfg(test)]

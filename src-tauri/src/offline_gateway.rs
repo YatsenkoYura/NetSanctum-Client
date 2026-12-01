@@ -30,6 +30,7 @@ const SEALED_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 struct ContainerSession {
     container_id: String,
     token: String,
+    #[allow(dead_code)]
     root_url: String,
     reader: Arc<std::sync::Mutex<UnlockedNsp>>,
     sealed: bool,
@@ -1140,7 +1141,7 @@ mod tests {
             .map(|card| card["id"].as_i64().unwrap())
             .collect();
         assert_eq!(claimed, vec![40]);
-        let advertised = vec![v["media_url"].as_str().unwrap()];
+        let advertised = [v["media_url"].as_str().unwrap()];
 
         // 3. The advertised card file is served; a blind card claimed none.
         let media_url = advertised[0];

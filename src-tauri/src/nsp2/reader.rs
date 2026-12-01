@@ -181,7 +181,7 @@ impl NspReader {
             .header
             .container_id
             .iter()
-            .map(|b| format!("{:02x}", b))
+            .map(|b| format!("{b:02x}"))
             .collect();
         NspInspect {
             container_id: cid,
@@ -268,7 +268,7 @@ impl UnlockedNsp {
         let n = if b.encoded_len == 0 {
             1
         } else {
-            (b.encoded_len + chunk_size - 1) / chunk_size
+            b.encoded_len.div_ceil(chunk_size)
         };
         let expected = b.encoded_len + n * 16;
         if expected != b.stored_len {
@@ -306,7 +306,7 @@ impl UnlockedNsp {
         let n = if b.encoded_len == 0 {
             1
         } else {
-            (b.encoded_len + cs - 1) / cs
+            b.encoded_len.div_ceil(cs)
         };
         if b.stored_len != b.encoded_len + n * 16 {
             return Err(NspError::CorruptedIndex(
@@ -417,7 +417,6 @@ impl UnlockedNsp {
                 emit(chunk)?;
             }
         }
-        drop(emit);
         if total != b.raw_len {
             return Err(NspError::CorruptedIndex("decoded length mismatch".into()));
         }

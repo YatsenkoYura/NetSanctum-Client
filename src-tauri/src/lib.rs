@@ -14,6 +14,9 @@ mod node;
 #[cfg(not(mobile))]
 mod node_view;
 #[path = "nsp2/mod.rs"]
+// A complete container library: the reader and writer expose more than the app
+// calls today (builders, raw accessors, the test fixtures' constructors).
+#[allow(dead_code)]
 mod nsp2;
 mod nsp_store;
 mod offline_gateway;

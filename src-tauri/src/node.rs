@@ -315,26 +315,6 @@ impl NodeClient {
             .map_err(|e| AppError::Download(safe_network_error(&e)))
     }
 
-    /// A ranged GET for continuing a partially written download. Only the
-    /// node's answer says whether the range resumed anything: `206` continues
-    /// the file at `start`, anything else makes the caller start over.
-    ///
-    /// `if_range` carries the `ETag` of the bytes already on disk. A dynamic or
-    /// sealed build may be rebuilt between attempts; the server then answers
-    /// `200` with the new full body instead of a `206` slice, which the caller
-    /// truncates and rewrites from zero.
-    pub async fn get_ranged(
-        &self,
-        node_url: &Url,
-        relative_url: &str,
-        credential: &SessionCredential,
-        start: u64,
-        if_range: Option<&str>,
-    ) -> AppResult<reqwest::Response> {
-        self.get_ranged_with_unlock(node_url, relative_url, credential, start, if_range, None)
-            .await
-    }
-
     pub async fn get_ranged_with_unlock(
         &self,
         node_url: &Url,
