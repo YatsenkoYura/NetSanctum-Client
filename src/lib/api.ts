@@ -174,6 +174,26 @@ export function importNsp(sourcePath: string): Promise<ImportNspResult> {
   return invoke("import_nsp", { sourcePath });
 }
 
+// Android: the system picker, then import. `null` means the picker was dismissed.
+export function importNspFromDevice(): Promise<ImportNspResult | null> {
+  return invoke("import_nsp_from_device");
+}
+
+// Android: import the .nsp another app asked us to open, if one is waiting.
+export function takeIncomingNsp(): Promise<ImportNspResult | null> {
+  return invoke("take_incoming_nsp");
+}
+
+// Android: export into Download/NetSanctum (the save picker on Android 9 and
+// older). Resolves with where the file went, or `null` when cancelled.
+export function exportNspToDevice(
+  containerId: string,
+  fileName: string,
+  seal: boolean,
+): Promise<string | null> {
+  return invoke("export_nsp_to_device", { containerId, fileName, seal });
+}
+
 // `seal` asks for a new passphrase in the dialog window and repacks an open
 // package under it; a sealed package is always copied as it is.
 export function exportNspPackage(

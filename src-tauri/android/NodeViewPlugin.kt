@@ -9,6 +9,7 @@ import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.Service
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -46,6 +47,7 @@ import android.webkit.CookieManager
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -78,7 +80,9 @@ import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.Plugin
+import app.tauri.plugin.PluginManager
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
@@ -121,6 +125,12 @@ class CreateShortcutArgs {
 @InvokeArg
 class VaultKeyArgs {
   lateinit var value: String
+}
+
+@InvokeArg
+class SaveNspArgs {
+  lateinit var path: String
+  lateinit var fileName: String
 }
 
 private class BackgroundMediaWebView(context: Context) : WebView(context) {
@@ -192,16 +202,23 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
   private val artworkExecutor = Executors.newSingleThreadExecutor()
+  private val fileExecutor = Executors.newSingleThreadExecutor()
+  private var pendingIncomingNsp: File? = null
 
   override fun load(webView: WebView) {
     shellWebView = webView
     activePlugin = WeakReference(this)
     createNotificationChannels()
     captureShortcut(activity.intent)
+    captureIncomingNsp(activity.intent)
   }
 
   override fun onNewIntent(intent: Intent) {
     if (handleMediaIntent(intent.action)) return
+    if (captureIncomingNsp(intent)) {
+      activity.runOnUiThread { closeActiveNodeView?.invoke() }
+      return
+    }
     captureShortcut(intent)
     activity.runOnUiThread {
       closeActiveNodeView?.invoke()
@@ -247,6 +264,185 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       put("moduleTitle", moduleTitle)
       put("modulePath", modulePath)
     })
+  }
+
+  /**
+   * Let the user pick an `.nsp` anywhere the system picker reaches (device
+   * storage, SD card, Drive, …) and hand Rust a private copy of it. Resolves
+   * with `{ path }`, or with nothing when the picker was dismissed.
+   */
+  @Command
+  fun pickNspFile(invoke: Invoke) {
+    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+      addCategory(Intent.CATEGORY_OPENABLE)
+      // .nsp has no registered MIME type, so the picker cannot filter by it;
+      // Rust checks the container format before importing anything.
+      type = "*/*"
+      putExtra(
+        Intent.EXTRA_MIME_TYPES,
+        arrayOf("application/octet-stream", "application/x-netsanctum-package", "*/*"),
+      )
+    }
+    activity.runOnUiThread {
+      try {
+        PluginManager.startActivityForResult(intent) { result ->
+          val uri = result.data?.data
+          if (result.resultCode != Activity.RESULT_OK || uri == null) {
+            invoke.resolve()
+            return@startActivityForResult
+          }
+          fileExecutor.execute {
+            try {
+              val copy = DeviceFiles.copyIntoCache(activity, uri)
+              invoke.resolve(app.tauri.plugin.JSObject().apply { put("path", copy.absolutePath) })
+            } catch (error: Exception) {
+              invoke.reject("Не удалось прочитать файл: ${error.message}")
+            }
+          }
+        }
+      } catch (_: ActivityNotFoundException) {
+        invoke.reject("На устройстве нет приложения для выбора файлов")
+      }
+    }
+  }
+
+  /** The `.nsp` another app asked us to open, copied into the cache, once. */
+  @Command
+  fun takeIncomingNsp(invoke: Invoke) {
+    val file = synchronized(this) {
+      pendingIncomingNsp.also { pendingIncomingNsp = null }
+    }
+    if (file == null || !file.isFile) {
+      invoke.resolve()
+      return
+    }
+    invoke.resolve(app.tauri.plugin.JSObject().apply { put("path", file.absolutePath) })
+  }
+
+  /**
+   * Publish an exported container the Rust side wrote into app storage. On
+   * Android 10+ it lands in Download/NetSanctum without any prompt; older
+   * Android shows the system "save as" picker. Resolves with `{ location }`,
+   * or with nothing when the user dismissed that picker.
+   */
+  @Command
+  fun saveNspToDevice(invoke: Invoke) {
+    val args = invoke.parseArgs(SaveNspArgs::class.java)
+    val source = File(args.path)
+    if (!DeviceFiles.isAppOwned(activity, source)) {
+      invoke.reject("Invalid export source")
+      return
+    }
+    val fileName = DeviceFiles.safeNspName(args.fileName)
+    if (DeviceFiles.canPublishToDownloads) {
+      fileExecutor.execute {
+        try {
+          val location = DeviceFiles.publishToDownloads(activity, source, fileName)
+          invoke.resolve(app.tauri.plugin.JSObject().apply { put("location", location) })
+        } catch (error: Exception) {
+          invoke.reject("Не удалось сохранить в «Загрузки»: ${error.message}")
+        }
+      }
+      return
+    }
+    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+      addCategory(Intent.CATEGORY_OPENABLE)
+      type = "application/octet-stream"
+      putExtra(Intent.EXTRA_TITLE, fileName)
+    }
+    activity.runOnUiThread {
+      try {
+        PluginManager.startActivityForResult(intent) { result ->
+          val target = result.data?.data
+          if (result.resultCode != Activity.RESULT_OK || target == null) {
+            invoke.resolve()
+            return@startActivityForResult
+          }
+          fileExecutor.execute {
+            try {
+              DeviceFiles.copyToDocument(activity, source, target)
+              val shown = DeviceFiles.displayName(activity, target) ?: fileName
+              invoke.resolve(app.tauri.plugin.JSObject().apply { put("location", shown) })
+            } catch (error: Exception) {
+              invoke.reject("Не удалось сохранить файл: ${error.message}")
+            }
+          }
+        }
+      } catch (_: ActivityNotFoundException) {
+        invoke.reject("На устройстве нет приложения для сохранения файлов")
+      }
+    }
+  }
+
+  /**
+   * An "open with" / "share to" intent carrying a document: copy it while the
+   * one-off read grant is alive, then tell the shell there is a package to take.
+   */
+  private fun captureIncomingNsp(intent: Intent?): Boolean {
+    val uri = DeviceFiles.documentFromIntent(intent) ?: return false
+    intent?.action = null
+    fileExecutor.execute {
+      try {
+        val copy = DeviceFiles.copyIntoCache(activity, uri)
+        synchronized(this) {
+          pendingIncomingNsp?.parentFile?.deleteRecursively()
+          pendingIncomingNsp = copy
+        }
+        shellWebView?.post {
+          shellWebView?.evaluateJavascript(
+            "window.dispatchEvent(new CustomEvent('netsanctum-incoming-nsp'))",
+            null,
+          )
+        }
+      } catch (error: Exception) {
+        activity.runOnUiThread {
+          Toast.makeText(activity, "Не удалось открыть файл: ${error.message}", Toast.LENGTH_LONG).show()
+        }
+      }
+    }
+    return true
+  }
+
+  /**
+   * `<input type="file">` in a node page. Without this the WebView silently
+   * ignores the tap; with it the system picker opens and the page receives
+   * the chosen documents through their one-off content:// grants.
+   */
+  private fun showNodeFileChooser(
+    callback: ValueCallback<Array<Uri>>,
+    params: WebChromeClient.FileChooserParams,
+  ): Boolean {
+    val intent = try {
+      params.createIntent()
+    } catch (_: Exception) {
+      Intent(Intent.ACTION_GET_CONTENT).apply {
+        addCategory(Intent.CATEGORY_OPENABLE)
+        type = "*/*"
+      }
+    }
+    if (params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
+      intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+    }
+    try {
+      PluginManager.startActivityForResult(intent) { result ->
+        if (result.resultCode != Activity.RESULT_OK) {
+          callback.onReceiveValue(null)
+          return@startActivityForResult
+        }
+        val data = result.data
+        val clip = data?.clipData
+        val uris = if (clip != null && clip.itemCount > 0) {
+          Array(clip.itemCount) { clip.getItemAt(it).uri }
+        } else {
+          WebChromeClient.FileChooserParams.parseResult(result.resultCode, data)
+        }
+        callback.onReceiveValue(uris)
+      }
+    } catch (_: ActivityNotFoundException) {
+      callback.onReceiveValue(null)
+      Toast.makeText(activity, "На устройстве нет приложения для выбора файлов", Toast.LENGTH_LONG).show()
+    }
+    return true
   }
 
   @Command
@@ -551,6 +747,12 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         override fun getVideoLoadingProgressView(): View {
           return ProgressBar(activity)
         }
+
+        override fun onShowFileChooser(
+          view: WebView,
+          filePathCallback: ValueCallback<Array<Uri>>,
+          fileChooserParams: FileChooserParams,
+        ): Boolean = showNodeFileChooser(filePathCallback, fileChooserParams)
 
         override fun onPermissionRequest(request: PermissionRequest) {
           // The microphone (voice MIKU, Vault voice notes) and nothing else.

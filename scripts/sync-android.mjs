@@ -14,6 +14,11 @@ const activityTarget = resolve(
   androidProject,
   "src/main/java/dev/netsanctum/desktop/MainActivity.kt",
 );
+const deviceFilesSource = resolve(root, "src-tauri/android/DeviceFiles.kt");
+const deviceFilesTarget = resolve(
+  androidProject,
+  "src/main/java/dev/netsanctum/desktop/DeviceFiles.kt",
+);
 const networkSecuritySource = resolve(root, "src-tauri/android/network_security_config.xml");
 const networkSecurityTarget = resolve(androidProject, "src/main/res/xml/network_security_config.xml");
 const manifestPath = resolve(androidProject, "src/main/AndroidManifest.xml");
@@ -26,6 +31,7 @@ try {
 await mkdir(dirname(target), { recursive: true });
 await copyFile(source, target);
 await copyFile(activitySource, activityTarget);
+await copyFile(deviceFilesSource, deviceFilesTarget);
 await mkdir(dirname(networkSecurityTarget), { recursive: true });
 await copyFile(networkSecuritySource, networkSecurityTarget);
 
@@ -65,5 +71,44 @@ if (!manifest.includes("android:supportsPictureInPicture")) {
     'android:name=".MainActivity"',
     'android:name=".MainActivity"\n            android:resizeableActivity="true"\n            android:supportsPictureInPicture="true"',
   );
+}
+// "Open with" / "Share to" for .nsp files. The format has no registered MIME
+// type, so file managers and messengers hand it over as octet-stream; the
+// path patterns catch the ones that keep the extension in a content:// path.
+// No storage permission is needed: each intent grants access to its document.
+if (!manifest.includes("netsanctum:open-nsp")) {
+  const nspPath = [
+    ".*\\\\.nsp",
+    ".*\\\\..*\\\\.nsp",
+    ".*\\\\..*\\\\..*\\\\.nsp",
+    ".*\\\\..*\\\\..*\\\\..*\\\\.nsp",
+  ]
+    .map((pattern) => `                <data android:pathPattern="${pattern}" />`)
+    .join("\n");
+  const filters = `
+            <!-- netsanctum:open-nsp -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-netsanctum-package" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+${nspPath}
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-netsanctum-package" />
+            </intent-filter>
+        </activity>`;
+  manifest = manifest.replace(/\n\s*<\/activity>/, filters);
 }
 await writeFile(manifestPath, manifest);

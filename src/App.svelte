@@ -17,7 +17,9 @@
     diagnoseNode,
     downloadPackage,
     exportNspPackage,
+    exportNspToDevice,
     importNsp,
+    importNspFromDevice,
     disconnectNode,
     listNspPackages,
     hideToTray,
@@ -30,6 +32,7 @@
     resetConnection,
     showHome,
     shortcutOnlineAvailable,
+    takeIncomingNsp,
     takeMobileShortcut,
     unlockShortcut,
     unlockVault,
@@ -38,6 +41,7 @@
     type DriveSyncPlan,
     type DriveMirrorDirection,
     type DriveMirrorPreview,
+    type ImportNspResult,
     type ModuleShortcutTarget,
     type NspPackage,
   } from "./lib/api";
@@ -107,6 +111,7 @@
       if (mobilePlatform) {
         const shortcut = await takeMobileShortcut();
         if (shortcut) await handleSmartShortcut(shortcut);
+        await openIncomingPackage();
       }
     } catch (cause) {
       error = describeError(cause);
@@ -185,6 +190,11 @@
       }
     };
     window.addEventListener("netsanctum-open-shortcut", handleShortcut);
+    // Android: an .nsp was opened from a file manager or shared from another app.
+    const handleIncomingNsp = () => {
+      void openIncomingPackage();
+    };
+    window.addEventListener("netsanctum-incoming-nsp", handleIncomingNsp);
     void initialize();
     return () => {
       void unlisten.then((stop) => stop());
@@ -197,6 +207,7 @@
       void unlistenDriveStatus.then((stop) => stop());
       window.removeEventListener("netsanctum-download-request", handleDownloadRequest);
       window.removeEventListener("netsanctum-open-shortcut", handleShortcut);
+      window.removeEventListener("netsanctum-incoming-nsp", handleIncomingNsp);
     };
   });
 
@@ -405,11 +416,41 @@
     }
   }
 
+  function importNotice(result: ImportNspResult): string {
+    return result.status === "already_present"
+      ? `«${packageTitle(result.package)}» уже есть в библиотеке.`
+      : `Добавлено: «${packageTitle(result.package)}».`;
+  }
+
+  // Android hands an "open with" .nsp to the native side, which keeps a private
+  // copy until the shell takes it: import it, then open it like any package.
+  async function openIncomingPackage() {
+    try {
+      const result = await takeIncomingNsp();
+      if (!result) return;
+      error = "";
+      packages = await listNspPackages();
+      libraryNotice = importNotice(result);
+      await openPackage(result.package);
+    } catch (cause) {
+      error = describeError(cause);
+    }
+  }
+
   async function importPackage() {
     error = "";
     libraryNotice = "";
     transferBusy = "import";
     try {
+      if (mobile) {
+        // content:// URIs from the dialog plugin are not paths Rust can open;
+        // the native side picks and copies the file instead.
+        const result = await importNspFromDevice();
+        if (!result) return;
+        packages = await listNspPackages();
+        libraryNotice = importNotice(result);
+        return;
+      }
       const picked = await pickFile({
         multiple: false,
         directory: false,
@@ -419,10 +460,7 @@
       if (typeof picked !== "string") return;
       const result = await importNsp(picked);
       packages = await listNspPackages();
-      libraryNotice =
-        result.status === "already_present"
-          ? `«${packageTitle(result.package)}» уже есть в библиотеке.`
-          : `Добавлено: «${packageTitle(result.package)}».`;
+      libraryNotice = importNotice(result);
     } catch (cause) {
       error = describeError(cause);
     } finally {
@@ -440,6 +478,11 @@
     libraryNotice = "";
     transferBusy = `${seal ? "seal" : "copy"}:${item.container_id}`;
     try {
+      if (mobile) {
+        const location = await exportNspToDevice(item.container_id, exportFileName(item), seal);
+        if (location) libraryNotice = `Экспортировано: ${location}`;
+        return;
+      }
       const destination = await pickSavePath({
         title: seal ? "Экспортировать запечатанную копию" : "Экспортировать пакет",
         defaultPath: exportFileName(item),
@@ -868,11 +911,9 @@
             <h2>Офлайн-пакеты</h2>
           </div>
           <div class="library-heading-actions">
-            {#if !mobile}
-              <button type="button" on:click={importPackage} disabled={transferBusy !== ""}>
-                {transferBusy === "import" ? "ИМПОРТ…" : "ИМПОРТ .NSP"}
-              </button>
-            {/if}
+            <button type="button" on:click={importPackage} disabled={transferBusy !== ""}>
+              {transferBusy === "import" ? "ИМПОРТ…" : "ИМПОРТ .NSP"}
+            </button>
             <button type="button" on:click={() => (libraryManagerOpen = true)} disabled={packages.length === 0}>
               УПРАВЛЕНИЕ
             </button>
@@ -1103,20 +1144,23 @@
               <small>{formatSize(item.file_size)} · {item.is_sealed ? "sealed" : "open"} · {formatSavedAt(String(item.added_at))}</small>
             </div>
             <div class="library-manager-actions">
-              {#if !mobile}
-                <button type="button" disabled={transferBusy !== ""} on:click={() => exportPackage(item, false)}>
-                  {transferBusy === `copy:${item.container_id}` ? "ЭКСПОРТ…" : "ЭКСПОРТ"}
+              <button
+                type="button"
+                title={mobile ? "Сохранить в Загрузки/NetSanctum" : undefined}
+                disabled={transferBusy !== ""}
+                on:click={() => exportPackage(item, false)}
+              >
+                {transferBusy === `copy:${item.container_id}` ? "ЭКСПОРТ…" : "ЭКСПОРТ"}
+              </button>
+              {#if !item.is_sealed}
+                <button
+                  type="button"
+                  title="Копия, защищённая новой парольной фразой"
+                  disabled={transferBusy !== ""}
+                  on:click={() => exportPackage(item, true)}
+                >
+                  {transferBusy === `seal:${item.container_id}` ? "ЭКСПОРТ…" : "ЭКСПОРТ С ПАРОЛЕМ"}
                 </button>
-                {#if !item.is_sealed}
-                  <button
-                    type="button"
-                    title="Копия, защищённая новой парольной фразой"
-                    disabled={transferBusy !== ""}
-                    on:click={() => exportPackage(item, true)}
-                  >
-                    {transferBusy === `seal:${item.container_id}` ? "ЭКСПОРТ…" : "ЭКСПОРТ С ПАРОЛЕМ"}
-                  </button>
-                {/if}
               {/if}
               <button type="button" disabled={deletingPackage === item.container_id} on:click={() => removePackage(item)}>
                 {deletingPackage === item.container_id ? "УДАЛЕНИЕ…" : "УДАЛИТЬ"}

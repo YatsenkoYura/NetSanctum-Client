@@ -1475,8 +1475,11 @@ pub async fn import_nsp(
     state: State<'_, AppState>,
     source_path: String,
 ) -> AppResult<ImportNspResult> {
+    import_from_path(&state, PathBuf::from(source_path)).await
+}
+
+async fn import_from_path(state: &AppState, source: PathBuf) -> AppResult<ImportNspResult> {
     let data_dir = state.data_dir().to_owned();
-    let source = PathBuf::from(source_path);
     let outcome = tokio::task::spawn_blocking(move || import_nsp_file(&data_dir, &source))
         .await
         .map_err(|error| AppError::Internal(error.to_string()))?;
@@ -1531,6 +1534,23 @@ pub async fn export_nsp_package(
     destination_path: String,
     seal: bool,
 ) -> AppResult<bool> {
+    export_package_to(
+        &app,
+        &state,
+        container_id,
+        PathBuf::from(destination_path),
+        seal,
+    )
+    .await
+}
+
+async fn export_package_to(
+    app: &AppHandle,
+    state: &AppState,
+    container_id: String,
+    destination: PathBuf,
+    seal: bool,
+) -> AppResult<bool> {
     let record = nsp_store::find_package(state.data_dir(), &container_id)?
         .ok_or_else(|| AppError::InvalidPackage("package not found".into()))?;
     let passphrase = if seal && !record.is_sealed {
@@ -1540,7 +1560,7 @@ pub async fn export_nsp_package(
         );
         let answer = app
             .state::<crate::passphrase_prompt::PassphrasePrompter>()
-            .ask(&app, spec)
+            .ask(app, spec)
             .await;
         match answer {
             Some(passphrase) => Some(passphrase),
@@ -1550,7 +1570,6 @@ pub async fn export_nsp_package(
         None
     };
     let data_dir = state.data_dir().to_owned();
-    let destination = PathBuf::from(destination_path);
     tokio::task::spawn_blocking(move || {
         export_nsp_file(
             &data_dir,
@@ -1563,6 +1582,104 @@ pub async fn export_nsp_package(
     .map_err(|error| AppError::Internal(error.to_string()))??;
     Ok(true)
 }
+
+// ====== Device storage (Android) ======
+//
+// On Android the dialog plugin hands out content:// URIs, which are not paths
+// Rust can open. These commands go through the native side instead: an
+// incoming document is copied into the app cache before it is imported, and an
+// export is written into app storage and then published to Download/NetSanctum.
+
+/// Remove the private copy of an incoming document and its one-off directory.
+#[cfg(target_os = "android")]
+fn discard_device_copy(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+/// Pick an `.nsp` with the system picker and import it. `None` means the
+/// picker was dismissed.
+#[tauri::command]
+pub async fn import_nsp_from_device(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<Option<ImportNspResult>> {
+    #[cfg(target_os = "android")]
+    {
+        let Some(copy) = crate::mobile_node::pick_nsp_file(&app).await? else {
+            return Ok(None);
+        };
+        let outcome = import_from_path(&state, copy.clone()).await;
+        discard_device_copy(&copy);
+        outcome.map(Some)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, state);
+        Err(AppError::Internal("device picker is Android-only".into()))
+    }
+}
+
+/// Import the `.nsp` another app asked us to open, if there is one waiting.
+#[tauri::command]
+pub async fn take_incoming_nsp(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<Option<ImportNspResult>> {
+    #[cfg(target_os = "android")]
+    {
+        let Some(copy) = crate::mobile_node::take_incoming_nsp(&app)? else {
+            return Ok(None);
+        };
+        let outcome = import_from_path(&state, copy.clone()).await;
+        discard_device_copy(&copy);
+        outcome.map(Some)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, state);
+        Ok(None)
+    }
+}
+
+/// Export a package to the device's shared storage (Download/NetSanctum on
+/// Android 10+). Returns where it went, or `None` when the user cancelled the
+/// passphrase dialog or the save picker.
+#[tauri::command]
+pub async fn export_nsp_to_device(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    container_id: String,
+    file_name: String,
+    seal: bool,
+) -> AppResult<Option<String>> {
+    #[cfg(target_os = "android")]
+    {
+        let staging_root = state.data_dir().join(EXPORT_STAGING_DIR);
+        std::fs::create_dir_all(&staging_root)
+            .map_err(|error| storage_error("create export staging", &staging_root, error))?;
+        // Dropped (and deleted) on every path out of this function.
+        let staging = tempfile::Builder::new()
+            .prefix("export-")
+            .tempdir_in(&staging_root)
+            .map_err(|error| storage_error("create export staging", &staging_root, error))?;
+        let staged = staging.path().join("package.nsp");
+        if !export_package_to(&app, &state, container_id, staged.clone(), seal).await? {
+            return Ok(None);
+        }
+        crate::mobile_node::save_nsp_to_device(&app, &staged, &file_name).await
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, state, container_id, file_name, seal);
+        Err(AppError::Internal("device export is Android-only".into()))
+    }
+}
+
+/// Where Android exports are written before they are published; emptied at start.
+pub(crate) const EXPORT_STAGING_DIR: &str = "export-staging";
 
 #[tauri::command]
 pub async fn rekey_nsp(

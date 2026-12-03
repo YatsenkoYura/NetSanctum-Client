@@ -219,3 +219,67 @@ pub fn clear_vault_password<R: Runtime>(app: &AppHandle<R>) {
         let _ = plugin.0.run_mobile_plugin::<()>("clearVaultKey", ());
     }
 }
+
+#[derive(Deserialize)]
+struct DeviceFile {
+    path: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveNspPayload<'a> {
+    path: &'a str,
+    file_name: &'a str,
+}
+
+#[derive(Deserialize)]
+struct SavedLocation {
+    location: String,
+}
+
+/// Show the system file picker and return a private copy of the chosen file,
+/// or `None` when the user dismissed the picker.
+pub async fn pick_nsp_file<R: Runtime>(
+    app: &AppHandle<R>,
+) -> AppResult<Option<std::path::PathBuf>> {
+    let picked: Option<DeviceFile> = app
+        .state::<MobileNodePlugin<R>>()
+        .0
+        .run_mobile_plugin_async("pickNspFile", ())
+        .await
+        .map_err(|error| AppError::Storage(error.to_string()))?;
+    Ok(picked.map(|file| std::path::PathBuf::from(file.path)))
+}
+
+/// The private copy of an `.nsp` another app asked us to open, handed out once.
+pub fn take_incoming_nsp<R: Runtime>(app: &AppHandle<R>) -> AppResult<Option<std::path::PathBuf>> {
+    let taken: Option<DeviceFile> = app
+        .state::<MobileNodePlugin<R>>()
+        .0
+        .run_mobile_plugin("takeIncomingNsp", ())
+        .map_err(|error| AppError::Internal(error.to_string()))?;
+    Ok(taken.map(|file| std::path::PathBuf::from(file.path)))
+}
+
+/// Publish a file from app storage to Download/NetSanctum (or, on Android 9
+/// and older, wherever the user saves it). `None` means the user cancelled.
+pub async fn save_nsp_to_device<R: Runtime>(
+    app: &AppHandle<R>,
+    path: &std::path::Path,
+    file_name: &str,
+) -> AppResult<Option<String>> {
+    let path = path.to_string_lossy();
+    let saved: Option<SavedLocation> = app
+        .state::<MobileNodePlugin<R>>()
+        .0
+        .run_mobile_plugin_async(
+            "saveNspToDevice",
+            SaveNspPayload {
+                path: &path,
+                file_name,
+            },
+        )
+        .await
+        .map_err(|error| AppError::Storage(error.to_string()))?;
+    Ok(saved.map(|saved| saved.location))
+}
