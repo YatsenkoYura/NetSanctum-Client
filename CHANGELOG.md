@@ -4,6 +4,8 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-04
+
 ### Added
 
 - Android: import `.nsp` packages through the system file picker, open `.nsp`
