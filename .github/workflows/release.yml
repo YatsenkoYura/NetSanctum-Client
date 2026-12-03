@@ -72,13 +72,11 @@ jobs:
           - name: Windows x86_64
             runner: windows-2025
             args: --bundles nsis,msi
-          # No macOS builds for now: ort-sys ships no prebuilt onnxruntime for
-          # x86_64-apple-darwin (so Intel could never link since the wake engine
-          # made ort a dependency), and Apple Silicon - though buildable - has
-          # no runtime testing behind it. Voice and wake stay unshipped on Mac
-          # until someone actually uses the platform. Local builds from source
-          # are unaffected; the tauri-action darwin target switch below is kept
-          # so a return only needs this matrix entry back.
+          # No macOS builds for now: nothing tests the app on Mac. They were
+          # dropped while the wake-word engine pulled in onnxruntime (ort-sys
+          # has no x86_64-apple-darwin binary); that engine is gone now (branch
+          # archive/miku-voice), so a return only needs this matrix entry back -
+          # the tauri-action darwin target switch below is kept for it.
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:

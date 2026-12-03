@@ -222,7 +222,7 @@ fn expire_session(app: &AppHandle) {
     let _ = app.emit_to("main", "node-session-expired", connection);
 }
 
-/// Let the node's pages use the microphone — voice notes in Vault, voice MIKU —
+/// Let the node's pages use the microphone — voice notes in Vault —
 /// and nothing else. Only the node's own origin ever loads in this webview
 /// (`on_navigation` refuses the rest), and only an audio-only request is let
 /// through: a page asking for the camera, or for both, is refused.

@@ -755,7 +755,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         ): Boolean = showNodeFileChooser(filePathCallback, fileChooserParams)
 
         override fun onPermissionRequest(request: PermissionRequest) {
-          // The microphone (voice MIKU, Vault voice notes) and nothing else.
+          // The microphone (Vault voice notes) and nothing else.
           val audioOnly = request.resources.isNotEmpty() &&
             request.resources.all { it == PermissionRequest.RESOURCE_AUDIO_CAPTURE }
           if (!audioOnly) {

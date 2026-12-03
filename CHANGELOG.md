@@ -4,6 +4,18 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+### Added
+
+- Android: import `.nsp` packages through the system file picker, open `.nsp`
+  files shared from other apps, export packages to `Downloads/NetSanctum`, and
+  upload files from node pages.
+
+### Removed
+
+- The voice capture and openWakeWord (ONNX) wake-word engine, with the `ort`
+  dependency. MIKU is frozen; the code is kept on branch `archive/miku-voice`.
+  Node pages can still use the microphone for Vault voice notes.
+
 ## [2.1.0] - 2026-10-05
 
 ### Added
