@@ -72,11 +72,12 @@ jobs:
           - name: Windows x86_64
             runner: windows-2025
             args: --bundles nsis,msi
-          # No macOS builds for now: nothing tests the app on Mac. They were
-          # dropped while the wake-word engine pulled in onnxruntime (ort-sys
-          # has no x86_64-apple-darwin binary); that engine is gone now (branch
-          # archive/miku-voice), so a return only needs this matrix entry back -
-          # the tauri-action darwin target switch below is kept for it.
+          - name: macOS Apple Silicon
+            runner: macos-15
+            args: --target aarch64-apple-darwin --bundles dmg
+          - name: macOS Intel
+            runner: macos-15
+            args: --target x86_64-apple-darwin --bundles dmg
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:

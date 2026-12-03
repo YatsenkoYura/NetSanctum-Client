@@ -16,6 +16,12 @@ All notable changes will be documented here. The project follows Semantic Versio
   dependency. MIKU is frozen; the code is kept on branch `archive/miku-voice`.
   Node pages can still use the microphone for Vault voice notes.
 
+### Changed
+
+- macOS builds are back in CI and in releases (Apple Silicon and Intel
+  `.dmg`): they were dropped only because the wake-word engine's onnxruntime
+  had no Intel macOS binary.
+
 ## [2.1.0] - 2026-10-05
 
 ### Added
