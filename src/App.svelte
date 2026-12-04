@@ -3,6 +3,7 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { open as pickFile, save as pickSavePath } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
+  import LanExchange from "./LanExchange.svelte";
   import PassphrasePrompt from "./PassphrasePrompt.svelte";
   import {
     bootstrap,
@@ -82,6 +83,7 @@
   let diagnostics: string[] = [];
   let diagnosticsOpen = false;
   let libraryManagerOpen = false;
+  let lanOpen = false;
   let deletingPackage = "";
   let downloadStatus: { status: string; progress: number; message: string } | null = null;
   let shortcutTarget: ModuleShortcutTarget | null = null;
@@ -914,6 +916,9 @@
             <button type="button" on:click={importPackage} disabled={transferBusy !== ""}>
               {transferBusy === "import" ? "ИМПОРТ…" : "ИМПОРТ .NSP"}
             </button>
+            <button type="button" on:click={() => (lanOpen = true)}>
+              ОБМЕН ПО СЕТИ
+            </button>
             <button type="button" on:click={() => (libraryManagerOpen = true)} disabled={packages.length === 0}>
               УПРАВЛЕНИЕ
             </button>
@@ -1107,6 +1112,17 @@
       <footer><button type="button" class="quiet" on:click={() => changeDriveFolder(mirrorMount!)}>Сменить папку</button><button type="button" class="quiet" on:click={() => (mirrorMount=null)}>Отмена</button><button type="button" class="primary" disabled={driveBusy===mirrorKey || !mirrorDirection || previewWork(selectedPreview)===0} on:click={() => syncDrive(mirrorMount!,mirrorDirection!)}>{driveBusy===mirrorKey ? "Копирование…" : "Подтвердить точную копию"}</button></footer>
     </dialog>
   </div>
+{/if}
+
+{#if lanOpen}
+  <LanExchange
+    {packages}
+    title={packageTitle}
+    size={formatSize}
+    describe={describeError}
+    onClose={() => (lanOpen = false)}
+    onReceived={async () => (packages = await listNspPackages())}
+  />
 {/if}
 
 {#if libraryManagerOpen}

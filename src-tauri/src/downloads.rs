@@ -1284,6 +1284,31 @@ fn export_sealed(source: &Path, destination: &Path, passphrase: &str) -> AppResu
     Ok(())
 }
 
+/// The title of the package that importing `source` would push out: another
+/// container with the same node and package identity.
+pub(crate) fn package_it_would_replace(
+    data_dir: &Path,
+    source: &Path,
+) -> AppResult<Option<String>> {
+    let inspect = NspReader::open(source).map_err(nsp_open_error)?.inspect();
+    if inspect.sealed {
+        return Ok(None);
+    }
+    let metadata = nsp_store::read_package_metadata(source);
+    let (Some(origin), Some(package_id)) = (metadata.node_origin, metadata.package_id) else {
+        return Ok(None);
+    };
+    Ok(nsp_store::list_packages(data_dir)?
+        .into_iter()
+        .find(|record| {
+            !record.is_sealed
+                && record.container_id != inspect.container_id
+                && record.node_origin.as_deref() == Some(origin.as_str())
+                && record.package_id.as_deref() == Some(package_id.as_str())
+        })
+        .map(|record| record.package_title.unwrap_or(package_id)))
+}
+
 /// Rekey a sealed container in place. The caller runs this on a blocking
 /// worker, then drops any gateway session holding the old DEK.
 pub(crate) fn rekey_nsp_file(

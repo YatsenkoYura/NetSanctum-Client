@@ -250,3 +250,32 @@ export const planDriveSync = (nodeOrigin:string,workspaceId:number):Promise<Driv
 
 export function executeDriveSync(nodeOrigin:string,workspaceId:number,resolutions:Record<string,"KeepLocal"|"KeepRemote"|"KeepBoth">):Promise<{pushed:number;pulled:number;deleted:number;head_revision:number}> { return invoke("execute_drive_sync",{nodeOrigin,workspaceId,resolutions}); }
 export const mirrorDriveWorkspace = (nodeOrigin:string,workspaceId:number,direction:DriveMirrorDirection,expectedSnapshot:string):Promise<DriveMirrorSummary> => invoke("mirror_drive_workspace",{nodeOrigin,workspaceId,direction,expectedSnapshot});
+
+export interface LanPeer { id: string; name: string; address: string; port: number }
+export interface LanSession {
+  peer_name: string;
+  code: string;
+  confirmed: boolean;
+  paired: boolean;
+  incoming_offer: { title: string; size: number; sealed: boolean } | null;
+  waiting_title: string | null;
+  transfer: { title: string; incoming: boolean; done: number; total: number } | null;
+  notice: string | null;
+}
+export interface LanStatus {
+  enabled: boolean;
+  device_name: string;
+  address: string | null;
+  discovery: boolean;
+  peers: LanPeer[];
+  session: LanSession | null;
+  notice: string | null;
+}
+export const lanStart = (): Promise<LanStatus> => invoke("lan_start");
+export const lanStop = (): Promise<void> => invoke("lan_stop");
+export const lanStatus = (): Promise<LanStatus> => invoke("lan_status");
+export const lanConnect = (address: string): Promise<void> => invoke("lan_connect", { address });
+export const lanConfirm = (): Promise<void> => invoke("lan_confirm");
+export const lanSend = (containerId: string): Promise<void> => invoke("lan_send", { containerId });
+export const lanAnswer = (accept: boolean): Promise<void> => invoke("lan_answer", { accept });
+export const lanDisconnect = (): Promise<void> => invoke("lan_disconnect");

@@ -4,6 +4,13 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+### Added
+
+- Exchange of saved offline packages between devices on the same local network:
+  devices find each other while the exchange window is open, confirm the same
+  six-digit code on both screens, and each package is sent only after the
+  receiver accepts it.
+
 ## [3.2.0] - 2026-12-04
 
 ### Added

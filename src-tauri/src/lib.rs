@@ -7,6 +7,7 @@ mod downloads;
 mod drive_mirror;
 mod drive_sync;
 mod error;
+mod lan;
 mod library;
 #[cfg(target_os = "android")]
 mod mobile_node;
@@ -485,6 +486,7 @@ pub fn run() {
             let state = AppState::new(&data_dir).map_err(|error| error.to_string())?;
             app.manage(state);
             app.manage(passphrase_prompt::PassphrasePrompter::default());
+            app.manage(lan::LanService::default());
             #[cfg(not(mobile))]
             {
                 let tray_available = window_chrome::install_tray(app).is_ok();
@@ -553,6 +555,14 @@ pub fn run() {
             is_mobile,
             create_module_shortcut,
             take_mobile_shortcut,
+            lan::lan_start,
+            lan::lan_stop,
+            lan::lan_status,
+            lan::lan_connect,
+            lan::lan_confirm,
+            lan::lan_send,
+            lan::lan_answer,
+            lan::lan_disconnect,
             show_home,
             navigate_back,
             hide_to_tray,

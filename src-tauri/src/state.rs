@@ -104,6 +104,7 @@ impl AppState {
         // Downloads are staged separately from completed objects and are never valid after restart.
         let _ = std::fs::remove_dir_all(data_dir.join("downloads"));
         let _ = std::fs::remove_dir_all(data_dir.join(crate::downloads::EXPORT_STAGING_DIR));
+        let _ = std::fs::remove_dir_all(data_dir.join(crate::lan::STAGING_DIR));
         let config_store = ConfigStore::new(data_dir);
         let config = config_store.load()?;
         let credentials = CredentialStore::new(data_dir);

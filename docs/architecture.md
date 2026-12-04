@@ -152,6 +152,30 @@ publish over a newer refresh or a later delete. Exact duplicate manifest URLs re
 - The local HTTP gateway binds to a random loopback port and requires an unguessable per-process capability token.
 - Range requests stream bounded file regions without loading media into memory.
 
+## Local network exchange
+
+`src-tauri/src/lan/` moves `.nsp` containers between two clients without a node.
+
+- Nothing listens until the exchange window is open; closing it stops the TCP
+  listener, the discovery socket and any session.
+- Discovery is a UDP broadcast on port 47873 carrying a random id, the device
+  name and the TCP port. Whoever hears it answers by unicast. Only private,
+  link-local and loopback addresses are accepted, for discovery and for
+  connections; an address can also be typed in by hand.
+- The link is `Noise_XX_25519_ChaChaPoly_BLAKE2s` with fresh keys each time. Both
+  screens show six digits derived from the handshake transcript and two random
+  values exchanged commit-then-reveal, so a device in the middle gets one blind
+  guess in a million. Nothing about a peer is remembered.
+- One session and one transfer at a time. A sender offers a single package; the
+  receiver accepts or declines it. Sealed packages are sent as they are, still
+  sealed, and offered without their title.
+- A received file is hashed, validated as a container and imported through the
+  same path as a manual import. It never replaces a different package with the
+  same identity.
+
+An unsealed package from another device runs in the offline gateway like any
+imported file: accept packages only from devices you trust.
+
 ## Current limitations
 
 - Releases are not yet code-signed or notarized.
