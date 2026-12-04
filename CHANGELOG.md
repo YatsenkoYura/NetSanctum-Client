@@ -4,6 +4,11 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+### Fixed
+
+- Android: tapping the media or download notification returns to the open page
+  instead of closing it and showing the node connection screen.
+
 ## [3.3.0] - 2026-12-04
 
 ### Added

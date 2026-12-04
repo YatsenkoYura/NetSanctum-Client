@@ -219,7 +219,9 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       activity.runOnUiThread { closeActiveNodeView?.invoke() }
       return
     }
-    captureShortcut(intent)
+    // A tap on the media or download notification arrives here as a plain
+    // launcher intent: bringing the activity forward is all it should do.
+    if (!captureShortcut(intent)) return
     activity.runOnUiThread {
       closeActiveNodeView?.invoke()
       dispatchPendingShortcut()
@@ -1552,10 +1554,10 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       it.isLetterOrDigit() || it == '_' || it == '-' || it == '.'
     }
 
-  private fun captureShortcut(intent: Intent) {
-    if (intent.action != ACTION_OPEN_SMART_MODULE && intent.action != LEGACY_ACTION_OPEN_OFFLINE_MODULE) return
-    val nodeOrigin = intent.getStringExtra(EXTRA_NODE_ORIGIN) ?: return
-    val moduleId = intent.getStringExtra(EXTRA_MODULE_ID) ?: return
+  private fun captureShortcut(intent: Intent): Boolean {
+    if (intent.action != ACTION_OPEN_SMART_MODULE && intent.action != LEGACY_ACTION_OPEN_OFFLINE_MODULE) return false
+    val nodeOrigin = intent.getStringExtra(EXTRA_NODE_ORIGIN) ?: return false
+    val moduleId = intent.getStringExtra(EXTRA_MODULE_ID) ?: return false
     val moduleTitle = intent.getStringExtra(EXTRA_MODULE_TITLE) ?: moduleId
     val modulePath = intent.getStringExtra(EXTRA_MODULE_PATH) ?: ""
     val nodeUri = Uri.parse(nodeOrigin)
@@ -1564,12 +1566,13 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       nodeUri.host.isNullOrEmpty() ||
       (moduleId.isNotEmpty() && !validId(moduleId)) ||
       (modulePath.isNotEmpty() && !validRelativeUrl(modulePath))
-    ) return
+    ) return false
     pendingShortcutNode = nodeOrigin
     pendingShortcutModule = moduleId
     pendingShortcutTitle = moduleTitle
     pendingShortcutPath = modulePath
     intent.action = null
+    return true
   }
 
   private fun dispatchPendingShortcut() {
