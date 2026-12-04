@@ -4,6 +4,8 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-04
+
 ### Added
 
 - Exchange of saved offline packages between devices on the same local network:
