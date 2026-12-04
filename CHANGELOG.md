@@ -4,6 +4,8 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+## [3.3.1] - 2026-12-04
+
 ### Fixed
 
 - Android: tapping the media or download notification returns to the open page
