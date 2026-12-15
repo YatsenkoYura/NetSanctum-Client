@@ -4,6 +4,20 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-12-16
+
+### Added
+
+- The client window now wears the theme of the last node it connected to, and
+  follows it when the theme is changed on the node.
+- Saved packages can be renamed and sorted into groups. Groups can be renamed,
+  and a package moves between groups from the library manager.
+
+### Fixed
+
+- Android: saving a package keeps going when the app is in the background or
+  the screen is off. A cancelled save no longer leaves its notification behind.
+
 ## [3.3.1] - 2026-12-04
 
 ### Fixed
