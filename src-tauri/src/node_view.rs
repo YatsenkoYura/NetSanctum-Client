@@ -57,6 +57,24 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
               window.__NETSANCTUM_DESKTOP__.requestDownload(manifestUrl);
               alert("Package sync requested.");
             }};
+            {{
+              // Tell the shell which theme this node wears, so the window around
+              // the page can match it. Colours only; the shell checks them again.
+              const root = document.documentElement;
+              const id = root.getAttribute("data-theme");
+              if (id) {{
+                const bridge = new URL("https://desktop.invalid/theme");
+                bridge.searchParams.set("theme", id);
+                const computed = getComputedStyle(root);
+                const steps = [50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 950];
+                const names = ["black", "white", ...steps.map((n) => "zinc-" + n), ...steps.map((n) => "teal-" + n)];
+                for (const name of names) {{
+                  const value = computed.getPropertyValue("--ns-" + name).trim();
+                  if (value) bridge.searchParams.set("--ns-" + name, value);
+                }}
+                location.href = bridge.href;
+              }}
+            }}
             const serverNav = document.querySelector("body > nav");
             {{
               const selects = serverNav ? [...serverNav.querySelectorAll("select")] : [];
@@ -69,14 +87,14 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
               if (serverNav) serverNav.style.display = "none";
               const style = document.createElement("style");
               style.textContent = `
-                #netsanctum-desktop-chrome {{ height:40px;display:flex;align-items:stretch;position:sticky;top:0;z-index:2147483647;border-bottom:1px solid #1f3431;background:#050807;color:#74827f;font:700 9px/1 ui-monospace,monospace;letter-spacing:.09em;user-select:none }}
-                #netsanctum-desktop-chrome button {{ min-width:40px;padding:0 11px;border:0;border-right:1px solid #162825;background:transparent;color:#778582;font:inherit;text-transform:uppercase;white-space:nowrap;cursor:pointer;box-shadow:none }}
-                #netsanctum-desktop-chrome button:hover,#netsanctum-desktop-chrome button.active {{ color:#2dd4bf;background:#0d1c19 }}
-                #netsanctum-desktop-chrome .nsd-brand {{ display:flex;align-items:center;padding:0 14px;border-right:1px solid #162825;color:#2dd4bf;letter-spacing:.14em }}
+                #netsanctum-desktop-chrome {{ height:40px;display:flex;align-items:stretch;position:sticky;top:0;z-index:2147483647;border-bottom:1px solid rgb(var(--ns-zinc-800, 31 52 49));background:rgb(var(--ns-zinc-950, 5 8 7));color:rgb(var(--ns-zinc-500, 116 130 127));font:700 9px/1 ui-monospace,monospace;letter-spacing:.09em;user-select:none }}
+                #netsanctum-desktop-chrome button {{ min-width:40px;padding:0 11px;border:0;border-right:1px solid rgb(var(--ns-zinc-800, 22 40 37));background:transparent;color:rgb(var(--ns-zinc-500, 119 133 130));font:inherit;text-transform:uppercase;white-space:nowrap;cursor:pointer;box-shadow:none }}
+                #netsanctum-desktop-chrome button:hover,#netsanctum-desktop-chrome button.active {{ color:rgb(var(--ns-teal-400, 45 212 191));background:rgb(var(--ns-zinc-900, 13 28 25)) }}
+                #netsanctum-desktop-chrome .nsd-brand {{ display:flex;align-items:center;padding:0 14px;border-right:1px solid rgb(var(--ns-zinc-800, 22 40 37));color:rgb(var(--ns-teal-400, 45 212 191));letter-spacing:.14em }}
                 #netsanctum-desktop-chrome .nsd-modules {{ display:flex;min-width:0;overflow-x:auto;scrollbar-width:none }}
                 #netsanctum-desktop-chrome .nsd-drag {{ flex:1;min-width:24px }}
                 #netsanctum-desktop-chrome .nsd-controls {{ display:flex;margin-left:auto }}
-                #netsanctum-desktop-chrome .nsd-controls button {{ border-right:0;border-left:1px solid #162825 }}
+                #netsanctum-desktop-chrome .nsd-controls button {{ border-right:0;border-left:1px solid rgb(var(--ns-zinc-800, 22 40 37)) }}
                 #netsanctum-desktop-chrome .nsd-close:hover {{ color:#fb7185;background:#211011 }}
                 :fullscreen #netsanctum-desktop-chrome, :-webkit-full-screen #netsanctum-desktop-chrome, :fullscreen ~ #netsanctum-desktop-chrome {{ display:none !important }}
               `;
@@ -153,6 +171,14 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
                 {
                     crate::window_chrome::handle_chrome_action(&navigation_app, &action);
                 }
+                return false;
+            }
+            if url.path() == "/theme" {
+                let report = crate::theme::from_report(
+                    url.query_pairs().map(|(key, value)| (key.into_owned(), value.into_owned())),
+                );
+                let store = crate::theme::ThemeStore::new(navigation_app.state::<AppState>().data_dir());
+                crate::theme::handle_report(&navigation_app, &store, report);
                 return false;
             }
             if url.path() == "/drive-bind" {

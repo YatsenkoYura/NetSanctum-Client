@@ -25,6 +25,7 @@ mod offline_gateway;
 mod offline_view;
 mod passphrase_prompt;
 mod state;
+mod theme;
 #[cfg(not(mobile))]
 mod window_chrome;
 
@@ -32,6 +33,11 @@ use state::{AppState, BootstrapState, ConnectRequest, ConnectionState};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::error::AppResult;
+
+#[tauri::command]
+fn get_theme(state: State<'_, AppState>) -> theme::Theme {
+    theme::ThemeStore::new(state.data_dir()).load()
+}
 
 #[tauri::command]
 async fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<BootstrapState> {
@@ -517,6 +523,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            get_theme,
             diagnose_node,
             shortcut_online_available,
             download_package,

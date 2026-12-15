@@ -204,11 +204,11 @@
 </div>
 
 <style>
-  .lan-hint { margin-top: 8px; color: #68766d; font-size: 10px; overflow-wrap: anywhere; }
-  .lan-code { margin: 18px 0; font-size: 34px; letter-spacing: 0.12em; color: #2dd4bf; }
+  .lan-hint { margin-top: 8px; color: rgb(var(--ns-zinc-500, 104 118 109)); font-size: 10px; overflow-wrap: anywhere; }
+  .lan-code { margin: 18px 0; font-size: 34px; letter-spacing: 0.12em; color: rgb(var(--ns-teal-400, 45 212 191)); }
   .lan-buttons, .lan-address { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
-  .lan-address input { flex: 1; min-width: 180px; padding: 9px 12px; border: 1px solid #3d5748; color: inherit; background: #0a110d; }
-  article button { padding: 9px 12px; border: 1px solid #3d5748; color: #2dd4bf; background: #0a110d; font-size: 9px; letter-spacing: 0.1em; }
+  .lan-address input { flex: 1; min-width: 180px; padding: 9px 12px; border: 1px solid rgb(var(--ns-zinc-600, 61 87 72)); color: inherit; background: rgb(var(--ns-zinc-950, 10 17 13)); }
+  article button { padding: 9px 12px; border: 1px solid rgb(var(--ns-zinc-600, 61 87 72)); color: rgb(var(--ns-teal-400, 45 212 191)); background: rgb(var(--ns-zinc-950, 10 17 13)); font-size: 9px; letter-spacing: 0.1em; }
   article button:disabled { opacity: 0.5; }
-  progress { width: 100%; margin-top: 8px; accent-color: #2dd4bf; }
+  progress { width: 100%; margin-top: 8px; accent-color: rgb(var(--ns-teal-400, 45 212 191)); }
 </style>

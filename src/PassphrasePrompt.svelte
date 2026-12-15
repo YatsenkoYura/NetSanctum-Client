@@ -194,7 +194,7 @@
 
 <style>
   .pp-shell {
-    color: #e9eee8;
+    color: rgb(var(--ns-zinc-200, 233 238 232));
     font-family: "IBM Plex Mono", "Cascadia Code", "DejaVu Sans Mono", monospace;
   }
   .pp-window {
@@ -208,7 +208,7 @@
     display: grid;
     place-items: center;
     padding: 20px;
-    background: rgba(2, 5, 4, 0.9);
+    background: rgb(var(--ns-zinc-950, 2 5 4) / 0.9);
     backdrop-filter: blur(8px);
   }
   .pp-card {
@@ -217,14 +217,14 @@
     width: 100%;
     max-width: 460px;
     background:
-      radial-gradient(circle at 100% 0, rgba(45, 212, 191, 0.08), transparent 45%), #0c100d;
-    border: 1px solid #28332c;
+      radial-gradient(circle at 100% 0, rgb(var(--ns-teal-400, 45 212 191) / 0.08), transparent 45%), rgb(var(--ns-zinc-950, 12 16 13));
+    border: 1px solid rgb(var(--ns-zinc-800, 40 51 44));
   }
   .pp-window .pp-card {
     min-height: 100vh;
     max-width: none;
     border: 0;
-    border-top: 2px solid #2dd4bf;
+    border-top: 2px solid rgb(var(--ns-teal-400, 45 212 191));
   }
   .pp-head {
     display: flex;
@@ -234,7 +234,7 @@
     user-select: none;
   }
   .pp-eyebrow {
-    color: #2dd4bf;
+    color: rgb(var(--ns-teal-400, 45 212 191));
     font-size: 10px;
     letter-spacing: 0.18em;
   }
@@ -242,7 +242,7 @@
     width: 28px;
     height: 28px;
     border: 0;
-    color: #7f8b83;
+    color: rgb(var(--ns-zinc-500, 127 139 131));
     background: transparent;
     font-size: 20px;
     line-height: 1;
@@ -261,9 +261,9 @@
     width: 46px;
     height: 46px;
     margin-bottom: 14px;
-    color: #2dd4bf;
-    border: 1px solid #1f4d45;
-    background: rgba(45, 212, 191, 0.07);
+    color: rgb(var(--ns-teal-400, 45 212 191));
+    border: 1px solid rgb(var(--ns-zinc-700, 31 77 69));
+    background: rgb(var(--ns-teal-400, 45 212 191) / 0.07);
   }
   h1 {
     margin: 0 0 8px;
@@ -273,7 +273,7 @@
   }
   .pp-sub {
     margin: 0 0 16px;
-    color: #9aa89f;
+    color: rgb(var(--ns-zinc-400, 154 168 159));
     font-family: system-ui, sans-serif;
     font-size: 12.5px;
     line-height: 1.55;
@@ -295,19 +295,19 @@
   .pp-field > span {
     display: block;
     margin-bottom: 6px;
-    color: #829087;
+    color: rgb(var(--ns-zinc-400, 130 144 135));
     font-size: 9px;
     letter-spacing: 0.12em;
     text-transform: uppercase;
   }
   .pp-input {
     display: flex;
-    border: 1px solid #34443a;
-    background: #080c09;
+    border: 1px solid rgb(var(--ns-zinc-700, 52 68 58));
+    background: rgb(var(--ns-zinc-950, 8 12 9));
   }
   .pp-input:focus-within {
-    border-color: #2dd4bf;
-    box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.35);
+    border-color: rgb(var(--ns-teal-400, 45 212 191));
+    box-shadow: 0 0 0 1px rgb(var(--ns-teal-400, 45 212 191) / 0.35);
   }
   .pp-input input {
     flex: 1;
@@ -315,7 +315,7 @@
     padding: 11px 12px;
     border: 0;
     outline: none;
-    color: #e9eee8;
+    color: rgb(var(--ns-zinc-200, 233 238 232));
     background: transparent;
     font: inherit;
     font-size: 14px;
@@ -324,8 +324,8 @@
   .pp-eye {
     padding: 0 12px;
     border: 0;
-    border-left: 1px solid #28332c;
-    color: #829087;
+    border-left: 1px solid rgb(var(--ns-zinc-800, 40 51 44));
+    color: rgb(var(--ns-zinc-400, 130 144 135));
     background: transparent;
     font: inherit;
     font-size: 8px;
@@ -333,12 +333,12 @@
     cursor: pointer;
   }
   .pp-eye:hover {
-    color: #2dd4bf;
+    color: rgb(var(--ns-teal-400, 45 212 191));
   }
   .pp-hint {
     min-height: 16px;
     margin: 0 0 8px;
-    color: #829087;
+    color: rgb(var(--ns-zinc-400, 130 144 135));
     font-family: system-ui, sans-serif;
     font-size: 11.5px;
   }
@@ -353,8 +353,8 @@
   }
   .pp-btn {
     padding: 10px 18px;
-    border: 1px solid #34443a;
-    color: #9aa89f;
+    border: 1px solid rgb(var(--ns-zinc-700, 52 68 58));
+    color: rgb(var(--ns-zinc-400, 154 168 159));
     background: transparent;
     font: inherit;
     font-size: 10px;
@@ -362,18 +362,18 @@
     cursor: pointer;
   }
   .pp-btn:hover:not(:disabled) {
-    color: #e9eee8;
-    border-color: #4a6154;
+    color: rgb(var(--ns-zinc-200, 233 238 232));
+    border-color: rgb(var(--ns-zinc-600, 74 97 84));
   }
   .pp-primary {
-    border-color: #2dd4bf;
-    color: #06231f;
-    background: #2dd4bf;
+    border-color: rgb(var(--ns-teal-400, 45 212 191));
+    color: rgb(var(--ns-zinc-900, 6 35 31));
+    background: rgb(var(--ns-teal-400, 45 212 191));
     font-weight: 700;
   }
   .pp-primary:hover:not(:disabled) {
-    color: #06231f;
-    background: #5eead4;
+    color: rgb(var(--ns-zinc-900, 6 35 31));
+    background: rgb(var(--ns-teal-300, 94 234 212));
   }
   .pp-btn:disabled {
     opacity: 0.4;
