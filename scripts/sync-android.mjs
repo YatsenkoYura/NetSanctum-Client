@@ -48,6 +48,12 @@ if (!manifest.includes("android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK")) 
     '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />',
   );
 }
+if (!manifest.includes("android.permission.FOREGROUND_SERVICE_DATA_SYNC")) {
+  manifest = manifest.replace(
+    '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+    '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />',
+  );
+}
 if (!manifest.includes("android.permission.RECORD_AUDIO")) {
   manifest = manifest.replace(
     '<uses-permission android:name="android.permission.WAKE_LOCK" />',
@@ -58,6 +64,12 @@ if (!manifest.includes('android:name=".MediaPlaybackService"')) {
   manifest = manifest.replace(
     "        <provider",
     '        <receiver\n            android:name=".MediaActionReceiver"\n            android:exported="false" />\n\n        <service\n            android:name=".MediaPlaybackService"\n            android:exported="false"\n            android:foregroundServiceType="mediaPlayback" />\n\n        <provider',
+  );
+}
+if (!manifest.includes('android:name=".DownloadService"')) {
+  manifest = manifest.replace(
+    "        <provider",
+    '        <service\n            android:name=".DownloadService"\n            android:exported="false"\n            android:foregroundServiceType="dataSync" />\n\n        <provider',
   );
 }
 if (!manifest.includes("android:networkSecurityConfig")) {

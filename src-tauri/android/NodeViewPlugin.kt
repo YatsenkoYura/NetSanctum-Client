@@ -179,6 +179,8 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
   private var mediaPlaybackRate = 1f
   private var mediaWakeLock: PowerManager.WakeLock? = null
   private var mediaServiceStarted = false
+  @Volatile private var downloadServiceStarted = false
+  @Volatile private var downloadNotification: Notification? = null
   private val mediaHandler = Handler(Looper.getMainLooper())
   private val stopMediaService = Runnable {
     mediaServiceStarted = false
@@ -498,20 +500,11 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun notifyDownload(invoke: Invoke) {
     val args = invoke.parseArgs(DownloadNotificationArgs::class.java)
-    val manager = NotificationManagerCompat.from(activity)
-    if (
-      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-      ActivityCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) !=
-        PackageManager.PERMISSION_GRANTED
-    ) {
-      invoke.resolve()
-      return
-    }
-
-    val finished = args.status == "ready" || args.status == "failed"
+    val finished = args.status != "downloading"
     val title = when (args.status) {
       "ready" -> "Package сохранён"
       "failed" -> "Ошибка сохранения"
+      "cancelled" -> "Сохранение отменено"
       else -> "Сохранение package"
     }
     val notification = NotificationCompat.Builder(activity, DOWNLOAD_CHANNEL)
@@ -526,7 +519,47 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     } else {
       notification.setProgress(100, (args.progress.coerceIn(0.0, 1.0) * 100).toInt(), false)
     }
-    manager.notify(DOWNLOAD_NOTIFICATION_ID, notification.build())
+    val built = notification.build()
+
+    if (finished) {
+      // The save is over: let go of the service and its wake lock first, so
+      // the final notification replaces the ongoing one instead of being
+      // swallowed by the service shutting down.
+      downloadServiceStarted = false
+      downloadNotification = null
+      DownloadService.stopDownload()
+      activity.stopService(Intent(activity, DownloadService::class.java))
+      if (args.status == "cancelled") {
+        NotificationManagerCompat.from(activity).cancel(DOWNLOAD_NOTIFICATION_ID)
+        invoke.resolve()
+        return
+      }
+    } else {
+      // A save must outlive the screen turning off and the app leaving the
+      // foreground: a foreground service keeps the process alive and, with its
+      // wake lock, the network awake. It runs even when the notification
+      // permission is refused; the user just does not see the notification.
+      downloadNotification = built
+      if (!downloadServiceStarted) {
+        try {
+          ContextCompat.startForegroundService(activity, Intent(activity, DownloadService::class.java))
+          downloadServiceStarted = true
+        } catch (_: RuntimeException) {
+          // Refused when the app is already in the background; the save then
+          // goes on as a plain task, as before.
+        }
+      }
+    }
+
+    if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      ActivityCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) !=
+        PackageManager.PERMISSION_GRANTED
+    ) {
+      invoke.resolve()
+      return
+    }
+    NotificationManagerCompat.from(activity).notify(DOWNLOAD_NOTIFICATION_ID, built)
     invoke.resolve()
   }
 
@@ -2177,7 +2210,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
   companion object {
     @Volatile private var activePlugin: WeakReference<NodeViewPlugin>? = null
     private const val DOWNLOAD_CHANNEL = "netsanctum_downloads"
-    private const val DOWNLOAD_NOTIFICATION_ID = 4101
+    internal const val DOWNLOAD_NOTIFICATION_ID = 4101
     private const val NOTIFICATION_PERMISSION_REQUEST = 4102
     internal const val AUDIO_PERMISSION_REQUEST = 4103
     private const val MEDIA_CHANNEL = "netsanctum_media"
@@ -2208,6 +2241,13 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
 
     internal fun foregroundMediaNotification(): Notification? =
       activePlugin?.get()?.takeIf { it.mediaPlaying }?.buildMediaNotification()
+
+    internal fun foregroundDownloadNotification(): Notification? =
+      activePlugin?.get()?.downloadNotification
+
+    internal fun downloadServiceStopped() {
+      activePlugin?.get()?.downloadServiceStarted = false
+    }
 
     internal fun mediaServiceStopped() {
       activePlugin?.get()?.mediaServiceStarted = false
@@ -2301,6 +2341,73 @@ class MediaPlaybackService : Service() {
 
     internal fun stopPlayback() {
       activeService?.get()?.stopPlaybackService()
+    }
+  }
+}
+
+/**
+ * Keeps a package save alive while the app is in the background or the screen
+ * is off. Without it Android freezes the process and the transfer stalls until
+ * the app is opened again.
+ */
+class DownloadService : Service() {
+  private var wakeLock: PowerManager.WakeLock? = null
+
+  override fun onCreate() {
+    super.onCreate()
+    activeService = WeakReference(this)
+    wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Netsanctum:PackageDownload")
+      .apply {
+        setReferenceCounted(false)
+        // Bounded, so a save that never reports its end cannot hold the CPU forever.
+        acquire(2 * 60 * 60 * 1_000L)
+      }
+  }
+
+  override fun onBind(intent: Intent?): IBinder? = null
+
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    val notification = NodeViewPlugin.foregroundDownloadNotification()
+    if (notification == null) {
+      stopSelf()
+      return START_NOT_STICKY
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      startForeground(
+        NodeViewPlugin.DOWNLOAD_NOTIFICATION_ID,
+        notification,
+        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+      )
+    } else {
+      startForeground(NodeViewPlugin.DOWNLOAD_NOTIFICATION_ID, notification)
+    }
+    return START_NOT_STICKY
+  }
+
+  override fun onDestroy() {
+    wakeLock?.takeIf { it.isHeld }?.release()
+    wakeLock = null
+    if (activeService?.get() === this) activeService = null
+    NodeViewPlugin.downloadServiceStopped()
+    super.onDestroy()
+  }
+
+  private fun stopDownloadService() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      stopForeground(STOP_FOREGROUND_DETACH)
+    } else {
+      @Suppress("DEPRECATION")
+      stopForeground(false)
+    }
+    stopSelf()
+  }
+
+  companion object {
+    @Volatile private var activeService: WeakReference<DownloadService>? = null
+
+    internal fun stopDownload() {
+      activeService?.get()?.stopDownloadService()
     }
   }
 }
