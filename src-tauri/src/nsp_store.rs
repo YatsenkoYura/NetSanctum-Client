@@ -27,6 +27,8 @@ pub struct PackageRecord {
     pub module_title: Option<String>,
     pub root_url: Option<String>,
     pub runtime_sha256: Option<String>,
+    /// The user's own folder-like label; `None` is "no group".
+    pub group_name: Option<String>,
 }
 
 /// Metadata extracted from an unsealed NSP index. Sealed containers expose
@@ -62,6 +64,7 @@ pub struct PackageInsert {
     pub module_title: Option<String>,
     pub root_url: Option<String>,
     pub runtime_sha256: Option<String>,
+    pub group_name: Option<String>,
 }
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS nsp_packages (
@@ -84,7 +87,17 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS nsp_packages (
 
 fn ensure_schema(conn: &Connection) -> AppResult<()> {
     conn.execute_batch(SCHEMA)
-        .map_err(|error| AppError::Storage(error.to_string()))
+        .map_err(|error| AppError::Storage(error.to_string()))?;
+    // Libraries made before groups existed lack the column.
+    let has_group = conn
+        .prepare("SELECT 1 FROM pragma_table_info('nsp_packages') WHERE name = 'group_name'")
+        .and_then(|mut statement| statement.exists([]))
+        .map_err(|error| AppError::Storage(error.to_string()))?;
+    if !has_group {
+        conn.execute_batch("ALTER TABLE nsp_packages ADD COLUMN group_name TEXT")
+            .map_err(|error| AppError::Storage(error.to_string()))?;
+    }
+    Ok(())
 }
 
 fn open_library(data_dir: &Path) -> AppResult<Connection> {
@@ -239,12 +252,13 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<PackageRecord> {
         module_title: row.get(12)?,
         root_url: row.get(13)?,
         runtime_sha256: row.get(14)?,
+        group_name: row.get(15)?,
     })
 }
 
 const SELECT_COLUMNS: &str = "container_id, file_path, is_sealed, file_size, file_mtime_ms,
     added_at, display_alias, node_origin, package_id, package_revision, package_title,
-    module_id, module_title, root_url, runtime_sha256";
+    module_id, module_title, root_url, runtime_sha256, group_name";
 
 fn get_from(conn: &Connection, container_id: &str) -> AppResult<Option<PackageRecord>> {
     let mut statement = conn
@@ -292,8 +306,8 @@ fn insert_row(conn: &Connection, insert: &PackageInsert) -> AppResult<()> {
         "INSERT INTO nsp_packages
            (container_id, file_path, is_sealed, file_size, file_mtime_ms, added_at,
             display_alias, node_origin, package_id, package_revision, package_title,
-            module_id, module_title, root_url, runtime_sha256)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            module_id, module_title, root_url, runtime_sha256, group_name)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             insert.container_id,
             insert.file_path.to_string_lossy(),
@@ -310,6 +324,7 @@ fn insert_row(conn: &Connection, insert: &PackageInsert) -> AppResult<()> {
             insert.module_title,
             insert.root_url,
             insert.runtime_sha256,
+            insert.group_name,
         ],
     )
     .map(|_| ())
@@ -342,6 +357,11 @@ pub fn upsert_package(
     let mut old_paths = Vec::new();
     let mut preserve_added_at = None;
     let mut preserve_alias = None;
+    // A new revision of a package replaces its old row but stays where the user put it.
+    let preserve_group = [previous.as_ref(), identity.as_ref(), at_path.as_ref()]
+        .into_iter()
+        .flatten()
+        .find_map(|record| record.group_name.clone());
 
     for previous in [previous.as_ref(), identity.as_ref(), at_path.as_ref()]
         .into_iter()
@@ -371,6 +391,9 @@ pub fn upsert_package(
     stored.added_at = insert.added_at.or(preserve_added_at);
     if stored.display_alias.is_none() {
         stored.display_alias = preserve_alias;
+    }
+    if stored.group_name.is_none() {
+        stored.group_name = preserve_group;
     }
     insert_row(&transaction, &stored)?;
     let record = get_from(&transaction, &stored.container_id)?
@@ -450,6 +473,75 @@ pub fn rename_sealed_alias(data_dir: &Path, container_id: &str, alias: &str) -> 
 
 /// Atomically copy one file into the package tree. Sealed destinations are
 /// chmod 0600 on Unix before the rename publishes them.
+/// Name a package, whatever its kind. An empty name clears the alias, so the
+/// package goes back to the title it came with.
+pub fn rename_package(data_dir: &Path, container_id: &str, alias: &str) -> AppResult<()> {
+    let alias = alias.trim();
+    if alias.chars().count() > MAX_LABEL_CHARS || alias.chars().any(char::is_control) {
+        return Err(AppError::Storage("invalid package name".into()));
+    }
+    let conn = open_library(data_dir)?;
+    let rows = conn
+        .execute(
+            "UPDATE nsp_packages SET display_alias = ?2 WHERE container_id = ?1",
+            params![container_id, (!alias.is_empty()).then_some(alias)],
+        )
+        .map_err(|error| AppError::Storage(error.to_string()))?;
+    if rows == 0 {
+        Err(AppError::Storage("package not found".into()))
+    } else {
+        Ok(())
+    }
+}
+
+const MAX_LABEL_CHARS: usize = 64;
+
+/// A group is only a name, so it exists while some package carries it.
+fn clean_group(group: Option<&str>) -> AppResult<Option<String>> {
+    let Some(group) = group.map(str::trim).filter(|group| !group.is_empty()) else {
+        return Ok(None);
+    };
+    if group.chars().count() > MAX_LABEL_CHARS || group.chars().any(char::is_control) {
+        return Err(AppError::Storage("invalid group name".into()));
+    }
+    Ok(Some(group.to_owned()))
+}
+
+/// Move a package into a group; `None` or an empty name takes it out of any group.
+pub fn set_package_group(
+    data_dir: &Path,
+    container_id: &str,
+    group: Option<&str>,
+) -> AppResult<()> {
+    let group = clean_group(group)?;
+    let conn = open_library(data_dir)?;
+    let rows = conn
+        .execute(
+            "UPDATE nsp_packages SET group_name = ?2 WHERE container_id = ?1",
+            params![container_id, group],
+        )
+        .map_err(|error| AppError::Storage(error.to_string()))?;
+    if rows == 0 {
+        Err(AppError::Storage("package not found".into()))
+    } else {
+        Ok(())
+    }
+}
+
+/// Rename a group for every package in it. Renaming onto an existing group merges the two.
+pub fn rename_package_group(data_dir: &Path, from: &str, to: &str) -> AppResult<()> {
+    let Some(to) = clean_group(Some(to))? else {
+        return Err(AppError::Storage("invalid group name".into()));
+    };
+    let conn = open_library(data_dir)?;
+    conn.execute(
+        "UPDATE nsp_packages SET group_name = ?2 WHERE group_name = ?1",
+        params![from, to],
+    )
+    .map(|_| ())
+    .map_err(|error| AppError::Storage(error.to_string()))
+}
+
 pub(crate) fn copy_file_atomic(source: &Path, destination: &Path, sealed: bool) -> AppResult<()> {
     let parent = destination
         .parent()
@@ -563,6 +655,7 @@ pub fn register_nsp(
         module_title: metadata.module_title,
         root_url: metadata.root_url,
         runtime_sha256: metadata.runtime_sha256,
+        group_name: None,
     };
     let (record, old_paths) = upsert_package(data_dir, &insert)?;
     for old_path in old_paths {
@@ -619,8 +712,8 @@ fn scan_nsp_files(packages_dir: &Path) -> Vec<FoundNsp> {
     found
 }
 
-/// Rebuild the registry from `<data_dir>/packages/**/*.nsp`. Existing aliases
-/// and `added_at` survive when the same container id is found again; rows for
+/// Rebuild the registry from `<data_dir>/packages/**/*.nsp`. Existing aliases,
+/// groups and `added_at` survive when the same container id is found again; rows for
 /// files that disappeared are dropped.
 pub fn rescan_packages(data_dir: &Path) -> AppResult<usize> {
     let packages_dir = data_dir.join("packages");
@@ -678,6 +771,7 @@ pub fn rescan_packages(data_dir: &Path) -> AppResult<usize> {
             module_title: metadata.module_title,
             root_url: metadata.root_url,
             runtime_sha256: metadata.runtime_sha256,
+            group_name: previous.and_then(|record| record.group_name.clone()),
         };
         insert_row(&transaction, &insert)?;
     }
@@ -905,5 +999,58 @@ mod tests {
                 .file_path
                 .ends_with(&format!("{}.nsp", record.container_id))
         );
+    }
+
+    #[test]
+    fn packages_can_be_named_and_moved_between_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let record =
+            register_nsp(dir.path(), &fixture_path("unsealed_sample.nsp"), None, None).unwrap();
+        let id = record.container_id.as_str();
+
+        rename_package(dir.path(), id, "  My notes ").unwrap();
+        assert_eq!(
+            get_package(dir.path(), id)
+                .unwrap()
+                .display_alias
+                .as_deref(),
+            Some("My notes")
+        );
+        rename_package(dir.path(), id, "  ").unwrap();
+        assert_eq!(get_package(dir.path(), id).unwrap().display_alias, None);
+
+        set_package_group(dir.path(), id, Some("Work")).unwrap();
+        assert_eq!(
+            get_package(dir.path(), id).unwrap().group_name.as_deref(),
+            Some("Work")
+        );
+        rename_package_group(dir.path(), "Work", "Study").unwrap();
+        assert_eq!(
+            get_package(dir.path(), id).unwrap().group_name.as_deref(),
+            Some("Study")
+        );
+        set_package_group(dir.path(), id, Some("Study")).unwrap();
+        rescan_packages(dir.path()).unwrap();
+        assert_eq!(
+            get_package(dir.path(), id).unwrap().group_name.as_deref(),
+            Some("Study")
+        );
+        set_package_group(dir.path(), id, None).unwrap();
+        assert_eq!(get_package(dir.path(), id).unwrap().group_name, None);
+
+        assert!(set_package_group(dir.path(), id, Some("bad\nname")).is_err());
+        assert!(rename_package(dir.path(), "missing", "x").is_err());
+    }
+
+    #[test]
+    fn a_library_without_the_group_column_is_upgraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("library.sqlite3")).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        drop(conn);
+        // The first open adds the column to a table that already exists.
+        assert!(list_packages(dir.path()).unwrap().is_empty());
+        let conn = open_library(dir.path()).unwrap();
+        assert!(conn.prepare("SELECT group_name FROM nsp_packages").is_ok());
     }
 }

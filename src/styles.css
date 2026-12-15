@@ -1026,3 +1026,75 @@ input:disabled {
   justify-content: flex-end;
   gap: 8px;
 }
+
+.group-heading {
+  margin: 28px 0 0;
+  color: rgb(var(--ns-zinc-400, 161 170 163));
+  font-size: 10px;
+  letter-spacing: 0.12em;
+}
+
+.group-heading small {
+  margin-left: 6px;
+  color: rgb(var(--ns-zinc-600, 82 92 86));
+}
+
+.group-heading + .module-grid {
+  margin-top: 12px;
+}
+
+.group-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 0;
+}
+
+.group-bar > span,
+.group-bar form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+  border: 1px solid rgb(var(--ns-zinc-800, 42 57 48));
+  font-size: 10px;
+}
+
+.group-bar button,
+.package-edit button {
+  padding: 6px 9px;
+  border: 1px solid rgb(var(--ns-zinc-600, 61 87 72));
+  color: rgb(var(--ns-teal-400, 45 212 191));
+  background: rgb(var(--ns-zinc-950, 10 17 13));
+  font-size: 8px;
+  letter-spacing: 0.1em;
+}
+
+.group-bar input,
+.package-edit input {
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid rgb(var(--ns-zinc-600, 61 87 72));
+  color: inherit;
+  background: rgb(var(--ns-zinc-950, 10 17 13));
+  font: inherit;
+}
+
+.package-edit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px dotted rgb(var(--ns-zinc-800, 42 57 48));
+}
+
+.package-edit label {
+  display: grid;
+  flex: 1 1 180px;
+  gap: 6px;
+  color: rgb(var(--ns-zinc-500, 113 128 120));
+  font-size: 9px;
+  letter-spacing: 0.08em;
+}

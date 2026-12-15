@@ -31,6 +31,7 @@ export interface NspPackage {
   root_url: string | null;
   runtime_sha256: string | null;
   is_unlocked: boolean;
+  group_name: string | null;
 }
 
 export interface BootstrapState {
@@ -137,6 +138,19 @@ export function listNspPackages(): Promise<NspPackage[]> {
 
 export function deleteNspPackage(containerId: string): Promise<void> {
   return invoke("delete_nsp_package", { containerId });
+}
+
+export function renameNspPackage(containerId: string, alias: string): Promise<void> {
+  return invoke("rename_nsp_package", { containerId, alias });
+}
+
+// An empty or null group takes the package out of any group.
+export function setNspPackageGroup(containerId: string, group: string | null): Promise<void> {
+  return invoke("set_nsp_package_group", { containerId, group });
+}
+
+export function renameNspGroup(from: string, to: string): Promise<void> {
+  return invoke("rename_nsp_group", { from, to });
 }
 
 export function lockNspSession(containerId: string): Promise<void> {

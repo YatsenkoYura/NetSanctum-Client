@@ -1037,6 +1037,7 @@ fn register_downloaded(
         module_title: resolved.module_title.clone(),
         root_url: resolved.root_url.clone(),
         runtime_sha256: resolved.runtime_sha256.clone(),
+        group_name: None,
     };
     nsp_store::upsert_package(data_dir, &insert)
 }
@@ -1201,6 +1202,7 @@ pub(crate) fn import_nsp_file(data_dir: &Path, source: &Path) -> AppResult<Packa
         module_title: resolved.module_title,
         root_url: resolved.root_url,
         runtime_sha256: resolved.runtime_sha256,
+        group_name: None,
     };
     let (record, old_paths) = nsp_store::upsert_package(data_dir, &insert)?;
     for old_path in old_paths {
@@ -1743,6 +1745,29 @@ pub fn rename_sealed_alias(
     alias: String,
 ) -> AppResult<()> {
     nsp_store::rename_sealed_alias(state.data_dir(), &container_id, &alias)
+}
+
+#[tauri::command]
+pub fn rename_nsp_package(
+    state: State<'_, AppState>,
+    container_id: String,
+    alias: String,
+) -> AppResult<()> {
+    nsp_store::rename_package(state.data_dir(), &container_id, &alias)
+}
+
+#[tauri::command]
+pub fn set_nsp_package_group(
+    state: State<'_, AppState>,
+    container_id: String,
+    group: Option<String>,
+) -> AppResult<()> {
+    nsp_store::set_package_group(state.data_dir(), &container_id, group.as_deref())
+}
+
+#[tauri::command]
+pub fn rename_nsp_group(state: State<'_, AppState>, from: String, to: String) -> AppResult<()> {
+    nsp_store::rename_package_group(state.data_dir(), &from, &to)
 }
 
 #[tauri::command]

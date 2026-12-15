@@ -23,6 +23,9 @@
     importNspFromDevice,
     disconnectNode,
     listNspPackages,
+    renameNspGroup,
+    renameNspPackage,
+    setNspPackageGroup,
     hideToTray,
     isMobile,
     navigateBack,
@@ -85,6 +88,13 @@
   let libraryManagerOpen = false;
   let lanOpen = false;
   let deletingPackage = "";
+  // Which package the library manager is editing, and what is typed so far.
+  let editingPackage = "";
+  let editName = "";
+  let editGroup = "";
+  let editBusy = false;
+  let renamingGroup = "";
+  let renamingGroupTo = "";
   let downloadStatus: { status: string; progress: number; message: string } | null = null;
   let shortcutTarget: ModuleShortcutTarget | null = null;
   let shortcutMode: "unlock" | "offline" = "offline";
@@ -390,6 +400,63 @@
     try { await unlinkDriveWorkspace(mount.node_origin,mount.workspace_id); driveMounts=await listDriveMounts(); const key=driveKey(mount); const {[key]:_,...rest}=drivePlans; drivePlans=rest; }
     catch(cause){driveError=describeError(cause); error=driveError;}
   }
+  function packageGroup(item: NspPackage): string {
+    return item.group_name?.trim() ?? "";
+  }
+
+  // Groups are only names: one exists while some package carries it.
+  $: groupNames = [...new Set(packages.map(packageGroup).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  // Ungrouped packages first, then each group by name; the order inside is the library's own.
+  $: sections = [
+    { name: "", items: packages.filter((item) => !packageGroup(item)) },
+    ...groupNames.map((name) => ({ name, items: packages.filter((item) => packageGroup(item) === name) })),
+  ].filter((section) => section.items.length > 0);
+
+  function startEditing(item: NspPackage) {
+    editingPackage = item.container_id;
+    editName = item.display_alias?.trim() ?? "";
+    editGroup = packageGroup(item);
+    error = "";
+  }
+
+  async function saveEditing(item: NspPackage) {
+    editBusy = true;
+    error = "";
+    try {
+      if (editName.trim() !== (item.display_alias?.trim() ?? "")) {
+        await renameNspPackage(item.container_id, editName);
+      }
+      if (editGroup.trim() !== packageGroup(item)) {
+        await setNspPackageGroup(item.container_id, editGroup.trim() || null);
+      }
+      packages = await listNspPackages();
+      editingPackage = "";
+    } catch (cause) {
+      error = describeError(cause);
+    } finally {
+      editBusy = false;
+    }
+  }
+
+  async function saveGroupRename(from: string) {
+    const to = renamingGroupTo.trim();
+    if (!to || to === from) {
+      renamingGroup = "";
+      return;
+    }
+    editBusy = true;
+    error = "";
+    try {
+      await renameNspGroup(from, to);
+      packages = await listNspPackages();
+      renamingGroup = "";
+    } catch (cause) {
+      error = describeError(cause);
+    } finally {
+      editBusy = false;
+    }
+  }
+
   function packageTitle(item: NspPackage): string {
     const alias = item.display_alias?.trim();
     if (alias) return alias;
@@ -952,8 +1019,12 @@
             <p>Подключитесь к узлу и используйте «Сохранить на устройство» внутри доступного модуля.</p>
           </div>
         {:else}
-          <div class="module-grid">
-            {#each packages as item}
+          {#each sections as section}
+            {#if groupNames.length > 0}
+              <h3 class="group-heading">{section.name || "БЕЗ ГРУППЫ"} <small>{section.items.length}</small></h3>
+            {/if}
+            <div class="module-grid">
+            {#each section.items as item}
               <article class="module-card">
                 <div class="module-card-header">
                   <div class="module-icon">{packageTitle(item).slice(0, 2).toUpperCase()}</div>
@@ -977,6 +1048,7 @@
               </article>
             {/each}
           </div>
+          {/each}
         {/if}
       </section>
     </div>
@@ -1142,18 +1214,56 @@
       <div class="connection-message" data-status="connected" role="status">{libraryNotice}</div>
     {/if}
 
+    {#if groupNames.length > 0}
+      <div class="group-bar">
+        {#each groupNames as name}
+          {#if renamingGroup === name}
+            <form on:submit|preventDefault={() => saveGroupRename(name)}>
+              <input bind:value={renamingGroupTo} maxlength="64" aria-label="Новое имя группы" />
+              <button type="submit" disabled={editBusy}>OK</button>
+              <button type="button" on:click={() => (renamingGroup = "")}>ОТМЕНА</button>
+            </form>
+          {:else}
+            <span>
+              {name}
+              <button type="button" title="Переименовать группу" on:click={() => { renamingGroup = name; renamingGroupTo = name; }}>ИЗМЕНИТЬ</button>
+            </span>
+          {/if}
+        {/each}
+      </div>
+    {/if}
+    <datalist id="package-groups">
+      {#each groupNames as name}<option value={name}></option>{/each}
+    </datalist>
+
     <div class="library-manager-list">
       {#each packages as item}
         <article>
           <div class="library-manager-module-heading">
             <div>
               <h3>{packageTitle(item)}</h3>
-              <p>{packageSubtitle(item)}</p>
+              <p>{packageSubtitle(item)}{packageGroup(item) ? ` · ${packageGroup(item)}` : ""}</p>
             </div>
             {#if mobile}
               <button type="button" on:click={() => addModuleShortcut(item)}>ЯРЛЫК</button>
             {/if}
+            <button type="button" on:click={() => (editingPackage === item.container_id ? (editingPackage = "") : startEditing(item))}>
+              {editingPackage === item.container_id ? "СКРЫТЬ" : "НАЗВАНИЕ И ГРУППА"}
+            </button>
           </div>
+          {#if editingPackage === item.container_id}
+            <form class="package-edit" on:submit|preventDefault={() => saveEditing(item)}>
+              <label>
+                Название
+                <input bind:value={editName} maxlength="64" placeholder={item.package_title?.trim() || item.container_id.slice(0, 8)} />
+              </label>
+              <label>
+                Группа
+                <input bind:value={editGroup} maxlength="64" list="package-groups" placeholder="Без группы" />
+              </label>
+              <button type="submit" disabled={editBusy}>{editBusy ? "СОХРАНЕНИЕ…" : "СОХРАНИТЬ"}</button>
+            </form>
+          {/if}
           <div class="library-manager-item">
             <div>
               <strong>{item.container_id.slice(0, 16)}</strong>
