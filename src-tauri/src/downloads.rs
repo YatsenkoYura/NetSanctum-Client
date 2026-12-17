@@ -1374,6 +1374,7 @@ async fn open_offline_access(
             record.module_title.as_deref().unwrap_or(""),
             "",
             &access.token,
+            &crate::theme::ThemeStore::new(app.state::<AppState>().data_dir()).load(),
         )
     }
     #[cfg(all(mobile, not(target_os = "android")))]

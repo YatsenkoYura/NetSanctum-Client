@@ -59,7 +59,7 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
             }};
             {{
               // Tell the shell which theme this node wears, so the window around
-              // the page can match it. Colours only; the shell checks them again.
+              // the page can match it. Colours and header style only; the shell checks them again.
               const root = document.documentElement;
               const id = root.getAttribute("data-theme");
               if (id) {{
@@ -68,6 +68,7 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
                 const computed = getComputedStyle(root);
                 const steps = [50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 950];
                 const names = ["black", "white", ...steps.map((n) => "zinc-" + n), ...steps.map((n) => "teal-" + n)];
+                names.push("font-system-mono", "uppercase", "tracking-scale", "radius");
                 for (const name of names) {{
                   const value = computed.getPropertyValue("--ns-" + name).trim();
                   if (value) bridge.searchParams.set("--ns-" + name, value);
@@ -87,14 +88,15 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
               if (serverNav) serverNav.style.display = "none";
               const style = document.createElement("style");
               style.textContent = `
-                #netsanctum-desktop-chrome {{ height:40px;display:flex;align-items:stretch;position:sticky;top:0;z-index:2147483647;border-bottom:1px solid rgb(var(--ns-zinc-800, 31 52 49));background:rgb(var(--ns-zinc-950, 5 8 7));color:rgb(var(--ns-zinc-500, 116 130 127));font:700 9px/1 ui-monospace,monospace;letter-spacing:.09em;user-select:none }}
-                #netsanctum-desktop-chrome button {{ min-width:40px;padding:0 11px;border:0;border-right:1px solid rgb(var(--ns-zinc-800, 22 40 37));background:transparent;color:rgb(var(--ns-zinc-500, 119 133 130));font:inherit;text-transform:uppercase;white-space:nowrap;cursor:pointer;box-shadow:none }}
+                #netsanctum-desktop-chrome {{ height:40px;display:flex;align-items:stretch;position:sticky;top:0;z-index:2147483647;border-bottom:1px solid rgb(var(--ns-zinc-800, 31 52 49));background:rgb(var(--ns-zinc-950, 5 8 7));color:rgb(var(--ns-zinc-500, 116 130 127));font:700 var(--ns-text-9, 9px)/1 var(--ns-font-system-mono, ui-monospace, monospace);letter-spacing:calc(.09em * var(--ns-tracking-scale, 1));user-select:none }}
+                #netsanctum-desktop-chrome button {{ min-width:40px;padding:0 11px;border:0;border-right:1px solid rgb(var(--ns-zinc-800, 22 40 37));background:transparent;color:rgb(var(--ns-zinc-500, 119 133 130));font:inherit;text-transform:var(--ns-uppercase, uppercase);white-space:nowrap;cursor:pointer;box-shadow:none }}
                 #netsanctum-desktop-chrome button:hover,#netsanctum-desktop-chrome button.active {{ color:rgb(var(--ns-teal-400, 45 212 191));background:rgb(var(--ns-zinc-900, 13 28 25)) }}
-                #netsanctum-desktop-chrome .nsd-brand {{ display:flex;align-items:center;padding:0 14px;border-right:1px solid rgb(var(--ns-zinc-800, 22 40 37));color:rgb(var(--ns-teal-400, 45 212 191));letter-spacing:.14em }}
+                #netsanctum-desktop-chrome .nsd-brand {{ display:flex;align-items:center;padding:0 14px;border-right:1px solid rgb(var(--ns-zinc-800, 22 40 37));color:rgb(var(--ns-teal-400, 45 212 191));letter-spacing:calc(.14em * var(--ns-tracking-scale, 1));text-transform:var(--ns-uppercase, uppercase);white-space:nowrap }}
                 #netsanctum-desktop-chrome .nsd-modules {{ display:flex;min-width:0;overflow-x:auto;scrollbar-width:none }}
                 #netsanctum-desktop-chrome .nsd-drag {{ flex:1;min-width:24px }}
                 #netsanctum-desktop-chrome .nsd-controls {{ display:flex;margin-left:auto }}
                 #netsanctum-desktop-chrome .nsd-controls button {{ border-right:0;border-left:1px solid rgb(var(--ns-zinc-800, 22 40 37)) }}
+                #netsanctum-desktop-chrome select {{ align-self:center;margin:0 8px;padding:4px 6px;border:1px solid rgb(var(--ns-zinc-800, 22 40 37));border-radius:var(--ns-radius, 0px);background:rgb(var(--ns-zinc-950, 5 8 7));color:rgb(var(--ns-zinc-400, 119 133 130));font:inherit;text-transform:var(--ns-uppercase, uppercase);cursor:pointer }}
                 #netsanctum-desktop-chrome .nsd-close:hover {{ color:#fb7185;background:#211011 }}
                 :fullscreen #netsanctum-desktop-chrome, :-webkit-full-screen #netsanctum-desktop-chrome, :fullscreen ~ #netsanctum-desktop-chrome {{ display:none !important }}
               `;
@@ -142,7 +144,24 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
               controls.className = "nsd-controls";
               if (languageSelect) {{
                 const language = languageSelect.selectedOptions[0]?.textContent.trim().toUpperCase() || "EN";
-                addButton(controls, language, "Сменить язык", () => location.href = `/set-language?lang=${{language === "RU" ? "en" : "ru"}}`);
+                addButton(controls, language, "Сменить язык", () => {{
+                  languageSelect.value = language === "RU" ? "en" : "ru";
+                  languageSelect.form?.requestSubmit();
+                }});
+              }}
+              // The server's navigation is hidden here, and its theme picker with
+              // it: offer the same choices and submit the node's own form.
+              const themeSelect = serverNav?.querySelector('select[name="theme"]');
+              if (themeSelect) {{
+                const picker = themeSelect.cloneNode(true);
+                picker.removeAttribute("class");
+                picker.removeAttribute("data-net-action");
+                picker.value = themeSelect.value;
+                picker.addEventListener("change", () => {{
+                  themeSelect.value = picker.value;
+                  themeSelect.form?.requestSubmit();
+                }});
+                controls.appendChild(picker);
               }}
               addButton(controls, "−", "Свернуть", () => action("minimize"));
               addButton(controls, "□", "Развернуть", () => action("maximize"));

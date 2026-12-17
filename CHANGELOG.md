@@ -4,6 +4,20 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+### Added
+
+- The node's theme can be switched from the client header (on Android, from
+  the SET menu), and the header follows the theme's typeface, letter case and
+  corners as well as its colours. The offline viewer, the Android toolbar and
+  the Android connection screen wear the node's last theme too.
+
+### Fixed
+
+- Phones: the connection and library screens are as wide as the screen instead
+  of scrolling sideways.
+- The language button in the desktop header submits the node's own form, which
+  is the request the node accepts.
+
 ## [3.4.0] - 2026-12-16
 
 ### Added

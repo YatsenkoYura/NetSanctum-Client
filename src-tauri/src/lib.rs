@@ -39,6 +39,17 @@ fn get_theme(state: State<'_, AppState>) -> theme::Theme {
     theme::ThemeStore::new(state.data_dir()).load()
 }
 
+/// The Android node view's theme, relayed by the shell's own webview.
+#[tauri::command]
+fn report_theme(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vars: std::collections::BTreeMap<String, String>,
+) {
+    let store = theme::ThemeStore::new(state.data_dir());
+    theme::handle_report(&app, &store, theme::from_report(vars.into_iter()));
+}
+
 #[tauri::command]
 async fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<BootstrapState> {
     let result = state.bootstrap().await?;
@@ -524,6 +535,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             get_theme,
+            report_theme,
             diagnose_node,
             shortcut_online_available,
             download_package,

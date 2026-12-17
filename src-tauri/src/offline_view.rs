@@ -3,6 +3,7 @@ use tauri::{AppHandle, Manager, WebviewBuilder, WebviewUrl, webview::Cookie};
 
 use crate::error::{AppError, AppResult};
 use crate::offline_gateway::{OfflineAccess, SESSION_COOKIE};
+use crate::state::AppState;
 
 const OFFLINE_WEBVIEW_LABEL: &str = "offline";
 const HOME_NAVIGATION_HOST: &str = "desktop.invalid";
@@ -28,20 +29,28 @@ pub async fn open_access(app: &AppHandle, access: OfflineAccess) -> AppResult<()
             .map_err(|error| AppError::Internal(error.to_string()))?;
     }
     let navigation_app = app.clone();
+    let theme = crate::theme::ThemeStore::new(app.state::<AppState>().data_dir()).load();
+    let theme_json =
+        serde_json::to_string(&theme).map_err(|error| AppError::Internal(error.to_string()))?;
     let initialization_script = r#"
       (() => {
         addEventListener("DOMContentLoaded", () => {
+          // Wear the theme the node last had, not the one saved with the package.
+          const theme = __THEME__;
+          const root = document.documentElement;
+          if (theme.id) root.setAttribute("data-theme", theme.id);
+          for (const [name, value] of Object.entries(theme.vars)) root.style.setProperty(name, value);
           const serverNav = document.querySelector("body > nav");
           if (serverNav) serverNav.style.display = "none";
           const style = document.createElement("style");
           style.textContent = `
-            #netsanctum-desktop-chrome { height:40px;display:flex;align-items:stretch;position:sticky;top:0;z-index:2147483647;border-bottom:1px solid #1f3431;background:#050807;color:#74827f;font:700 9px/1 ui-monospace,monospace;letter-spacing:.09em;user-select:none }
-            #netsanctum-desktop-chrome button { min-width:40px;padding:0 11px;border:0;border-right:1px solid #162825;background:transparent;color:#778582;font:inherit;text-transform:uppercase;cursor:pointer;box-shadow:none }
-            #netsanctum-desktop-chrome button:hover { color:#2dd4bf;background:#0d1c19 }
-            #netsanctum-desktop-chrome .nsd-label { display:flex;align-items:center;padding:0 14px;border-right:1px solid #162825;color:#2dd4bf;letter-spacing:.14em }
+            #netsanctum-desktop-chrome { height:40px;display:flex;align-items:stretch;position:sticky;top:0;z-index:2147483647;border-bottom:1px solid rgb(var(--ns-zinc-800, 31 52 49));background:rgb(var(--ns-zinc-950, 5 8 7));color:rgb(var(--ns-zinc-500, 116 130 127));font:700 var(--ns-text-9, 9px)/1 var(--ns-font-system-mono, ui-monospace, monospace);letter-spacing:calc(.09em * var(--ns-tracking-scale, 1));user-select:none }
+            #netsanctum-desktop-chrome button { min-width:40px;padding:0 11px;border:0;border-right:1px solid rgb(var(--ns-zinc-800, 22 40 37));background:transparent;color:rgb(var(--ns-zinc-500, 119 133 130));font:inherit;text-transform:var(--ns-uppercase, uppercase);cursor:pointer;box-shadow:none }
+            #netsanctum-desktop-chrome button:hover { color:rgb(var(--ns-teal-400, 45 212 191));background:rgb(var(--ns-zinc-900, 13 28 25)) }
+            #netsanctum-desktop-chrome .nsd-label { display:flex;align-items:center;padding:0 14px;border-right:1px solid rgb(var(--ns-zinc-800, 22 40 37));color:rgb(var(--ns-teal-400, 45 212 191));letter-spacing:calc(.14em * var(--ns-tracking-scale, 1)) }
             #netsanctum-desktop-chrome .nsd-drag { flex:1 }
             #netsanctum-desktop-chrome .nsd-controls { display:flex }
-            #netsanctum-desktop-chrome .nsd-controls button { border-right:0;border-left:1px solid #162825 }
+            #netsanctum-desktop-chrome .nsd-controls button { border-right:0;border-left:1px solid rgb(var(--ns-zinc-800, 22 40 37)) }
             #netsanctum-desktop-chrome .nsd-close:hover { color:#fb7185;background:#211011 }
             :fullscreen #netsanctum-desktop-chrome, :-webkit-full-screen #netsanctum-desktop-chrome, :fullscreen ~ #netsanctum-desktop-chrome { display:none !important }
           `;
@@ -79,13 +88,14 @@ pub async fn open_access(app: &AppHandle, access: OfflineAccess) -> AppResult<()
           document.body.prepend(chrome);
         }, { once: true });
       })();
-    "#;
+    "#
+    .replace("__THEME__", &theme_json);
     let builder = WebviewBuilder::new(
         OFFLINE_WEBVIEW_LABEL,
         WebviewUrl::External("about:blank".parse().expect("valid static URL")),
     )
     .incognito(true)
-    .initialization_script(initialization_script)
+    .initialization_script(&initialization_script)
     .on_navigation(move |url| {
         if url.host_str() == Some(HOME_NAVIGATION_HOST) {
             if url.path() == "/chrome-action"

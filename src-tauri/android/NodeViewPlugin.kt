@@ -103,6 +103,8 @@ class OpenNodeArgs {
   lateinit var modulePath: String
   lateinit var cookieName: String
   lateinit var cookieValue: String
+  var themeId: String = ""
+  var themeVars: String = ""
 }
 
 @InvokeArg
@@ -583,6 +585,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
 
     activity.runOnUiThread {
       closeActiveNodeView?.invoke()
+      palette = org.json.JSONObject()
       val activityContent = activity.findViewById<ViewGroup>(android.R.id.content)
       val container = FrameLayout(activity).apply {
         setBackgroundColor(Color.BLACK)
@@ -908,11 +911,15 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
           ) {
             installDownloadBridge(view, nodeUri)
             installNativeNavigation(view, nodeUri, moduleButton, languageButton)
+            applyToolbarTheme(view, toolbar)
           } else if (
             args.cookieName == "netsanctum_offline" &&
             sameOrigin(nodeUri, Uri.parse(url))
           ) {
             installOfflineStyles(view)
+            installOfflineTheme(view, args.themeId, args.themeVars)
+            paintToolbar(toolbar, offlineVars(args.themeVars))
+            themeChoices = emptyList()
             moduleButton.text = "OFFLINE"
             moduleButton.isEnabled = false
             languageButton.visibility = View.GONE
@@ -1229,6 +1236,11 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     webView.evaluateJavascript(script, null)
   }
 
+  private data class ThemeChoice(val id: String, val label: String, val selected: Boolean)
+
+  /** The themes the open node offers, as its page last listed them. */
+  private var themeChoices: List<ThemeChoice> = emptyList()
+
   private fun installNativeNavigation(
     webView: WebView,
     nodeUri: Uri,
@@ -1243,7 +1255,8 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         document.querySelector('body > nav')?.style.setProperty('display', 'none', 'important');
         return JSON.stringify({
           modules: modules ? [...modules.options].filter(option => option.value.startsWith('/') && !option.value.startsWith('/set-language')).map(option => ({ label: option.textContent.trim(), path: option.value, selected: option.selected })) : [],
-          language: languages?.selectedOptions[0]?.textContent.trim().toUpperCase() || 'EN'
+          language: languages?.selectedOptions[0]?.textContent.trim().toUpperCase() || 'EN',
+          themes: [...document.querySelectorAll('body > nav select[name="theme"] option')].map(option => ({ label: option.textContent.trim(), id: option.value, selected: option.selected }))
         });
       })();
     """.trimIndent()
@@ -1251,6 +1264,11 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       try {
         val encoded = org.json.JSONTokener(raw).nextValue() as String
         val navigation = org.json.JSONObject(encoded)
+        val themes = navigation.getJSONArray("themes")
+        themeChoices = (0 until themes.length()).map { index ->
+          val theme = themes.getJSONObject(index)
+          ThemeChoice(theme.getString("id"), theme.getString("label"), theme.optBoolean("selected"))
+        }
         val modules = navigation.getJSONArray("modules")
         val labels = ArrayList<String>()
         val paths = ArrayList<String>()
@@ -1298,6 +1316,87 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     webView.evaluateJavascript(script, null)
   }
 
+  /** Paints the toolbar as the page is themed, and tells the shell the theme. */
+  private fun applyToolbarTheme(webView: WebView, toolbar: LinearLayout) {
+    val script = """
+      (() => {
+        const root = document.documentElement;
+        const id = root.getAttribute('data-theme');
+        if (!id) return null;
+        const computed = getComputedStyle(root);
+        const steps = [50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 950];
+        const names = ['black', 'white', ...steps.map(n => 'zinc-' + n), ...steps.map(n => 'teal-' + n), 'font-system-mono', 'uppercase', 'tracking-scale', 'radius'];
+        const report = { theme: id };
+        for (const name of names) {
+          const value = computed.getPropertyValue('--ns-' + name).trim();
+          if (value) report['--ns-' + name] = value;
+        }
+        return JSON.stringify(report);
+      })();
+    """.trimIndent()
+    webView.evaluateJavascript(script) { raw ->
+      try {
+        val report = org.json.JSONObject(org.json.JSONTokener(raw).nextValue() as String)
+        paintToolbar(toolbar, report)
+        shellWebView?.evaluateJavascript("window.__NETSANCTUM_THEME__?.($report)", null)
+      } catch (_: Exception) {
+        // A node without themes keeps the toolbar's own colours.
+      }
+    }
+  }
+
+  /** The colours last painted, for the menus opened from the toolbar. */
+  private var palette = org.json.JSONObject()
+
+  private fun themeColor(name: String, fallback: Int): Int =
+    channelColor(palette.optString(name)) ?: fallback
+
+  private fun paintToolbar(toolbar: LinearLayout, vars: org.json.JSONObject) {
+    palette = vars
+    channelColor(vars.optString("--ns-zinc-950"))?.let { toolbar.setBackgroundColor(it) }
+    channelColor(vars.optString("--ns-teal-400"))?.let { accent ->
+      for (index in 0 until toolbar.childCount) (toolbar.getChildAt(index) as? Button)?.setTextColor(accent)
+    }
+  }
+
+  private fun offlineVars(json: String): org.json.JSONObject =
+    try {
+      org.json.JSONObject(json)
+    } catch (_: Exception) {
+      org.json.JSONObject()
+    }
+
+  /** Shows a saved package in the theme the node last had. */
+  private fun installOfflineTheme(webView: WebView, id: String, vars: String) {
+    if (id.isEmpty()) return
+    val script = """
+      (() => {
+        const root = document.documentElement;
+        root.setAttribute('data-theme', ${org.json.JSONObject.quote(id)});
+        for (const [name, value] of Object.entries(${offlineVars(vars)})) root.style.setProperty(name, value);
+      })();
+    """.trimIndent()
+    webView.evaluateJavascript(script, null)
+  }
+
+  /** A theme variable is three channel numbers, e.g. "46 52 64". */
+  private fun channelColor(value: String): Int? {
+    val channels = value.split(' ').mapNotNull { it.toIntOrNull() }.filter { it in 0..255 }
+    return if (channels.size == 3) Color.rgb(channels[0], channels[1], channels[2]) else null
+  }
+
+  private fun setTheme(webView: WebView, id: String) {
+    val script = """
+      (() => {
+        const select = document.querySelector('body > nav select[name="theme"]');
+        if (!select) return;
+        select.value = ${org.json.JSONObject.quote(id)};
+        select.form?.requestSubmit();
+      })();
+    """.trimIndent()
+    webView.evaluateJavascript(script, null)
+  }
+
   private fun showSettings(
     anchor: Button,
     webView: WebView,
@@ -1317,7 +1416,8 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         "ФОНОВОЕ МЕДИА: ${if (backgroundMedia) "ВКЛ" else "ВЫКЛ"}",
         "ДОБАВИТЬ ЯРЛЫК",
         "ОЧИСТИТЬ WEB-КЭШ",
-      )
+      ) +
+      listOfNotNull(themeChoices.find { it.selected }?.let { "ТЕМА: ${it.label}" })
     showChoicePopup(anchor, choices, scales.indexOf(currentScale)) { index ->
       when {
         index < scales.size -> {
@@ -1342,7 +1442,13 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         }
         index == scales.size + 2 ->
           showShortcutDialog(webView, nodeUri, moduleId, moduleTitle, modulePath)
-        else -> webView.clearCache(true)
+        index == scales.size + 3 -> webView.clearCache(true)
+        else -> {
+          val themes = themeChoices
+          showChoicePopup(anchor, themes.map { it.label }, themes.indexOfFirst { it.selected }) { chosen ->
+            setTheme(webView, themes[chosen].id)
+          }
+        }
       }
     }
   }
@@ -1468,12 +1574,16 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     selected: Int,
     onSelect: (Int) -> Unit,
   ) {
+    val surface = themeColor("--ns-zinc-950", Color.rgb(7, 13, 11))
+    val accent = themeColor("--ns-teal-400", Color.rgb(45, 212, 191))
+    val text = themeColor("--ns-zinc-300", Color.rgb(190, 201, 194))
+    val highlight = themeColor("--ns-zinc-800", Color.rgb(13, 35, 29))
     val panel = LinearLayout(activity).apply {
       orientation = LinearLayout.VERTICAL
       setPadding(dp(1), dp(1), dp(1), dp(1))
       background = GradientDrawable().apply {
-        setColor(Color.rgb(7, 13, 11))
-        setStroke(dp(1), Color.rgb(45, 212, 191))
+        setColor(surface)
+        setStroke(dp(1), accent)
       }
     }
     val popup = PopupWindow(
@@ -1484,13 +1594,13 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     ).apply {
       isOutsideTouchable = true
       elevation = dp(8).toFloat()
-      setBackgroundDrawable(GradientDrawable().apply { setColor(Color.rgb(7, 13, 11)) })
+      setBackgroundDrawable(GradientDrawable().apply { setColor(surface) })
     }
     choices.forEachIndexed { index, label ->
       panel.addView(TextView(activity).apply {
-        text = label
-        setTextColor(if (index == selected) Color.rgb(45, 212, 191) else Color.rgb(190, 201, 194))
-        setBackgroundColor(if (index == selected) Color.rgb(13, 35, 29) else Color.TRANSPARENT)
+        this.text = label
+        setTextColor(if (index == selected) accent else text)
+        setBackgroundColor(if (index == selected) highlight else Color.TRANSPARENT)
         textSize = 12f
         setPadding(dp(14), dp(13), dp(14), dp(13))
         setOnClickListener {

@@ -32,3 +32,9 @@ function applyTheme(theme: NodeTheme): void {
 
 invoke<NodeTheme>("get_theme").then(applyTheme, () => {});
 listen<NodeTheme>("theme-changed", (event) => applyTheme(event.payload));
+
+// Android shows the node in a native view with no IPC of its own: the plugin
+// hands the page's theme to this webview, and Rust checks it like any report.
+(window as { __NETSANCTUM_THEME__?: (vars: Record<string, string>) => void }).__NETSANCTUM_THEME__ = (vars) => {
+  void invoke("report_theme", { vars });
+};
