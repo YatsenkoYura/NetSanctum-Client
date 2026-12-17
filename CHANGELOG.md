@@ -11,6 +11,26 @@ All notable changes will be documented here. The project follows Semantic Versio
   corners as well as its colours. The offline viewer, the Android toolbar and
   the Android connection screen wear the node's last theme too.
 
+### Changed
+
+- The client window is redesigned as a workbench. On the desktop a side rail
+  holds the node, the package groups and the sections (Packages, Downloads,
+  Drive, LAN exchange, Node); phones get the same sections as bottom tabs.
+  Packages are a searchable, sortable table with a properties panel holding
+  every action: open, rename and regroup, export, export with a password,
+  send over the LAN, shortcut, delete. Several packages can be selected to
+  regroup, export or delete them together. Ctrl+K opens a palette of sections,
+  groups, packages and commands. Confirmations and questions are asked inside
+  the window rather than in browser dialogs.
+- LAN exchange is a section instead of a modal: it stays on while you work in
+  other sections and flags an incoming package.
+
+### Added
+
+- The vault can be locked from the client without disconnecting the node
+  (desktop).
+- A Downloads section with the current download and this run's log.
+
 ### Fixed
 
 - Phones: the connection and library screens are as wide as the screen instead

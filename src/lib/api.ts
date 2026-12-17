@@ -239,6 +239,19 @@ export function passphrasePromptCancel(): Promise<void> {
   return invoke("passphrase_prompt_cancel");
 }
 
+export function lockVault(): Promise<ConnectionState> {
+  return invoke("lock_vault");
+}
+
+export interface NodeTheme {
+  id: string;
+  vars: Record<string, string>;
+}
+
+export function getTheme(): Promise<NodeTheme> {
+  return invoke("get_theme");
+}
+
 export function showHome(): Promise<void> {
   return invoke("show_home");
 }

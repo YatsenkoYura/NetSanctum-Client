@@ -15,10 +15,12 @@
 
   export let packages: NspPackage[];
   export let title: (item: NspPackage) => string;
+  export let subtitle: (item: NspPackage) => string;
   export let size: (bytes: number) => string;
   export let describe: (cause: unknown) => string;
-  export let onClose: () => void;
   export let onReceived: () => void;
+  export let onStatus: (status: LanStatus | null) => void = () => {};
+  export let onStop: () => void;
 
   let status: LanStatus | null = null;
   let error = "";
@@ -30,6 +32,7 @@
 
   $: session = status?.session ?? null;
   $: busy = Boolean(session?.transfer || session?.waiting_title || session?.incoming_offer);
+  $: onStatus(status);
 
   async function refresh() {
     try {
@@ -61,7 +64,7 @@
   }
 
   onMount(() => {
-    // Listening starts with this window and ends with it.
+    // Listening starts with this panel and ends with it.
     void run(lanStart).then(() => {
       // Closed while it was starting: the stop sent then came too early.
       if (closed) void lanStop();
@@ -72,143 +75,154 @@
   onDestroy(() => {
     closed = true;
     window.clearTimeout(timer);
+    onStatus(null);
     void lanStop();
   });
 </script>
 
-<div class="library-manager" role="dialog" aria-modal="true" aria-labelledby="lan-title">
-  <header>
-    <div>
-      <p class="eyebrow">LOCAL NETWORK</p>
-      <h2 id="lan-title">Обмен по локальной сети</h2>
-      {#if status?.enabled}
-        <p class="lan-hint">
-          Это устройство: <strong>{status.device_name}</strong>{status.address ? ` · ${status.address}` : ""}.
-          Его видно другим, пока открыто это окно.
-        </p>
-      {/if}
+<div class="cards">
+  <article class="card">
+    <div class="card-head">
+      <div class="card-title">
+        <b>{status?.enabled ? "Это устройство видно в сети" : "Включаю обмен…"}</b>
+        {#if status?.enabled}
+          <small>{status.device_name}{status.address ? ` · ${status.address}` : ""}</small>
+        {/if}
+      </div>
+      <button type="button" class="btn sm" on:click={onStop}>Выключить</button>
     </div>
-    <button type="button" on:click={onClose}>ЗАКРЫТЬ</button>
-  </header>
+  </article>
 
   {#if error}
-    <div class="error-message" role="alert">{error}</div>
+    <div class="alert" role="alert">{error}</div>
   {/if}
 
-  <div class="library-manager-list">
-    {#if !status?.enabled}
-      <article><p>Включаю обмен…</p></article>
-    {:else if !session}
+  {#if status?.enabled}
+    {#if !session}
       {#if status.notice}
-        <article role="status"><p>{status.notice}</p></article>
+        <div class="note-line" role="status">{status.notice}</div>
       {/if}
-      <article>
-        <h3>Устройства рядом</h3>
-        {#if status.peers.length === 0}
-          <p>
-            {status.discovery ? "Ищу… " : "Автопоиск недоступен. "}Откройте это окно на втором устройстве в той же сети.
-          </p>
-        {/if}
+      <article class="card">
+        <div class="card-head">
+          <div class="card-title">
+            <b>Устройства рядом</b>
+            <small>
+              {status.peers.length
+                ? `нашлось: ${status.peers.length}`
+                : status.discovery
+                  ? "ищу… Откройте обмен на втором устройстве в той же сети"
+                  : "автопоиск недоступен, подключитесь по адресу"}
+            </small>
+          </div>
+        </div>
         {#each status.peers as peer (peer.id)}
-          <div class="library-manager-item">
-            <div><strong>{peer.name}</strong><small>{peer.address}</small></div>
-            <div class="library-manager-actions">
-              <button type="button" disabled={connecting} on:click={() => connect(`${peer.address}:${peer.port}`)}>
-                ПОДКЛЮЧИТЬСЯ
-              </button>
-            </div>
+          <div class="card-row">
+            <div class="card-title"><b>{peer.name}</b><small>{peer.address}</small></div>
+            <button type="button" class="btn sm" disabled={connecting} on:click={() => connect(`${peer.address}:${peer.port}`)}>
+              Подключиться
+            </button>
           </div>
         {/each}
       </article>
-      <article>
-        <h3>По адресу</h3>
-        <p>Если устройство не нашлось, введите адрес, который оно показывает.</p>
-        <form class="lan-address" on:submit|preventDefault={() => connect(address)}>
+      <article class="card">
+        <div class="card-head">
+          <div class="card-title">
+            <b>По адресу</b>
+            <small>Если устройство не нашлось, введите адрес с его экрана</small>
+          </div>
+        </div>
+        <form class="card-body inline-form" on:submit|preventDefault={() => connect(address)}>
           <input bind:value={address} placeholder="192.168.1.10:40123" autocomplete="off" aria-label="Адрес устройства" />
-          <button type="submit" disabled={connecting || !address.trim()}>
-            {connecting ? "…" : "ПОДКЛЮЧИТЬСЯ"}
+          <button type="submit" class="btn" disabled={connecting || !address.trim()}>
+            {connecting ? "Соединяюсь…" : "Подключиться"}
           </button>
         </form>
       </article>
     {:else if !session.code}
-      <article>
-        <p>Соединяюсь…</p>
-        <button type="button" on:click={() => run(lanDisconnect)}>ОТМЕНА</button>
+      <article class="card">
+        <div class="card-head">
+          <div class="card-title"><b>Соединяюсь…</b></div>
+          <button type="button" class="btn sm" on:click={() => run(lanDisconnect)}>Отмена</button>
+        </div>
       </article>
     {:else if !session.paired}
-      <article>
-        <h3>Сверьте код с устройством «{session.peer_name}»</h3>
-        <p class="lan-code">{session.code}</p>
-        <p>Подтверждайте, только если на обоих экранах одни и те же цифры.</p>
-        <div class="lan-buttons">
-          <button type="button" disabled={session.confirmed} on:click={() => run(lanConfirm)}>
-            {session.confirmed ? "ЖДУ ВТОРОЕ УСТРОЙСТВО…" : "КОДЫ СОВПАДАЮТ"}
-          </button>
-          <button type="button" on:click={() => run(lanDisconnect)}>НЕ СОВПАДАЮТ</button>
+      <article class="card">
+        <div class="card-head">
+          <div class="card-title">
+            <b>Сверьте код с «{session.peer_name}»</b>
+            <small>Подтверждайте, только если цифры на обоих экранах одинаковые</small>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="pair-code">{session.code}</div>
+          <div class="two">
+            <button type="button" class="btn pri" disabled={session.confirmed} on:click={() => run(lanConfirm)}>
+              {session.confirmed ? "Жду второе устройство…" : "Коды совпадают"}
+            </button>
+            <button type="button" class="btn bad" on:click={() => run(lanDisconnect)}>Не совпадают</button>
+          </div>
         </div>
       </article>
     {:else}
-      <article>
-        <div class="library-manager-module-heading">
-          <div>
-            <h3>Соединено с «{session.peer_name}»</h3>
-            <p>Передача зашифрована.</p>
-          </div>
-          <button type="button" on:click={() => run(lanDisconnect)}>ОТКЛЮЧИТЬСЯ</button>
+      <article class="card">
+        <div class="card-head">
+          <div class="card-title"><b>Соединено с «{session.peer_name}»</b><small>передача зашифрована</small></div>
+          <button type="button" class="btn sm" on:click={() => run(lanDisconnect)}>Отключиться</button>
         </div>
         {#if session.incoming_offer}
-          <div class="library-manager-item" role="alert">
+          <div class="card-body offer" role="alert">
             <div>
-              <strong>Вам передают «{session.incoming_offer.title}»</strong>
-              <small>{size(session.incoming_offer.size)}{session.incoming_offer.sealed ? " · с паролем" : ""}</small>
+              <b>Вам передают «{session.incoming_offer.title}»</b>
+              <span class="muted small">
+                {size(session.incoming_offer.size)}{session.incoming_offer.sealed ? " · с паролем" : ""}
+              </span>
             </div>
-            <div class="library-manager-actions">
-              <button type="button" on:click={() => run(() => lanAnswer(true))}>ПРИНЯТЬ</button>
-              <button type="button" on:click={() => run(() => lanAnswer(false))}>ОТКЛОНИТЬ</button>
+            <div class="two">
+              <button type="button" class="btn pri" on:click={() => run(() => lanAnswer(true))}>Принять</button>
+              <button type="button" class="btn" on:click={() => run(() => lanAnswer(false))}>Отклонить</button>
             </div>
           </div>
         {/if}
         {#if session.waiting_title}
-          <p role="status">Жду согласия на «{session.waiting_title}»…</p>
+          <div class="card-body small" role="status">Жду согласия на «{session.waiting_title}»…</div>
         {/if}
         {#if session.transfer}
-          <p role="status">
-            {session.transfer.incoming ? "Принимаю" : "Отправляю"} «{session.transfer.title}»:
-            {size(session.transfer.done)} из {size(session.transfer.total)}
-          </p>
-          <progress max={session.transfer.total} value={session.transfer.done}></progress>
+          <div class="card-body" role="status">
+            <div class="small">
+              {session.transfer.incoming ? "Принимаю" : "Отправляю"} «{session.transfer.title}»:
+              {size(session.transfer.done)} из {size(session.transfer.total)}
+            </div>
+            <div class="bar">
+              <i style:width="{session.transfer.total ? (session.transfer.done / session.transfer.total) * 100 : 0}%"></i>
+            </div>
+          </div>
         {/if}
         {#if session.notice}
-          <p role="status">{session.notice}</p>
+          <div class="card-body small accent" role="status">{session.notice}</div>
         {/if}
       </article>
-      <article>
-        <h3>Отправить пакет</h3>
+      <article class="card">
+        <div class="card-head">
+          <div class="card-title">
+            <b>Отправить пакет</b>
+            <small>Получатель увидит название и размер и решит сам</small>
+          </div>
+        </div>
         {#if packages.length === 0}
-          <p>На этом устройстве пока нет сохранённых пакетов.</p>
+          <div class="card-body small muted">На этом устройстве пока нет сохранённых пакетов.</div>
         {/if}
         {#each packages as item (item.container_id)}
-          <div class="library-manager-item">
-            <div>
-              <strong>{title(item)}</strong>
-              <small>{item.module_title ?? (item.is_sealed ? "с паролем" : "")} · {size(item.file_size)}</small>
+          <div class="card-row">
+            <div class="card-title">
+              <b>{title(item)}</b>
+              <small>{subtitle(item)} · {size(item.file_size)}{item.is_sealed ? " · с паролем" : ""}</small>
             </div>
-            <div class="library-manager-actions">
-              <button type="button" disabled={busy} on:click={() => run(() => lanSend(item.container_id))}>ОТПРАВИТЬ</button>
-            </div>
+            <button type="button" class="btn sm" disabled={busy} on:click={() => run(() => lanSend(item.container_id))}>
+              Отправить
+            </button>
           </div>
         {/each}
       </article>
     {/if}
-  </div>
+  {/if}
 </div>
-
-<style>
-  .lan-hint { margin-top: 8px; color: rgb(var(--ns-zinc-500, 104 118 109)); font-size: 10px; overflow-wrap: anywhere; }
-  .lan-code { margin: 18px 0; font-size: 34px; letter-spacing: 0.12em; color: rgb(var(--ns-teal-400, 45 212 191)); }
-  .lan-buttons, .lan-address { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
-  .lan-address input { flex: 1; min-width: 180px; padding: 9px 12px; border: 1px solid rgb(var(--ns-zinc-600, 61 87 72)); color: inherit; background: rgb(var(--ns-zinc-950, 10 17 13)); }
-  article button { padding: 9px 12px; border: 1px solid rgb(var(--ns-zinc-600, 61 87 72)); color: rgb(var(--ns-teal-400, 45 212 191)); background: rgb(var(--ns-zinc-950, 10 17 13)); font-size: 9px; letter-spacing: 0.1em; }
-  article button:disabled { opacity: 0.5; }
-  progress { width: 100%; margin-top: 8px; accent-color: rgb(var(--ns-teal-400, 45 212 191)); }
-</style>

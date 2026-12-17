@@ -237,6 +237,22 @@ fn disconnect_node(app: AppHandle, state: State<'_, AppState>) -> AppResult<Conn
     result
 }
 
+/// Forget the master token and session until the vault password is entered
+/// again; the saved node stays. The node's webview goes with the session, so
+/// nothing of it is left to show without unlocking.
+#[tauri::command]
+fn lock_vault(app: AppHandle, state: State<'_, AppState>) -> ConnectionState {
+    let connection = state.lock_vault();
+    #[cfg(not(mobile))]
+    if let Some(webview) = app.get_webview("node") {
+        let _ = webview.clear_all_browsing_data();
+        let _ = webview.close();
+    }
+    #[cfg(mobile)]
+    let _ = app;
+    connection
+}
+
 #[tauri::command]
 fn reset_connection(app: AppHandle, state: State<'_, AppState>) -> AppResult<ConnectionState> {
     let result = state.disconnect();
@@ -567,6 +583,7 @@ pub fn run() {
             open_node,
             open_node_module,
             disconnect_node,
+            lock_vault,
             reset_connection,
             list_drive_mounts,
             bind_drive_workspace,
