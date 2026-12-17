@@ -4,8 +4,20 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+## [3.5.0] - 2026-12-17
+
 ### Added
 
+- The vault can be locked from the client without disconnecting the node
+  (desktop).
+- A Downloads section with the current download and this run's log.
+- LAN exchange sends plain files and whole folders, not only packages. A batch
+  of any size is one offer and one stream: the receiver sees how many files
+  and how much, accepts once, and each file is checked by its SHA-256 before
+  it is put in place. Files land in Downloads/NetSanctum (on the desktop, or
+  in a folder of the receiver's choosing) and never replace an existing file.
+  On Android the picked documents are read in place, without a copy. A device
+  on an older version is still sent packages, and is not offered files.
 - The node's theme can be switched from the client header (on Android, from
   the SET menu), and the header follows the theme's typeface, letter case and
   corners as well as its colours. The offline viewer, the Android toolbar and
@@ -24,19 +36,6 @@ All notable changes will be documented here. The project follows Semantic Versio
   the window rather than in browser dialogs.
 - LAN exchange is a section instead of a modal: it stays on while you work in
   other sections and flags an incoming package.
-
-### Added
-
-- The vault can be locked from the client without disconnecting the node
-  (desktop).
-- A Downloads section with the current download and this run's log.
-- LAN exchange sends plain files and whole folders, not only packages. A batch
-  of any size is one offer and one stream: the receiver sees how many files
-  and how much, accepts once, and each file is checked by its SHA-256 before
-  it is put in place. Files land in Downloads/NetSanctum (on the desktop, or
-  in a folder of the receiver's choosing) and never replace an existing file.
-  On Android the picked documents are read in place, without a copy. A device
-  on an older version is still sent packages, and is not offered files.
 
 ### Fixed
 
