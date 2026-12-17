@@ -1637,6 +1637,7 @@
                 onReceived={() => void reloadPackages()}
                 onStatus={(status) => (lan = status)}
                 onStop={() => (lanEnabled = false)}
+                {mobile}
               />
             {:else}
               <article class="card">
@@ -1648,7 +1649,7 @@
                   <button type="button" class="btn pri sm" on:click={() => (lanEnabled = true)}>Включить обмен</button>
                 </div>
                 <div class="card-body small muted">
-                  Передача шифруется, а каждое соединение подтверждается одинаковым кодом на обоих экранах. Пакеты с паролем передаются запечатанными.
+                  Передаются пакеты из библиотеки и любые файлы и папки. Передача шифруется, а каждое соединение подтверждается одинаковым кодом на обоих экранах. Пакеты с паролем передаются запечатанными.
                 </div>
               </article>
             {/if}

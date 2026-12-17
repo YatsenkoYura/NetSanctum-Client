@@ -600,6 +600,8 @@ pub fn run() {
             lan::lan_connect,
             lan::lan_confirm,
             lan::lan_send,
+            lan::lan_send_files,
+            lan::lan_send_device_files,
             lan::lan_answer,
             lan::lan_disconnect,
             show_home,

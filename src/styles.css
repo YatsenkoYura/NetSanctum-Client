@@ -1059,6 +1059,14 @@ input[type="radio"] {
   color: var(--bad);
 }
 
+.file-sample {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--mid);
+  font: 12px/1.6 var(--mono);
+  overflow-wrap: anywhere;
+}
+
 .pair-code {
   padding: 10px 0;
   color: var(--accent);

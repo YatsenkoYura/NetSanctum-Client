@@ -30,6 +30,13 @@ All notable changes will be documented here. The project follows Semantic Versio
 - The vault can be locked from the client without disconnecting the node
   (desktop).
 - A Downloads section with the current download and this run's log.
+- LAN exchange sends plain files and whole folders, not only packages. A batch
+  of any size is one offer and one stream: the receiver sees how many files
+  and how much, accepts once, and each file is checked by its SHA-256 before
+  it is put in place. Files land in Downloads/NetSanctum (on the desktop, or
+  in a folder of the receiver's choosing) and never replace an existing file.
+  On Android the picked documents are read in place, without a copy. A device
+  on an older version is still sent packages, and is not offered files.
 
 ### Fixed
 

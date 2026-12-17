@@ -1,4 +1,5 @@
-//! Exchanging saved offline packages with another device on the same network.
+//! Exchanging saved offline packages, and plain files, with another device on
+//! the same network.
 //!
 //! Nothing listens until the person opens the exchange window, and everything
 //! stops when it is closed. A session needs both people to confirm the same
@@ -6,6 +7,7 @@
 
 mod channel;
 mod discovery;
+pub mod files;
 mod session;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -282,8 +284,12 @@ impl LanService {
         self.command(Command::Send { container_id });
     }
 
-    pub fn answer(&self, accept: bool) {
-        self.command(Command::Answer { accept });
+    pub fn send_files(&self, files: Vec<files::Outgoing>) {
+        self.command(Command::SendFiles { files });
+    }
+
+    pub fn answer(&self, accept: bool, target: Option<files::Target>) {
+        self.command(Command::Answer { accept, target });
     }
 
     pub fn disconnect(&self) {
@@ -328,9 +334,79 @@ pub fn lan_send(lan: State<'_, LanService>, container_id: String) {
     lan.send(container_id);
 }
 
+/// Send files and folders chosen on this device (desktop: paths from the
+/// system dialog).
 #[tauri::command]
-pub fn lan_answer(lan: State<'_, LanService>, accept: bool) {
-    lan.answer(accept);
+pub async fn lan_send_files(lan: State<'_, LanService>, paths: Vec<String>) -> AppResult<()> {
+    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let files = tokio::task::spawn_blocking(move || files::collect(&paths))
+        .await
+        .map_err(|error| AppError::Internal(error.to_string()))??;
+    lan.send_files(files);
+    Ok(())
+}
+
+/// Pick files with the Android system picker and send them. `false` means the
+/// picker was dismissed.
+#[tauri::command]
+pub async fn lan_send_device_files(
+    app: tauri::AppHandle,
+    lan: State<'_, LanService>,
+) -> AppResult<bool> {
+    #[cfg(target_os = "android")]
+    {
+        let files = crate::mobile_node::pick_files(&app).await?;
+        if files.is_empty() {
+            return Ok(false);
+        }
+        lan.send_files(files);
+        Ok(true)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, lan);
+        Err(AppError::Internal("device picker is Android-only".into()))
+    }
+}
+
+/// Answer the offer on screen. Accepted files go to `folder`, or by default to
+/// Downloads/NetSanctum (on Android through the shared Downloads collection).
+#[tauri::command]
+pub fn lan_answer(
+    app: tauri::AppHandle,
+    lan: State<'_, LanService>,
+    accept: bool,
+    folder: Option<String>,
+) -> AppResult<()> {
+    let target = if accept {
+        Some(files_target(&app, folder)?)
+    } else {
+        None
+    };
+    lan.answer(accept, target);
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+fn files_target(app: &tauri::AppHandle, _folder: Option<String>) -> AppResult<files::Target> {
+    let app = app.clone();
+    Ok(files::Target::Publish(Arc::new(move |path, relative| {
+        crate::mobile_node::publish_received_file(&app, path, relative)
+    })))
+}
+
+#[cfg(not(target_os = "android"))]
+fn files_target(app: &tauri::AppHandle, folder: Option<String>) -> AppResult<files::Target> {
+    use tauri::Manager;
+    let folder = match folder.filter(|folder| !folder.trim().is_empty()) {
+        Some(folder) => PathBuf::from(folder),
+        None => app
+            .path()
+            .download_dir()
+            .map_err(|error| AppError::Internal(format!("Нет папки «Загрузки»: {error}")))?
+            .join("NetSanctum"),
+    };
+    Ok(files::Target::Folder(folder))
 }
 
 #[tauri::command]

@@ -29,6 +29,7 @@ import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.os.Build
 import android.os.IBinder
 import android.os.Handler
@@ -83,6 +84,7 @@ import app.tauri.plugin.Plugin
 import app.tauri.plugin.PluginManager
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
@@ -127,6 +129,12 @@ class CreateShortcutArgs {
 @InvokeArg
 class VaultKeyArgs {
   lateinit var value: String
+}
+
+@InvokeArg
+class PublishFileArgs {
+  lateinit var path: String
+  lateinit var relativePath: String
 }
 
 @InvokeArg
@@ -308,6 +316,88 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         }
       } catch (_: ActivityNotFoundException) {
         invoke.reject("На устройстве нет приложения для выбора файлов")
+      }
+    }
+  }
+
+  /**
+   * Pick any number of documents to send over the LAN. Each comes back as an
+   * open descriptor handed over to Rust (`fd`, no copy made), or, when the
+   * provider cannot say how big it is, as a private copy (`path`). Resolves
+   * with `{ files }`, or with nothing when the picker was dismissed.
+   */
+  @Command
+  fun pickFiles(invoke: Invoke) {
+    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+      addCategory(Intent.CATEGORY_OPENABLE)
+      type = "*/*"
+      putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+    }
+    activity.runOnUiThread {
+      try {
+        PluginManager.startActivityForResult(intent) { result ->
+          val data = result.data
+          val clip = data?.clipData
+          val uris = if (clip != null) {
+            (0 until clip.itemCount).map { clip.getItemAt(it).uri }
+          } else {
+            listOfNotNull(data?.data)
+          }
+          if (result.resultCode != Activity.RESULT_OK || uris.isEmpty()) {
+            invoke.resolve()
+            return@startActivityForResult
+          }
+          fileExecutor.execute {
+            val detached = mutableListOf<Int>()
+            try {
+              val files = app.tauri.plugin.JSArray()
+              for (uri in uris) {
+                val item = app.tauri.plugin.JSObject()
+                item.put("name", DeviceFiles.displayName(activity, uri) ?: "file")
+                val descriptor = activity.contentResolver.openFileDescriptor(uri, "r")
+                  ?: throw IOException("the document cannot be read")
+                val size = descriptor.statSize
+                if (size >= 0) {
+                  val fd = descriptor.detachFd()
+                  detached.add(fd)
+                  item.put("fd", fd)
+                  item.put("size", size)
+                } else {
+                  descriptor.close()
+                  val copy = DeviceFiles.copyAnyIntoCache(activity, uri)
+                  item.put("path", copy.absolutePath)
+                  item.put("size", copy.length())
+                }
+                files.put(item)
+              }
+              invoke.resolve(app.tauri.plugin.JSObject().apply { put("files", files) })
+            } catch (error: Exception) {
+              detached.forEach { fd -> runCatching { ParcelFileDescriptor.adoptFd(fd).close() } }
+              invoke.reject("Не удалось открыть файл: ${error.message}")
+            }
+          }
+        }
+      } catch (_: ActivityNotFoundException) {
+        invoke.reject("На устройстве нет приложения для выбора файлов")
+      }
+    }
+  }
+
+  /** Put a file received over the LAN into Download/NetSanctum. */
+  @Command
+  fun publishReceivedFile(invoke: Invoke) {
+    val args = invoke.parseArgs(PublishFileArgs::class.java)
+    val source = File(args.path)
+    if (!DeviceFiles.isAppOwned(activity, source)) {
+      invoke.reject("Invalid received file")
+      return
+    }
+    fileExecutor.execute {
+      try {
+        val location = DeviceFiles.publishReceived(activity, source, args.relativePath)
+        invoke.resolve(app.tauri.plugin.JSObject().apply { put("location", location) })
+      } catch (error: Exception) {
+        invoke.reject("Не удалось сохранить в «Загрузки»: ${error.message}")
       }
     }
   }

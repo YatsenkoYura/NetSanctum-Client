@@ -112,7 +112,7 @@ async fn a_package_moves_only_after_the_receiver_accepts() {
             // A sealed package does not say what it is.
             assert_eq!(b.view().incoming_offer.unwrap().title, "Запечатанный пакет");
         }
-        b.service.answer(true);
+        b.service.answer(true, None);
         until("delivery", || {
             a.view().notice.as_deref() == Some("Пакет передан")
         })
@@ -129,7 +129,7 @@ async fn a_package_moves_only_after_the_receiver_accepts() {
         // Sending it again changes nothing on the other side.
         a.service.send(id);
         until("offer again", || b.view().incoming_offer.is_some()).await;
-        b.service.answer(true);
+        b.service.answer(true, None);
         until("second delivery", || {
             b.view().notice.as_deref() == Some("Этот пакет уже есть в библиотеке")
         })
@@ -167,7 +167,7 @@ async fn a_large_package_arrives_whole() {
     a.service.send(id.clone());
     until("offer", || b.view().incoming_offer.is_some()).await;
     assert!(b.view().incoming_offer.unwrap().size > 200_000);
-    b.service.answer(true);
+    b.service.answer(true, None);
     until("delivery", || b.packages() == 1).await;
     let got = nsp_store::get_package(b.data.path(), &id).unwrap();
     let mut reader = crate::nsp2::NspReader::open(got.file_path)
@@ -182,12 +182,87 @@ async fn a_declined_package_leaves_nothing_behind() {
     let (a, b) = paired().await;
     a.service.send(import(&a, "unsealed_sample.nsp"));
     until("offer", || b.view().incoming_offer.is_some()).await;
-    b.service.answer(false);
+    b.service.answer(false, None);
     until("refusal", || {
         a.view().notice.as_deref() == Some("Устройство отклонило пакет")
     })
     .await;
     assert_eq!(b.packages(), 0);
+    let staging = b.data.path().join(STAGING_DIR);
+    assert!(!staging.exists() || staging.read_dir().unwrap().next().is_none());
+}
+
+/// A folder with nested, empty and multi-frame files, plus a loose file.
+#[tokio::test]
+async fn files_and_folders_arrive_whole_and_in_shape() {
+    let (a, b) = paired().await;
+    assert!(a.view().peer_files && b.view().peer_files);
+    let source = tempfile::tempdir().unwrap();
+    let trip = source.path().join("Отпуск");
+    std::fs::create_dir_all(trip.join("день 1")).unwrap();
+    let big: Vec<u8> = (0..3_000_000_u32)
+        .map(|i| (i.wrapping_mul(40_503) >> 7) as u8)
+        .collect();
+    std::fs::write(trip.join("день 1/видео.bin"), &big).unwrap();
+    std::fs::write(trip.join("день 1/пусто"), b"").unwrap();
+    std::fs::write(trip.join("заметки.txt"), b"hello").unwrap();
+    let loose = source.path().join("loose.txt");
+    std::fs::write(&loose, b"loose").unwrap();
+    std::fs::write(source.path().join("empty-last"), b"").unwrap();
+
+    a.service
+        .send_files(files::collect(&[trip, loose, source.path().join("empty-last")]).unwrap());
+    until("offer", || b.view().incoming_offer.is_some()).await;
+    let offer = b.view().incoming_offer.unwrap();
+    assert_eq!((offer.files, offer.size), (5, big.len() as u64 + 10));
+    assert_eq!(offer.title, "5 файлов");
+    assert_eq!(a.view().waiting_title.as_deref(), Some("5 файлов"));
+
+    let inbox = tempfile::tempdir().unwrap();
+    b.service
+        .answer(true, Some(files::Target::Folder(inbox.path().into())));
+    until("delivery", || {
+        a.view().notice.as_deref() == Some("Файлы переданы")
+    })
+    .await;
+    let root = inbox.path();
+    assert_eq!(
+        std::fs::read(root.join("Отпуск/день 1/видео.bin")).unwrap(),
+        big
+    );
+    assert_eq!(
+        std::fs::read(root.join("Отпуск/заметки.txt")).unwrap(),
+        b"hello"
+    );
+    assert!(root.join("Отпуск/день 1/пусто").is_file());
+    assert!(root.join("empty-last").is_file());
+    assert_eq!(std::fs::read(root.join("loose.txt")).unwrap(), b"loose");
+    assert!(
+        b.view()
+            .notice
+            .unwrap()
+            .starts_with("Получено «5 файлов»: 5 файлов")
+    );
+    // Files do not enter the package library.
+    assert_eq!(b.packages(), 0);
+    let staging = b.data.path().join(STAGING_DIR);
+    assert!(staging.read_dir().unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn declined_files_leave_nothing_behind() {
+    let (a, b) = paired().await;
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("a.txt"), b"a").unwrap();
+    a.service
+        .send_files(files::collect(&[source.path().join("a.txt")]).unwrap());
+    until("offer", || b.view().incoming_offer.is_some()).await;
+    assert_eq!(b.view().incoming_offer.unwrap().title, "a.txt");
+    b.service.answer(false, None);
+    until("refusal", || {
+        a.view().notice.as_deref() == Some("Устройство отклонило файлы")
+    })
+    .await;
     let staging = b.data.path().join(STAGING_DIR);
     assert!(!staging.exists() || staging.read_dir().unwrap().next().is_none());
 }

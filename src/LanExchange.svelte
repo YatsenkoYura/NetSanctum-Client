@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { open as pickPaths } from "@tauri-apps/plugin-dialog";
   import { onDestroy, onMount } from "svelte";
   import {
     lanAnswer,
@@ -6,6 +7,8 @@
     lanConnect,
     lanDisconnect,
     lanSend,
+    lanSendDeviceFiles,
+    lanSendFiles,
     lanStart,
     lanStatus,
     lanStop,
@@ -21,6 +24,7 @@
   export let onReceived: () => void;
   export let onStatus: (status: LanStatus | null) => void = () => {};
   export let onStop: () => void;
+  export let mobile = false;
 
   let status: LanStatus | null = null;
   let error = "";
@@ -55,6 +59,27 @@
     } catch (cause) {
       error = describe(cause);
     }
+  }
+
+  // Desktop: files or one folder from the system dialog; Android: documents
+  // from the system picker, read in place.
+  async function sendFiles(folder: boolean) {
+    if (mobile) {
+      await run(lanSendDeviceFiles);
+      return;
+    }
+    const picked = await pickPaths({
+      multiple: !folder,
+      directory: folder,
+      title: folder ? "Папка для отправки" : "Файлы для отправки",
+    });
+    const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
+    if (paths.length) await run(() => lanSendFiles(paths));
+  }
+
+  async function acceptInto() {
+    const folder = await pickPaths({ directory: true, multiple: false, title: "Куда сохранить файлы" });
+    if (typeof folder === "string") await run(() => lanAnswer(true, folder));
   }
 
   async function connect(target: string) {
@@ -170,17 +195,35 @@
           <button type="button" class="btn sm" on:click={() => run(lanDisconnect)}>Отключиться</button>
         </div>
         {#if session.incoming_offer}
+          {@const offer = session.incoming_offer}
           <div class="card-body offer" role="alert">
-            <div>
-              <b>Вам передают «{session.incoming_offer.title}»</b>
-              <span class="muted small">
-                {size(session.incoming_offer.size)}{session.incoming_offer.sealed ? " · с паролем" : ""}
-              </span>
-            </div>
-            <div class="two">
-              <button type="button" class="btn pri" on:click={() => run(() => lanAnswer(true))}>Принять</button>
-              <button type="button" class="btn" on:click={() => run(() => lanAnswer(false))}>Отклонить</button>
-            </div>
+            {#if offer.files > 0}
+              <div>
+                <b>Вам передают файлы: «{offer.title}»</b>
+                <span class="muted small">{offer.files} шт. · {size(offer.size)}</span>
+              </div>
+              <ul class="file-sample">
+                {#each offer.sample as path}<li>{path}</li>{/each}
+                {#if offer.files > offer.sample.length}<li class="muted">и ещё {offer.files - offer.sample.length}</li>{/if}
+              </ul>
+              <div class="small muted">Сохранятся в «Загрузки/NetSanctum»{mobile ? "" : " или в папку, которую вы выберете"}. Существующие файлы не заменяются.</div>
+              <div class="row-actions">
+                <button type="button" class="btn pri" on:click={() => run(() => lanAnswer(true))}>Принять</button>
+                {#if !mobile}<button type="button" class="btn" on:click={acceptInto}>Сохранить в…</button>{/if}
+                <button type="button" class="btn" on:click={() => run(() => lanAnswer(false))}>Отклонить</button>
+              </div>
+            {:else}
+              <div>
+                <b>Вам передают «{offer.title}»</b>
+                <span class="muted small">
+                  {size(offer.size)}{offer.sealed ? " · с паролем" : ""}
+                </span>
+              </div>
+              <div class="two">
+                <button type="button" class="btn pri" on:click={() => run(() => lanAnswer(true))}>Принять</button>
+                <button type="button" class="btn" on:click={() => run(() => lanAnswer(false))}>Отклонить</button>
+              </div>
+            {/if}
           </div>
         {/if}
         {#if session.waiting_title}
@@ -192,6 +235,11 @@
               {session.transfer.incoming ? "Принимаю" : "Отправляю"} «{session.transfer.title}»:
               {size(session.transfer.done)} из {size(session.transfer.total)}
             </div>
+            {#if session.transfer.count > 0}
+              <div class="small muted ellipsis">
+                файл {session.transfer.index} из {session.transfer.count}{session.transfer.file ? ` · ${session.transfer.file}` : ""}
+              </div>
+            {/if}
             <div class="bar">
               <i style:width="{session.transfer.total ? (session.transfer.done / session.transfer.total) * 100 : 0}%"></i>
             </div>
@@ -200,6 +248,26 @@
         {#if session.notice}
           <div class="card-body small accent" role="status">{session.notice}</div>
         {/if}
+      </article>
+      <article class="card">
+        <div class="card-head">
+          <div class="card-title">
+            <b>Отправить файлы</b>
+            <small>
+              {session.peer_files
+                ? mobile
+                  ? "Любые файлы с этого устройства, сколько угодно за раз"
+                  : "Любые файлы или папка целиком, с вложенными папками"
+                : "На втором устройстве старая версия NetSanctum: обновите её, чтобы передавать файлы"}
+            </small>
+          </div>
+          {#if session.peer_files}
+            <div class="row-actions">
+              <button type="button" class="btn sm" disabled={busy} on:click={() => sendFiles(false)}>{mobile ? "Выбрать файлы…" : "Файлы…"}</button>
+              {#if !mobile}<button type="button" class="btn sm" disabled={busy} on:click={() => sendFiles(true)}>Папка…</button>{/if}
+            </div>
+          {/if}
+        </div>
       </article>
       <article class="card">
         <div class="card-head">

@@ -292,3 +292,100 @@ pub async fn save_nsp_to_device<R: Runtime>(
         .map_err(|error| AppError::Storage(error.to_string()))?;
     Ok(saved.map(|saved| saved.location))
 }
+
+#[derive(Deserialize)]
+struct PickedFiles {
+    files: Vec<PickedFile>,
+}
+
+/// A document from the picker: an open descriptor this process now owns, or,
+/// when the provider cannot tell its size, a private copy in the cache.
+#[derive(Deserialize)]
+struct PickedFile {
+    name: String,
+    size: i64,
+    fd: Option<i32>,
+    path: Option<String>,
+}
+
+/// Let the user pick any number of documents to send over the LAN. Nothing is
+/// copied when the provider gives an ordinary file: its descriptor is read as
+/// is. An empty list means the picker was dismissed.
+pub async fn pick_files<R: Runtime>(
+    app: &AppHandle<R>,
+) -> AppResult<Vec<crate::lan::files::Outgoing>> {
+    use crate::lan::files::{Entry, Outgoing, Source, clean_component, unique};
+    use std::os::fd::FromRawFd;
+
+    let picked: Option<PickedFiles> = app
+        .state::<MobileNodePlugin<R>>()
+        .0
+        .run_mobile_plugin_async("pickFiles", ())
+        .await
+        .map_err(|error| AppError::Storage(error.to_string()))?;
+    let Some(picked) = picked else {
+        return Ok(Vec::new());
+    };
+    // Take ownership of every descriptor first, so each is closed on any way out.
+    let mut out = Vec::new();
+    let mut taken = std::collections::HashSet::new();
+    for file in picked.files {
+        let source = match (file.fd, file.path) {
+            // SAFETY: the plugin detached this descriptor for us and keeps no copy.
+            (Some(fd), _) if fd >= 0 => Source::Open(unsafe { std::fs::File::from_raw_fd(fd) }),
+            (_, Some(path)) => Source::Temporary(tempfile::TempPath::from_path(path)),
+            _ => continue,
+        };
+        let size = match &source {
+            Source::Open(open) => open
+                .metadata()
+                .map(|meta| meta.len())
+                .unwrap_or(file.size.max(0) as u64),
+            _ => file.size.max(0) as u64,
+        };
+        let name = unique(&clean_component(&file.name), |candidate| {
+            !taken.contains(candidate)
+        });
+        taken.insert(name.clone());
+        out.push(Outgoing {
+            entry: Entry { path: name, size },
+            source: Some(source),
+        });
+    }
+    if out.len() > crate::lan::files::MAX_FILES {
+        return Err(AppError::Internal(format!(
+            "За раз можно передать не больше {} файлов",
+            crate::lan::files::MAX_FILES
+        )));
+    }
+    Ok(out)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublishFilePayload<'a> {
+    path: &'a str,
+    relative_path: &'a str,
+}
+
+/// Put one received file into Download/NetSanctum/<its folders>. Blocks until
+/// it is written; returns where it went.
+pub fn publish_received_file<R: Runtime>(
+    app: &AppHandle<R>,
+    path: &std::path::Path,
+    relative_path: &str,
+) -> AppResult<String> {
+    let path = path.to_string_lossy();
+    let saved: SavedLocation = app
+        .state::<MobileNodePlugin<R>>()
+        .0
+        .run_mobile_plugin(
+            "publishReceivedFile",
+            PublishFilePayload {
+                path: &path,
+                relative_path,
+            },
+        )
+        .map_err(|error| AppError::Storage(error.to_string()))?;
+    Ok(saved.location)
+}
