@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,6 @@ use zeroize::Zeroizing;
 use crate::config::{ConfigStore, StoredConfig, normalize_node_url};
 use crate::credentials::CredentialStore;
 use crate::error::{AppError, AppResult};
-use crate::library::Library;
 use crate::node::{DesktopSession, NodeClient, SessionCredential};
 
 #[derive(Debug, Deserialize)]
@@ -34,7 +33,7 @@ pub enum ConnectionStatus {
     CredentialsInvalid,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub enum ActiveView {
     Desktop,
     Node,
@@ -72,7 +71,6 @@ pub struct AppState {
     config_store: ConfigStore,
     credentials: CredentialStore,
     node_client: NodeClient,
-    library: Arc<Library>,
     config: Mutex<Option<StoredConfig>>,
     session: Mutex<Option<ActiveSession>>,
     master_token: Mutex<Option<Zeroizing<String>>>,
@@ -107,12 +105,11 @@ impl AppState {
         let config_store = ConfigStore::new(data_dir);
         let config = config_store.load()?;
         let credentials = CredentialStore::new(data_dir);
-        let library = Arc::new(Library::open(data_dir)?);
+        crate::library::prepare(data_dir)?;
         Ok(Self {
             config_store,
             credentials,
             node_client: NodeClient::new()?,
-            library,
             config: Mutex::new(config),
             session: Mutex::new(None),
             master_token: Mutex::new(None),
@@ -388,10 +385,6 @@ impl AppState {
         if let Ok(mut downloads) = self.active_downloads.lock() {
             downloads.remove(manifest_url);
         }
-    }
-
-    pub fn library(&self) -> &Library {
-        &self.library
     }
 
     pub fn data_dir(&self) -> &Path {

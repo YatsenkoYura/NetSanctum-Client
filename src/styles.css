@@ -336,6 +336,30 @@ input[type="radio"] {
   background: linear-gradient(var(--accent), var(--accent)) 18px center / 12px 12px no-repeat;
 }
 
+.permissions {
+  display: grid;
+  gap: 10px;
+}
+
+.permissions h3 {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.permissions small {
+  display: block;
+}
+
+.standard summary {
+  padding: 12px 16px;
+  cursor: pointer;
+}
+
+.narrow-only {
+  display: none;
+}
+
 .check small {
   display: block;
   color: var(--muted);
@@ -991,6 +1015,35 @@ input[type="radio"] {
   padding-bottom: 10px;
 }
 
+.card-open {
+  display: flex;
+  flex: 1 1 200px;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  margin: -14px 0 -14px -16px;
+  padding: 14px 0 14px 16px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.card-open:hover b {
+  color: var(--accent);
+}
+
+.card-open > :last-child {
+  color: var(--muted);
+  transition: transform 0.15s;
+}
+
+.card-open[aria-expanded="true"] > :last-child {
+  transform: rotate(90deg);
+}
+
 .card-title {
   flex: 1 1 200px;
 }
@@ -1367,6 +1420,10 @@ input[type="radio"] {
     flex: 1;
     min-width: 0;
     margin: 8px 8px 8px 0;
+  }
+
+  .narrow-only {
+    display: inline-flex;
   }
 
   .tabs {

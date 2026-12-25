@@ -11,22 +11,19 @@
     listModules,
     offerModule,
     openModule,
-    permissionText,
+    listPermissions,
+    permissionGroups,
     setModuleEnabled,
     setModulePermission,
     uninstallModule,
     type InstalledModule,
     type ModuleOffer,
-    type ModulePermission,
+    type AskedPermission,
+    type PermissionInfo,
   } from "./modules";
   import type { ClientModule, ModuleHost, ModuleStatus } from "./modules/types";
   import {
     bootstrap,
-    bindDriveWorkspace,
-    mirrorDriveWorkspace,
-    listDriveMounts,
-    planDriveSync,
-    unlinkDriveWorkspace,
     connectNode,
     createModuleShortcut,
     deleteNspPackage,
@@ -59,11 +56,6 @@
     unlockShortcut,
     unlockVault,
     type ConnectionState,
-    type DriveChange,
-    type DriveMount,
-    type DriveSyncPlan,
-    type DriveMirrorDirection,
-    type DriveMirrorPreview,
     type ImportNspResult,
     type ModuleShortcutTarget,
     type NodeTheme,
@@ -94,16 +86,6 @@
     message: null,
   };
   let packages: NspPackage[] = [];
-  let driveMounts: DriveMount[] = [];
-  let drivePlans: Record<string, DriveSyncPlan> = {};
-  let driveBusy = "";
-  let driveSyncMessage = "";
-  let pendingDriveBind: { workspaceId: number; workspaceTitle: string } | null = null;
-  let driveBindPath = "";
-  let driveBindError = "";
-  let driveBindBusy = false;
-  let mirrorMount: DriveMount | null = null;
-  let mirrorDirection: DriveMirrorDirection | null = null;
   let nodeUrl = "";
   let masterToken = "";
   let vaultPassword = "";
@@ -150,8 +132,6 @@
   let toastTimer: number | undefined;
   let enabledIds = new Set<string>();
   let installedModules: InstalledModule[] = [];
-  /** The installed module whose settings are unfolded. */
-  let moduleSettingsId = "";
   let moduleBusy = "";
   const moduleStatus = derived(
     clientModules.map((module) => module.status),
@@ -172,7 +152,6 @@
   const views: Record<View, string> = {
     packages: "Пакеты",
     downloads: "Загрузки",
-    drive: "Drive",
     node: "Узел",
     modules: "Модули",
     ...Object.fromEntries(clientModules.map((module) => [module.id, module.title])),
@@ -180,7 +159,6 @@
   const icons: Record<string, string> = {
     packages: '<path d="M3 7l9-4 9 4v10l-9 4-9-4z"/><path d="M3 7l9 4 9-4M12 11v10"/>',
     downloads: '<path d="M12 3v12m-5-5l5 5 5-5M4 21h16"/>',
-    drive: '<path d="M20 11a8 8 0 0 0-14.3-4.9L4 8m0-5v5h5M4 13a8 8 0 0 0 14.3 4.9L20 16m0 5v-5h-5"/>',
     modules: '<rect x="4" y="4" width="7" height="7" rx="1"/><rect x="4" y="13" width="7" height="7" rx="1"/><rect x="13" y="13" width="7" height="7" rx="1"/><path d="M16.5 4v7M13 7.5h7"/>',
     ...Object.fromEntries(clientModules.map((module) => [module.id, module.icon])),
     node: '<rect x="3" y="4" width="18" height="7" rx="1"/><rect x="3" y="13" width="18" height="7" rx="1"/><path d="M7 7.5h.01M7 16.5h.01"/>',
@@ -188,6 +166,7 @@
     lock: '<rect x="5" y="11" width="14" height="10" rx="1"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
     close: '<path d="M6 6l12 12M18 6L6 18"/>',
     open: '<path d="M14 4h6v6M20 4l-9 9M18 14v6H4V6h6"/>',
+    chevron: '<path d="m9 6 6 6-6 6"/>',
     plus: '<path d="M12 5v14M5 12h14"/>',
     edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
   };
@@ -198,7 +177,6 @@
       connection = state.connection;
       await reloadModules();
       packages = await listNspPackages();
-      driveMounts = await listDriveMounts();
       vaultExists = state.vault_exists;
       nodeUrl = connection.node_url ?? "";
       mobile = mobilePlatform;
@@ -248,30 +226,10 @@
       themeId = event.payload.id;
     });
     void getTheme().then((theme) => (themeId = theme.id), () => {});
-    const unlistenDriveStatus = listen<{ status: string; workspace_id: number; message?: string }>(
-      "drive-sync-status",
-      (event) => {
-        driveSyncMessage =
-          event.payload.message ??
-          (event.payload.status === "complete" ? "Синхронизация завершена" : "Синхронизация выполняется…");
-      },
-    );
-    const unlistenDriveBind = listen<{ workspaceId: number; workspaceTitle: string }>(
-      "drive-bind-requested",
-      async (event) => {
-        error = "";
-        view = "drive";
-        driveMounts = await listDriveMounts();
-        const existing = findMount(event.payload.workspaceId);
-        if (existing) {
-          await requestDriveSync(existing);
-          return;
-        }
-        pendingDriveBind = event.payload;
-        driveBindPath = "";
-        driveBindError = "";
-      },
-    );
+    const unlistenDriveNeeded = listen<string>("drive-module-needed", (event) => {
+      view = "modules";
+      error = `Узел просит открыть Drive. Установите модуль Drive из файла или включите его. (${event.payload})`;
+    });
     const handleDownloadRequest = (event: Event) => {
       const manifestUrl = (event as CustomEvent<unknown>).detail;
       if (typeof manifestUrl !== "string") return;
@@ -311,8 +269,7 @@
         unlistenPromptClose,
         unlistenConnection,
         unlistenTheme,
-        unlistenDriveBind,
-        unlistenDriveStatus,
+        unlistenDriveNeeded,
       ]) {
         void stop.then((off) => off());
       }
@@ -326,6 +283,7 @@
 
   function go(next: View) {
     view = next;
+    refreshModules();
     paletteOpen = false;
     if (next === "packages") groupFilter = "*";
   }
@@ -518,133 +476,6 @@
     }
   }
 
-  // ---------- drive ----------
-
-  function driveKey(mount: DriveMount): string {
-    return `${mount.node_origin}\n${mount.workspace_id}`;
-  }
-
-  function findMount(workspaceId: number): DriveMount | undefined {
-    const currentOrigin = connection.node_url ? normalizedNode(connection.node_url) : "";
-    return (
-      driveMounts.find(
-        (m) => (currentOrigin ? normalizedNode(m.node_origin) === currentOrigin : true) && m.workspace_id === workspaceId,
-      ) ?? driveMounts.find((m) => m.workspace_id === workspaceId)
-    );
-  }
-
-  function changeDriveFolder(mount: DriveMount) {
-    mirrorMount = null;
-    pendingDriveBind = { workspaceId: mount.workspace_id, workspaceTitle: mount.workspace_title };
-    driveBindPath = mount.local_path;
-    driveBindError = "";
-  }
-
-  async function checkDrive(mount: DriveMount) {
-    const key = driveKey(mount);
-    driveBusy = key;
-    error = "";
-    try {
-      drivePlans = { ...drivePlans, [key]: await planDriveSync(mount.node_origin, mount.workspace_id) };
-    } catch (cause) {
-      error = describeError(cause);
-    } finally {
-      driveBusy = "";
-    }
-  }
-
-  async function requestDriveSync(mount: DriveMount) {
-    const key = driveKey(mount);
-    driveBusy = key;
-    error = "";
-    driveSyncMessage = "";
-    try {
-      const plan = await planDriveSync(mount.node_origin, mount.workspace_id);
-      drivePlans = { ...drivePlans, [key]: plan };
-      mirrorDirection = plan.local_changes > plan.remote_changes ? "pc_to_server" : "server_to_pc";
-      mirrorMount = mount;
-    } catch (cause) {
-      error = describeError(cause);
-    } finally {
-      driveBusy = "";
-    }
-  }
-
-  function previewWork(p: DriveMirrorPreview): number {
-    return p.files_to_copy + p.folders_to_create + p.files_to_replace + p.folders_to_replace + p.files_to_delete + p.folders_to_delete;
-  }
-
-  function previewDestructive(p: DriveMirrorPreview): number {
-    return p.files_to_replace + p.folders_to_replace + p.files_to_delete + p.folders_to_delete;
-  }
-
-  let mirrorError = "";
-  async function syncDrive(mount: DriveMount, direction: DriveMirrorDirection) {
-    const key = driveKey(mount);
-    driveBusy = key;
-    mirrorError = "";
-    try {
-      const snapshot = drivePlans[key]?.snapshot_id;
-      if (!snapshot) throw new Error("План синхронизации устарел. Сравните ещё раз.");
-      const result = await mirrorDriveWorkspace(mount.node_origin, mount.workspace_id, direction, snapshot);
-      mirrorMount = null;
-      driveSyncMessage = `Точная копия создана: скопировано ${result.copied_files}, заменено ${result.replaced_files}, удалено ${result.deleted_files} файлов.`;
-      showToast(driveSyncMessage);
-      drivePlans = { ...drivePlans, [key]: await planDriveSync(mount.node_origin, mount.workspace_id) };
-      driveMounts = await listDriveMounts();
-    } catch (cause) {
-      mirrorError = describeError(cause);
-    } finally {
-      driveBusy = "";
-    }
-  }
-
-  async function submitDriveBind() {
-    if (driveBindBusy || !pendingDriveBind) return;
-    const path = driveBindPath.trim();
-    if (!path) {
-      driveBindError = "Укажите путь к локальной папке.";
-      return;
-    }
-    const target = pendingDriveBind;
-    driveBindBusy = true;
-    driveBindError = "";
-    try {
-      await bindDriveWorkspace(target.workspaceId, target.workspaceTitle, path);
-      driveMounts = await listDriveMounts();
-      pendingDriveBind = null;
-      const mounted = findMount(target.workspaceId);
-      if (mounted) await requestDriveSync(mounted);
-    } catch (cause) {
-      driveBindError = describeError(cause);
-    } finally {
-      driveBindBusy = false;
-    }
-  }
-
-  function unbindDrive(mount: DriveMount) {
-    void ask({
-      title: `Отвязать «${mount.workspace_title}»?`,
-      text: "Синхронизация прекратится. Файлы в локальной папке и на узле останутся.",
-      ok: "Отвязать",
-      danger: true,
-      run: async () => {
-        await unlinkDriveWorkspace(mount.node_origin, mount.workspace_id);
-        driveMounts = await listDriveMounts();
-        const { [driveKey(mount)]: _, ...rest } = drivePlans;
-        drivePlans = rest;
-      },
-    });
-  }
-
-  function changeLabel(change: DriveChange): { side: string; text: string } {
-    const a = change.action;
-    if (a.startsWith("Conflict")) return { side: "conflict", text: "⚠ конфликт" };
-    if (a.startsWith("Push")) return { side: "push", text: a === "PushDelete" ? "↑ удалить на узле" : "↑ на узел" };
-    if (a.startsWith("Pull")) return { side: "pull", text: a === "PullDelete" ? "↓ удалить здесь" : "↓ с узла" };
-    return { side: "", text: a === "FastForward" ? "= совпадает" : a };
-  }
-
   // ---------- library ----------
 
   function packageGroup(item: NspPackage): string {
@@ -678,9 +509,8 @@
   $: selected = packages.find((item) => item.container_id === selectedId) ?? null;
   $: allShownChecked = shown.length > 0 && shown.every((item) => checked.has(item.container_id));
   $: downloading = downloadStatus?.status === "downloading" ? downloadStatus : null;
-  $: driveChanged = Object.values(drivePlans).filter((p) => p.local_changes + p.remote_changes + p.conflicts.length > 0).length;
   $: activeModules = clientModules.filter((module) => enabledIds.has(module.id));
-  $: tabOrder = ["packages", "downloads", "drive", ...activeModules.map((module) => module.id), ...(installedModules.length ? ["modules"] : []), "node"];
+  $: tabOrder = ["packages", "downloads", ...activeModules.map((module) => module.id), ...(installedModules.length ? ["modules"] : []), "node"];
   $: moduleHost = {
     mobile,
     packages,
@@ -1000,7 +830,37 @@
     go(module.id);
   }
 
+  /** All there are, from the core. */
+  let permissions: PermissionInfo[] = [];
+
+  /** The module whose permissions are unfolded. */
+  let openedModule = "";
+
+  function toggleDetails(id: string) {
+    openedModule = openedModule === id ? "" : id;
+    refreshModules();
+  }
+
+  /** What a module asks for, in the order of the standard. */
+  function askedByGroup(asked: AskedPermission[], standard: PermissionInfo[]) {
+    return Object.entries(permissionGroups)
+      .map(([id, title]) => ({
+        id,
+        title,
+        items: standard
+          .filter((about) => about.group === id)
+          .flatMap((about) => asked.filter((one) => one.id === about.id).map((one) => ({ about, asked: one }))),
+      }))
+      .filter((group) => group.items.length > 0);
+  }
+
+  // The times of the last use move on while a module is open.
+  function refreshModules() {
+    if (view === "modules" && !moduleBusy) void reloadModules().catch(() => {});
+  }
+
   async function reloadModules() {
+    if (permissions.length === 0) permissions = await listPermissions();
     const all = await listModules();
     enabledIds = new Set(all.filter((module) => module.enabled).map((module) => module.id));
     installedModules = all.filter((module): module is InstalledModule => module.installed !== null);
@@ -1025,11 +885,16 @@
       await reloadModules();
     });
 
+  async function toggleModule(id: string, input: HTMLInputElement) {
+    await switchModule(id, input.checked);
+    input.checked = enabledIds.has(id);
+  }
+
   // The switch shows what the core answers, so a refused change springs back.
-  async function switchPermission(id: string, permission: ModulePermission, input: HTMLInputElement) {
+  async function switchPermission(id: string, permission: string, input: HTMLInputElement) {
     await withModule(id, () => setModulePermission(id, permission, input.checked));
     await reloadModules().catch((cause) => (error = describeError(cause)));
-    input.checked = installedModules.some((module) => module.id === id && module.installed.granted.includes(permission));
+    input.checked = installedModules.some((module) => module.id === id && module.installed.permissions.some((asked) => asked.id === permission && asked.granted));
   }
 
   const openInstalled = (module: InstalledModule) => withModule(module.id, () => openModule(module.id));
@@ -1053,15 +918,18 @@
 
   function askToInstall(offer: ModuleOffer) {
     const update = offer.installed_version !== null;
-    const wants = offer.permissions.map((permission) => `«${permissionText[permission].title}»`).join(", ");
+    const wants = permissions
+      .filter((about) => about.id in offer.permissions)
+      .map((about) => `• ${about.title}${about.danger ? " (опасное)" : ""}: ${offer.permissions[about.id]}`)
+      .join("\n");
     return ask({
       title: update ? `Обновить «${offer.title}»?` : `Установить «${offer.title}»?`,
       text: [
         offer.description,
         update ? `Версия ${offer.installed_version || "неизвестна"} → ${offer.version}. Данные модуля сохранятся.` : `Версия ${offer.version}.`,
         wants
-          ? `Просит доступ: ${wants}. ${update ? "После обновления всё снова выключено" : "Сейчас всё выключено"}: включить можно в настройках модуля.`
-          : "Доступов не просит.",
+          ? `Просит разрешения:\n${wants}\n${update ? "После обновления все снова выключены" : "Сейчас все выключены"}: включить можно в разделе «Модули».`
+          : "Разрешений не просит.",
         "Клиент не проверяет, кто автор: ставьте только модули, которым доверяете.",
       ]
         .filter(Boolean)
@@ -1069,8 +937,8 @@
       ok: update ? "Обновить" : "Установить",
       run: async () => {
         await answerModuleOffer(offer.id, true);
+        openedModule = offer.id;
         await reloadModules();
-        moduleSettingsId = offer.id;
         showToast(update ? `«${offer.title}» обновлён` : `«${offer.title}» установлен`);
       },
       cancel: () => void answerModuleOffer(offer.id, false),
@@ -1277,13 +1145,11 @@
     }
     if (event.key === "Escape") {
       if (dialog) closeDialog();
-      else if (pendingDriveBind) pendingDriveBind = null;
-      else if (mirrorMount) mirrorMount = null;
       else if (selectedId) selectedId = "";
       return;
     }
     const target = event.target as HTMLElement | null;
-    if (dialog || pendingDriveBind || mirrorMount || shortcutTarget) return;
+    if (dialog || shortcutTarget) return;
     if (target && /^(INPUT|SELECT|TEXTAREA)$/.test(target.tagName)) return;
     if (view !== "packages") return;
     if (event.key === "/") {
@@ -1394,10 +1260,6 @@
           <button type="button" class:on={view === "downloads"} on:click={() => go("downloads")}>
             {@html icon("downloads")} Загрузки
             {#if downloading}<span class="badge">{Math.round(downloading.progress * 100)}%</span>{/if}
-          </button>
-          <button type="button" class:on={view === "drive"} on:click={() => go("drive")}>
-            {@html icon("drive")} Drive
-            {#if driveChanged}<span class="badge">{driveChanged}</span>{:else}<span class="count">{driveMounts.length}</span>{/if}
           </button>
           {#each activeModules as module (module.id)}
             {@const badge = $moduleStatus[module.id].badge}
@@ -1580,71 +1442,6 @@
               <p class="note">Журнал этого запуска пуст.</p>
             {/if}
           </div>
-        {:else if view === "drive"}
-          <div class="head">
-            <h1>Drive</h1>
-            <span class="spacer"></span>
-            <span class="note">Папка привязывается на узле: кнопка синхронизации в Drive</span>
-          </div>
-          <div class="section cards">
-            {#if !connected}
-              <div class="note-line">Проверка и синхронизация работают, когда узел подключён.</div>
-            {/if}
-            {#if driveSyncMessage}<div class="note-line" role="status">{driveSyncMessage}</div>{/if}
-            {#each driveMounts as mount (driveKey(mount))}
-              {@const key = driveKey(mount)}
-              {@const plan = drivePlans[key]}
-              <article class="card">
-                <div class="card-head">
-                  <div class="card-title">
-                    <b>{mount.workspace_title}</b>
-                    <small class="mono">{mount.local_path} · rev {mount.base_revision} · {mount.last_synced_at ? `синхр. ${mount.last_synced_at}` : "ещё не синхронизировалась"}</small>
-                  </div>
-                  {#if driveBusy === key}
-                    <span class="tag acc">сравниваю…</span>
-                  {:else if !plan}
-                    <span class="tag">не проверено</span>
-                  {:else if plan.conflicts.length}
-                    <span class="tag bad">конфликтов: {plan.conflicts.length}</span>
-                  {:else if plan.local_changes + plan.remote_changes}
-                    <span class="tag warn">изменений: {plan.local_changes + plan.remote_changes}</span>
-                  {:else}
-                    <span class="tag acc">совпадает</span>
-                  {/if}
-                </div>
-                <div class="card-row actions">
-                  <button type="button" class="btn pri sm" disabled={driveBusy === key || !connected} on:click={() => requestDriveSync(mount)}>Синхронизировать…</button>
-                  <button type="button" class="btn sm" disabled={driveBusy === key || !connected} on:click={() => checkDrive(mount)}>Проверить изменения</button>
-                  <button type="button" class="btn sm" disabled={driveBusy === key} on:click={() => changeDriveFolder(mount)}>Папка…</button>
-                  <button type="button" class="btn sm ghost bad" disabled={driveBusy === key} on:click={() => unbindDrive(mount)}>Отвязать</button>
-                </div>
-                {#if plan}
-                  <div class="card-body">
-                    <div class="stats">
-                      <div class="stat"><b>{plan.local_changes}</b><span>изменено на этом устройстве</span></div>
-                      <div class="stat"><b>{plan.remote_changes}</b><span>изменено на узле</span></div>
-                      <div class="stat"><b>{plan.conflicts.length}</b><span>конфликтов</span></div>
-                      <div class="stat"><b>{plan.head_revision}</b><span>ревизия узла</span></div>
-                    </div>
-                    {#if plan.changes.length + plan.conflicts.length}
-                      <div class="changes">
-                        {#each [...plan.conflicts, ...plan.changes] as change}
-                          {@const label = changeLabel(change)}
-                          <span class={label.side}>{label.text}</span><span>{change.relative_path}</span>
-                        {/each}
-                      </div>
-                    {:else}
-                      <div class="small muted">Папка и узел совпадают.</div>
-                    {/if}
-                  </div>
-                {/if}
-              </article>
-            {:else}
-              <article class="card">
-                <div class="empty">Синхронизируемых папок пока нет. Откройте Drive на узле и нажмите кнопку синхронизации, чтобы выбрать локальную папку.</div>
-              </article>
-            {/each}
-          </div>
         {:else if view === "node"}
           <div class="head">
             <h1>Узел</h1>
@@ -1794,13 +1591,28 @@
               {@const on = enabledIds.has(module.id)}
               <article class="card">
                 <div class="card-head">
-                  {@html icon(module.id)}
-                  <div class="card-title"><b>{module.title}</b><small>{module.description}</small></div>
-                  {#if on}<button type="button" class="btn sm" on:click={() => go(module.id)}>Открыть</button>{/if}
-                  <button type="button" class="btn sm" class:pri={!on} disabled={moduleBusy !== ""} on:click={() => switchModule(module.id, !on)}>
-                    {on ? "Выключить" : "Включить"}
+                  <button type="button" class="card-open" aria-expanded={openedModule === module.id} on:click={() => toggleDetails(module.id)}>
+                    {@html icon(module.id)}
+                    <span class="card-title"><b>{module.title}</b><small>{module.description}</small></span>
+                    {@html icon("chevron")}
                   </button>
+                  <label class="check" title={on ? "Выключить модуль" : "Включить модуль"}>
+                    <input
+                      class="switch"
+                      type="checkbox"
+                      role="switch"
+                      aria-label="Модуль «{module.title}» включён"
+                      checked={on}
+                      disabled={moduleBusy !== ""}
+                      on:change={(event) => toggleModule(module.id, event.currentTarget)}
+                    />
+                  </label>
                 </div>
+                {#if openedModule === module.id}
+                  <div class="card-body">
+                    <div class="small muted">Это часть самого клиента, отдельных разрешений у неё нет: её можно только выключить целиком.</div>
+                  </div>
+                {/if}
               </article>
             {/each}
             {#each installedModules as module (module.id)}
@@ -1808,62 +1620,95 @@
               {@const info = module.installed}
               <article class="card">
                 <div class="card-head">
-                  {@html icon("modules")}
-                  <div class="card-title">
-                    <b>{info.title}</b>
-                    <small>{info.broken ? "Файл модуля повреждён: установите его заново" : info.description}</small>
-                  </div>
+                  <button type="button" class="card-open" aria-expanded={openedModule === module.id} on:click={() => toggleDetails(module.id)}>
+                    {@html icon("modules")}
+                    <span class="card-title">
+                      <b>{info.title}</b>
+                      <small>{info.broken ? "Файл модуля повреждён: установите его заново" : info.description}</small>
+                      {#if info.permissions.length}
+                        <small>Разрешено {info.permissions.filter((asked) => asked.granted).length} из {info.permissions.length}</small>
+                      {/if}
+                    </span>
+                    {@html icon("chevron")}
+                  </button>
                   {#if !info.broken}
-                    {#if on}<button type="button" class="btn sm" disabled={moduleBusy !== ""} on:click={() => openInstalled(module)}>Открыть</button>{/if}
-                    <button type="button" class="btn sm" class:pri={!on} disabled={moduleBusy !== ""} on:click={() => switchModule(module.id, !on)}>
-                      {on ? "Выключить" : "Включить"}
-                    </button>
+                    {#if on}
+                      <!-- A phone has no side menu to open it from. -->
+                      <button type="button" class="btn sm narrow-only" disabled={moduleBusy !== ""} on:click={() => openInstalled(module)}>Открыть</button>
+                    {/if}
+                    <label class="check" title={on ? "Выключить модуль" : "Включить модуль"}>
+                      <input
+                        class="switch"
+                        type="checkbox"
+                        role="switch"
+                        aria-label="Модуль «{info.title}» включён"
+                        checked={on}
+                        disabled={moduleBusy !== ""}
+                        on:change={(event) => toggleModule(module.id, event.currentTarget)}
+                      />
+                    </label>
                   {/if}
                 </div>
-                <div class="card-row actions">
-                  <div class="card-title">
-                    <small>
-                      {info.version ? `версия ${info.version}` : "версия неизвестна"}{info.permissions.length ? ` · доступов включено: ${info.granted.length} из ${info.permissions.length}` : ""}
-                    </small>
-                  </div>
-                  <button
-                    type="button"
-                    class="btn sm ghost"
-                    aria-expanded={moduleSettingsId === module.id}
-                    on:click={() => (moduleSettingsId = moduleSettingsId === module.id ? "" : module.id)}
-                  >
-                    Настройки
-                  </button>
-                </div>
-                {#if moduleSettingsId === module.id}
+                {#if !info.broken && openedModule === module.id}
                   <div class="card-body">
-                    {#each info.permissions as permission (permission)}
-                      <label class="check">
-                        <input
-                          class="switch"
-                          type="checkbox"
-                          role="switch"
-                          checked={info.granted.includes(permission)}
-                          disabled={moduleBusy !== ""}
-                          on:change={(event) => switchPermission(module.id, permission, event.currentTarget)}
-                        />
-                        <span>{permissionText[permission].title}<small>{permissionText[permission].detail}</small></span>
-                      </label>
+                    {#each askedByGroup(info.permissions, permissions) as group (group.id)}
+                      <section class="permissions">
+                        <h3>{group.title}</h3>
+                        {#each group.items as { about, asked } (about.id)}
+                          <label class="check">
+                            <input
+                              class="switch"
+                              type="checkbox"
+                              role="switch"
+                              checked={asked.granted}
+                              disabled={moduleBusy !== "" || !about.supported}
+                              on:change={(event) => switchPermission(module.id, about.id, event.currentTarget)}
+                            />
+                            <span>
+                              {about.title}
+                              {#if about.danger}<span class="tag warn">опасное</span>{/if}
+                              {#if !about.supported}<span class="tag">пока не поддерживается</span>{/if}
+                              <small>{about.detail}{about.group === "node" ? ` Разделы: ${info.node.join(", ")}` : ""}</small>
+                              <small>Зачем модулю: {asked.reason}</small>
+                              {#if asked.last_used}<small>Последний раз: {formatSavedAt(asked.last_used)}</small>{:else if asked.granted}<small>Ещё не пользовался</small>{/if}
+                            </span>
+                          </label>
+                        {/each}
+                      </section>
                     {:else}
-                      {#if !info.broken}<div class="small muted">Модуль не просит никаких доступов.</div>{/if}
+                      <div class="small muted">Модуль не просит никаких разрешений.</div>
                     {/each}
-                    {#if info.permissions.length}
-                      <div class="small muted">Выключенный доступ перестаёт работать сразу. После обновления модуля всё снова выключено.</div>
-                    {/if}
-                    <div class="row-actions">
-                      <button type="button" class="btn sm ghost" disabled={moduleBusy !== ""} on:click={() => removeModule(module, false)}>Удалить</button>
-                      <button type="button" class="btn sm ghost bad" disabled={moduleBusy !== ""} on:click={() => removeModule(module, true)}>Удалить с данными</button>
-                    </div>
+                  </div>
+                {/if}
+                {#if info.broken || openedModule === module.id}
+                  <div class="card-row actions">
+                    <div class="card-title"><small>{info.version ? `версия ${info.version}` : "версия неизвестна"}</small></div>
+                    <button type="button" class="btn sm ghost" disabled={moduleBusy !== ""} on:click={() => removeModule(module, false)}>Удалить</button>
+                    <button type="button" class="btn sm ghost bad" disabled={moduleBusy !== ""} on:click={() => removeModule(module, true)}>Удалить с данными</button>
                   </div>
                 {/if}
               </article>
             {/each}
-            <div class="small muted">Выключенный модуль не работает в фоне и не виден в меню. Его данные остаются на устройстве.</div>
+            <details class="card standard">
+              <summary>Какие бывают разрешения</summary>
+              <div class="card-body">
+                <div class="small muted">Модуль получает только то, что заявил и что вы включили. Мастер-токен, пароли пакетов, данные других модулей и запуск программ не получает никто.</div>
+                {#each Object.entries(permissionGroups) as [id, title] (id)}
+                  <section class="permissions">
+                    <h3>{title}</h3>
+                    {#each permissions.filter((about) => about.group === id) as about (about.id)}
+                      <div class="small">
+                        {about.title}
+                        {#if about.danger}<span class="tag warn">опасное</span>{/if}
+                        {#if !about.supported}<span class="tag">пока не поддерживается</span>{/if}
+                        <small class="muted">{about.detail}</small>
+                      </div>
+                    {/each}
+                  </section>
+                {/each}
+              </div>
+            </details>
+            <div class="small muted">Нажмите на модуль, чтобы увидеть его разрешения. Переключатель справа выключает модуль целиком: он пропадает из меню, данные остаются. Выключенное разрешение перестаёт действовать сразу, а после обновления модуля все разрешения снова выключены.</div>
           </div>
         {/if}
 
@@ -1953,7 +1798,6 @@
       {@const line = $moduleStatus[module.id].line}
       {#if line}<span>{line}</span>{/if}
     {/each}
-    <span>Drive {driveMounts.length ? `${driveMounts.length} ${plural(driveMounts.length, "папка", "папки", "папок")}` : "без папок"}{driveChanged ? `, с изменениями ${driveChanged}` : ""}</span>
     <span class="right">тема узла {themeId || "по умолчанию"}</span>
   </footer>
 
@@ -1963,7 +1807,6 @@
         {@html icon(key)}
         {clientModules.find((module) => module.id === key)?.shortTitle ?? views[key]}
         {#if key === "downloads" && downloading}<span class="badge">{Math.round(downloading.progress * 100)}</span>
-        {:else if key === "drive" && driveChanged}<span class="badge">{driveChanged}</span>
         {:else if $moduleStatus[key]?.tabBadge}<span class="badge">{$moduleStatus[key].tabBadge}</span>
         {:else if key === "node" && !connected}<span class="badge">!</span>{/if}
       </button>
@@ -2065,87 +1908,6 @@
           {/if}
         </div>
       {/if}
-    </div>
-  </div>
-{/if}
-
-{#if pendingDriveBind}
-  <div class="scrim" role="presentation" on:click={(event) => event.target === event.currentTarget && (pendingDriveBind = null)}>
-    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="drive-bind-title">
-    <form class="contents" on:submit|preventDefault={submitDriveBind}>
-      <header>
-        <div><h2 id="drive-bind-title">Привязать «{pendingDriveBind.workspaceTitle}»</h2><p>Узел просит выбрать локальную папку для этого workspace.</p></div>
-        <button type="button" class="close" aria-label="Закрыть" on:click={() => (pendingDriveBind = null)}>{@html icon("close")}</button>
-      </header>
-      <div class="dialog-body">
-        <label class="field">
-          Локальная папка
-          <input bind:value={driveBindPath} placeholder={mobile ? "Папка в хранилище приложения" : "/home/user/Projects"} required autocomplete="off" />
-        </label>
-        <p class="small muted">Если папки нет, она будет создана. После привязки сразу откроется синхронизация.</p>
-        {#if driveBindError}<div class="alert" role="alert">{driveBindError}</div>{/if}
-      </div>
-      <footer>
-        <button type="button" class="btn ghost" on:click={() => (pendingDriveBind = null)}>Отмена</button>
-        <button type="submit" class="btn pri" disabled={driveBindBusy}>{driveBindBusy ? "Проверка…" : "Привязать и синхронизировать"}</button>
-      </footer>
-    </form>
-    </div>
-  </div>
-{/if}
-
-{#if mirrorMount && drivePlans[driveKey(mirrorMount)]}
-  {@const mount = mirrorMount}
-  {@const mirrorKey = driveKey(mount)}
-  {@const mirrorPlan = drivePlans[mirrorKey]}
-  {@const preview = mirrorDirection === "pc_to_server" ? mirrorPlan.mirror_pc_to_server : mirrorPlan.mirror_server_to_pc}
-  <div class="scrim" role="presentation">
-    <div class="dialog wide" role="dialog" aria-modal="true" aria-labelledby="drive-mirror-title">
-      <header>
-        <div>
-          <h2 id="drive-mirror-title">Синхронизация «{mount.workspace_title}»</h2>
-          <p class="mono">{mount.local_path} · ревизия узла {mirrorPlan.head_revision}</p>
-        </div>
-        <button type="button" class="close" aria-label="Закрыть" on:click={() => (mirrorMount = null)}>{@html icon("close")}</button>
-      </header>
-      <div class="dialog-body">
-        <p class="small">
-          С прошлой синхронизации изменено на этом устройстве: {mirrorPlan.local_changes}, на узле: {mirrorPlan.remote_changes}. Сравниваются содержимое и ревизии, а не часы устройств.
-        </p>
-        <p class="small accent">
-          {#if mirrorPlan.local_changes > mirrorPlan.remote_changes}На этом устройстве изменений больше: предлагаю сделать узел копией папки.
-          {:else if mirrorPlan.remote_changes > mirrorPlan.local_changes}На узле изменений больше: предлагаю сделать папку копией узла.
-          {:else if mirrorPlan.local_changes > 0}Изменения есть с обеих сторон: выберите источник.
-          {:else}Изменений не найдено.{/if}
-        </p>
-        <label class="option" class:chosen={mirrorDirection === "server_to_pc"}>
-          <input type="radio" name="drive-mirror-direction" bind:group={mirrorDirection} value="server_to_pc" />
-          <span><b>С узла на это устройство</b><small>Локальная папка станет точной копией узла</small></span>
-        </label>
-        <label class="option" class:chosen={mirrorDirection === "pc_to_server"}>
-          <input type="radio" name="drive-mirror-direction" bind:group={mirrorDirection} value="pc_to_server" />
-          <span><b>С этого устройства на узел</b><small>Drive на узле станет точной копией папки</small></span>
-        </label>
-        <div class="stats">
-          <div class="stat"><b>{preview.files_to_copy}</b><span>скопировать файлов</span></div>
-          <div class="stat"><b>{preview.folders_to_create}</b><span>создать папок</span></div>
-          <div class="stat"><b>{preview.files_to_replace + preview.folders_to_replace}</b><span>заменить</span></div>
-          <div class="stat"><b>{preview.files_to_delete + preview.folders_to_delete}</b><span>удалить</span></div>
-        </div>
-        {#if previewDestructive(preview) > 0}
-          <div class="alert">Заменённые и отсутствующие в источнике данные на стороне-получателе удалятся без конфликтной копии: {previewDestructive(preview)}.</div>
-        {/if}
-        {#if previewWork(preview) === 0}<div class="note-line">Выбранная сторона уже совпадает с целевой.</div>{/if}
-        {#if mirrorError}<div class="alert" role="alert">{mirrorError}</div>{/if}
-      </div>
-      <footer>
-        <button type="button" class="btn ghost" on:click={() => changeDriveFolder(mount)}>Сменить папку</button>
-        <span class="spacer"></span>
-        <button type="button" class="btn ghost" on:click={() => (mirrorMount = null)}>Отмена</button>
-        <button type="button" class="btn pri" disabled={driveBusy === mirrorKey || !mirrorDirection || previewWork(preview) === 0} on:click={() => mirrorDirection && syncDrive(mount, mirrorDirection)}>
-          {driveBusy === mirrorKey ? "Копирование…" : "Подтвердить"}
-        </button>
-      </footer>
     </div>
   </div>
 {/if}

@@ -194,18 +194,23 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
             }
             if url.path() == "/theme" {
                 let report = crate::theme::from_report(
-                    url.query_pairs().map(|(key, value)| (key.into_owned(), value.into_owned())),
+                    url.query_pairs()
+                        .map(|(key, value)| (key.into_owned(), value.into_owned())),
                 );
-                let store = crate::theme::ThemeStore::new(navigation_app.state::<AppState>().data_dir());
+                let store =
+                    crate::theme::ThemeStore::new(navigation_app.state::<AppState>().data_dir());
                 crate::theme::handle_report(&navigation_app, &store, report);
                 return false;
             }
             if url.path() == "/drive-bind" {
-                let workspace_id=url.query_pairs().find_map(|(k,v)|(k=="workspace").then(||v.parse::<i64>().ok()).flatten());
-                let title=url.query_pairs().find_map(|(k,v)|(k=="title").then(||v.into_owned()));
-                if let (Some(workspace_id),Some(workspace_title))=(workspace_id,title) {
-                    let _=navigation_app.emit_to("main","drive-bind-requested",serde_json::json!({"workspaceId":workspace_id,"workspaceTitle":workspace_title}));
-                    crate::window_chrome::show_home(&navigation_app);
+                let workspace_id = url
+                    .query_pairs()
+                    .find_map(|(k, v)| (k == "workspace").then(|| v.parse::<i64>().ok()).flatten());
+                let title = url
+                    .query_pairs()
+                    .find_map(|(k, v)| (k == "title").then(|| v.into_owned()));
+                if let (Some(id), Some(title)) = (workspace_id, title) {
+                    open_drive(&navigation_app, id, title);
                 }
                 return false;
             }
@@ -267,6 +272,21 @@ fn expire_session(app: &AppHandle) {
     let _ = app.emit_to("main", "node-session-expired", connection);
 }
 
+/// The node's Drive page asks to bind one of its workspaces to a folder: that is
+/// for the Drive module, if the person has it.
+fn open_drive(app: &AppHandle, workspace_id: i64, title: String) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let request = serde_json::json!({
+            "action": "bind", "workspace_id": workspace_id, "workspace_title": title,
+        });
+        if let Err(error) = crate::modules::installed::open_for(&app, "drive", request).await {
+            crate::window_chrome::show_home(&app);
+            let _ = app.emit_to("main", "drive-module-needed", error.to_string());
+        }
+    });
+}
+
 /// Let the node's pages use the microphone — voice notes in Vault —
 /// and nothing else. Only the node's own origin ever loads in this webview
 /// (`on_navigation` refuses the rest), and only an audio-only request is let
@@ -278,27 +298,12 @@ fn expire_session(app: &AppHandle) {
 #[cfg(target_os = "linux")]
 fn allow_microphone(webview: &tauri::Webview) {
     let _ = webview.with_webview(|platform| {
-        use webkit2gtk::glib::prelude::Cast;
-        use webkit2gtk::{
-            PermissionRequestExt, SettingsExt, UserMediaPermissionRequest,
-            UserMediaPermissionRequestExt, WebViewExt,
-        };
-        let view = platform.inner();
-        if let Some(settings) = WebViewExt::settings(&view) {
+        use webkit2gtk::{SettingsExt, WebViewExt};
+        if let Some(settings) = WebViewExt::settings(&platform.inner()) {
             settings.set_enable_media_stream(true);
         }
-        view.connect_permission_request(|_, request| {
-            let audio_only = request
-                .downcast_ref::<UserMediaPermissionRequest>()
-                .is_some_and(|media| media.is_for_audio_device() && !media.is_for_video_device());
-            if audio_only {
-                request.allow();
-            } else {
-                request.deny();
-            }
-            true
-        });
     });
+    let _ = crate::offline_view::answer_devices(webview, Some(Box::new(|| {})));
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -76,6 +76,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.webkit.ProfileStore
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewCompat
@@ -84,6 +85,8 @@ import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
+import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import app.tauri.plugin.PluginManager
 import java.io.ByteArrayOutputStream
@@ -113,6 +116,17 @@ class OpenNodeArgs {
   var themeVars: String = ""
   /** An installed module: nothing beyond its own pages, whatever the app may do. */
   var restricted: Boolean = false
+  /** It may open web pages in tabs of its own, see WebTabs. */
+  var web: Boolean = false
+  /** It may hear the microphone; the system still asks for the app itself. */
+  var microphone: Boolean = false
+}
+
+@InvokeArg
+class WebArgs {
+  var command: String = ""
+  var maxTabs: Int = 0
+  var forget: String = ""
 }
 
 @InvokeArg
@@ -172,6 +186,8 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
   private var shellWebView: WebView? = null
   private var activeNodeContainer: FrameLayout? = null
   private var closeActiveNodeView: (() -> Unit)? = null
+  private var webTabs: WebTabs? = null
+  private var lastWebTab = 0
   private var handleActiveNodeBack: (() -> Boolean)? = null
   private var setActiveNodePipMode: ((Boolean) -> Unit)? = null
   private var notificationPermissionRequested = false
@@ -284,7 +300,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     pendingShortcutModule = null
     pendingShortcutTitle = null
     pendingShortcutPath = null
-    invoke.resolve(app.tauri.plugin.JSObject().apply {
+    invoke.resolve(JSObject().apply {
       put("nodeOrigin", nodeOrigin)
       put("moduleId", moduleId)
       put("moduleTitle", moduleTitle)
@@ -320,7 +336,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
           fileExecutor.execute {
             try {
               val copy = DeviceFiles.copyIntoCache(activity, uri)
-              invoke.resolve(app.tauri.plugin.JSObject().apply { put("path", copy.absolutePath) })
+              invoke.resolve(JSObject().apply { put("path", copy.absolutePath) })
             } catch (error: Exception) {
               invoke.reject("Не удалось прочитать файл: ${error.message}")
             }
@@ -362,9 +378,9 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
           fileExecutor.execute {
             val detached = mutableListOf<Int>()
             try {
-              val files = app.tauri.plugin.JSArray()
+              val files = JSArray()
               for (uri in uris) {
-                val item = app.tauri.plugin.JSObject()
+                val item = JSObject()
                 item.put("name", DeviceFiles.displayName(activity, uri) ?: "file")
                 val descriptor = activity.contentResolver.openFileDescriptor(uri, "r")
                   ?: throw IOException("the document cannot be read")
@@ -382,7 +398,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
                 }
                 files.put(item)
               }
-              invoke.resolve(app.tauri.plugin.JSObject().apply { put("files", files) })
+              invoke.resolve(JSObject().apply { put("files", files) })
             } catch (error: Exception) {
               detached.forEach { fd -> runCatching { ParcelFileDescriptor.adoptFd(fd).close() } }
               invoke.reject("Не удалось открыть файл: ${error.message}")
@@ -407,7 +423,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     fileExecutor.execute {
       try {
         val location = DeviceFiles.publishReceived(activity, source, args.relativePath)
-        invoke.resolve(app.tauri.plugin.JSObject().apply { put("location", location) })
+        invoke.resolve(JSObject().apply { put("location", location) })
       } catch (error: Exception) {
         invoke.reject("Не удалось сохранить в «Загрузки»: ${error.message}")
       }
@@ -424,7 +440,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       invoke.resolve()
       return
     }
-    invoke.resolve(app.tauri.plugin.JSObject().apply { put("path", file.absolutePath) })
+    invoke.resolve(JSObject().apply { put("path", file.absolutePath) })
   }
 
   /**
@@ -446,7 +462,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       fileExecutor.execute {
         try {
           val location = DeviceFiles.publishToDownloads(activity, source, fileName)
-          invoke.resolve(app.tauri.plugin.JSObject().apply { put("location", location) })
+          invoke.resolve(JSObject().apply { put("location", location) })
         } catch (error: Exception) {
           invoke.reject("Не удалось сохранить в «Загрузки»: ${error.message}")
         }
@@ -470,7 +486,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
             try {
               DeviceFiles.copyToDocument(activity, source, target)
               val shown = DeviceFiles.displayName(activity, target) ?: fileName
-              invoke.resolve(app.tauri.plugin.JSObject().apply { put("location", shown) })
+              invoke.resolve(JSObject().apply { put("location", shown) })
             } catch (error: Exception) {
               invoke.reject("Не удалось сохранить файл: ${error.message}")
             }
@@ -588,7 +604,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       val cipher = Cipher.getInstance("AES/GCM/NoPadding")
       cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)))
       val value = String(cipher.doFinal(Base64.decode(encrypted, Base64.NO_WRAP)))
-      invoke.resolve(app.tauri.plugin.JSObject().apply { put("value", value) })
+      invoke.resolve(JSObject().apply { put("value", value) })
     } catch (_: Exception) {
       clearStoredVaultKey()
       invoke.resolve()
@@ -818,6 +834,8 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       backButton.setOnClickListener {
         if (customView != null) {
           nodeWebChromeClient.onHideCustomView()
+        } else if (webTabs?.goBack() == true) {
+          // The page in the tab went back.
         } else if (webView.canGoBack()) {
           webView.goBack()
         } else {
@@ -916,10 +934,10 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         ): Boolean = showNodeFileChooser(filePathCallback, fileChooserParams)
 
         override fun onPermissionRequest(request: PermissionRequest) {
-          // The microphone (Vault voice notes) and nothing else.
+          // The microphone (Vault voice notes, a module allowed to) and nothing else.
           val audioOnly = request.resources.isNotEmpty() &&
             request.resources.all { it == PermissionRequest.RESOURCE_AUDIO_CAPTURE }
-          if (args.restricted || !audioOnly) {
+          if ((args.restricted && !args.microphone) || !audioOnly) {
             request.deny()
             return
           }
@@ -1084,6 +1102,8 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       val handleBack = {
         if (customView != null) {
           nodeWebChromeClient.onHideCustomView()
+        } else if (webTabs?.goBack() == true) {
+          // The page in the tab went back.
         } else if (webView.canGoBack()) {
           webView.goBack()
         } else {
@@ -1103,6 +1123,8 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         cookies.setCookie(args.nodeUrl, "${args.cookieName}=; Path=/; Max-Age=0$secure")
         releaseMedia(webView)
         webView.stopLoading()
+        webTabs?.close()
+        webTabs = null
         if (args.restricted) {
           WebStorage.getInstance().deleteOrigin(mediaOrigin)
           if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
@@ -1129,7 +1151,10 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         ),
       )
       ViewCompat.requestApplyInsets(container)
-      if (!args.restricted) {
+      if (args.web) webTabs = WebTabs(page, args.moduleId)
+      // A module that may open the web gains nothing from a connection of its
+      // own page, and the override would cut off its tabs as well.
+      if (!args.restricted || args.web) {
         webView.loadUrl(args.nodeUrl)
       } else if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
         // The content policy does not cover everything that opens a connection
@@ -1151,6 +1176,185 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       }
     }
     invoke.resolve()
+  }
+
+  /** `modules::installed::web::Command`, or only the state of the tabs. */
+  @Command
+  fun web(invoke: Invoke) {
+    val args = invoke.parseArgs(WebArgs::class.java)
+    activity.runOnUiThread {
+      try {
+        if (args.forget.isNotEmpty()) forgetSites(args.forget)
+        if (args.command.isNotEmpty()) {
+          val open = webTabs ?: throw IllegalStateException("Модуль закрыт")
+          open.run(org.json.JSONObject(args.command), args.maxTabs)
+        }
+        invoke.resolve(webTabs?.state() ?: JSObject().apply { put("tabs", JSArray()) })
+      } catch (error: Exception) {
+        invoke.reject(error.message ?: "web")
+      }
+    }
+  }
+
+  private fun webProfile(moduleId: String) = "module-$moduleId"
+
+  private fun forgetSites(moduleId: String) {
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
+    val profile = ProfileStore.getInstance().getProfile(webProfile(moduleId)) ?: return
+    profile.cookieManager.removeAllCookies(null)
+    profile.cookieManager.flush()
+    profile.webStorage.deleteAllData()
+  }
+
+  /**
+   * Web pages over the lower part of a module's page. They have a profile of
+   * their own, so the node's session is not among their cookies, and nothing
+   * here gives them a way to the app or to the module.
+   */
+  private inner class WebTabs(private val page: FrameLayout, private val moduleId: String) {
+    private inner class Tab(val id: Int, val view: WebView) {
+      var loading = true
+      var url = ""
+    }
+
+    private val tabs = ArrayList<Tab>()
+    private var active: Int? = null
+    private var top = 0
+
+    private fun isWeb(uri: Uri): Boolean {
+      val host = uri.host ?: return false
+      return (uri.scheme == "https" || uri.scheme == "http") && !host.endsWith(".localhost")
+    }
+
+    private fun tab(command: org.json.JSONObject): Tab =
+      tabs.find { it.id == command.getInt("tab") }
+        ?: throw IllegalArgumentException("Нет такой вкладки")
+
+    fun run(command: org.json.JSONObject, maxTabs: Int) {
+      when (command.getString("do")) {
+        "open" -> open(command.getString("url"), maxTabs)
+        "go" -> tab(command).view.loadUrl(command.getString("url"))
+        "back" -> tab(command).view.goBack()
+        "forward" -> tab(command).view.goForward()
+        "reload" -> tab(command).view.reload()
+        "close" -> close(tab(command))
+        "show" -> {
+          active = if (command.isNull("tab")) null else tab(command).id
+          top = dp(command.getDouble("top").toInt())
+        }
+        "clear" -> {
+          forgetSites(moduleId)
+          tabs.forEach { it.view.clearCache(true) }
+        }
+        else -> throw IllegalArgumentException("Неизвестная команда")
+      }
+      arrange()
+    }
+
+    private fun open(url: String, maxTabs: Int) {
+      if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+        throw IllegalStateException(
+          "Обновите Android System WebView: без этого сайты нельзя отделить от узла",
+        )
+      }
+      if (tabs.size >= maxTabs) throw IllegalStateException("Слишком много вкладок")
+      if (!isWeb(Uri.parse(url))) throw IllegalArgumentException("Этот адрес не открыть")
+      val view = WebView(activity)
+      // Before anything else is done with the view.
+      WebViewCompat.setProfile(view, webProfile(moduleId))
+      val tab = Tab(++lastWebTab, view)
+      tab.url = url
+      view.settings.apply {
+        javaScriptEnabled = true
+        domStorageEnabled = true
+        useWideViewPort = true
+        loadWithOverviewMode = true
+        builtInZoomControls = true
+        displayZoomControls = false
+        allowFileAccess = false
+        allowContentAccess = false
+        javaScriptCanOpenWindowsAutomatically = false
+        setSupportMultipleWindows(false)
+        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+      }
+      view.webViewClient = object : WebViewClient() {
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+          request.isForMainFrame && !isWeb(request.url)
+
+        override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+          tab.loading = true
+          tab.url = url
+        }
+
+        override fun onPageFinished(view: WebView, url: String) {
+          tab.loading = false
+        }
+
+        override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+          tab.url = url
+        }
+      }
+      view.webChromeClient = object : WebChromeClient() {
+        override fun onPermissionRequest(request: PermissionRequest) = request.deny()
+
+        override fun onShowFileChooser(
+          view: WebView,
+          filePathCallback: ValueCallback<Array<Uri>>,
+          fileChooserParams: FileChooserParams,
+        ): Boolean = showNodeFileChooser(filePathCallback, fileChooserParams)
+      }
+      tabs.add(tab)
+      active = tab.id
+      page.addView(view)
+      view.loadUrl(url)
+    }
+
+    private fun close(tab: Tab) {
+      val place = tabs.indexOf(tab)
+      tabs.remove(tab)
+      if (active == tab.id) active = (tabs.getOrNull(place) ?: tabs.lastOrNull())?.id
+      page.removeView(tab.view)
+      tab.view.destroy()
+    }
+
+    private fun arrange() {
+      for (tab in tabs) {
+        tab.view.visibility = if (tab.id == active) View.VISIBLE else View.GONE
+        tab.view.layoutParams = FrameLayout.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT,
+          ViewGroup.LayoutParams.MATCH_PARENT,
+        ).apply { topMargin = top }
+      }
+    }
+
+    fun goBack(): Boolean {
+      val view = tabs.find { it.id == active }?.view ?: return false
+      if (!view.canGoBack()) return false
+      view.goBack()
+      return true
+    }
+
+    fun close() {
+      for (tab in tabs.toList()) close(tab)
+    }
+
+    fun state(): JSObject {
+      val list = JSArray()
+      for (tab in tabs) {
+        list.put(
+          JSObject().apply {
+            put("id", tab.id)
+            put("url", tab.url)
+            put("title", tab.view.title.orEmpty().take(200))
+            put("loading", tab.loading)
+          },
+        )
+      }
+      return JSObject().apply {
+        active?.let { put("active", it) }
+        put("tabs", list)
+      }
+    }
   }
 
   private fun installMediaBridge(webView: WebView, backgroundMedia: Boolean) {

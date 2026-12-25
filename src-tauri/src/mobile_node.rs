@@ -4,6 +4,7 @@ use tauri::{
     plugin::{Builder, PluginHandle, TauriPlugin},
 };
 
+use crate::modules::installed::View;
 use crate::{
     error::{AppError, AppResult},
     state::AppState,
@@ -26,6 +27,10 @@ struct OpenNodePayload<'a> {
     theme_vars: String,
     /// An installed module: the view gives it nothing beyond its own pages.
     restricted: bool,
+    /// It may open web pages, so its own page is not held to the client's
+    /// address.
+    web: bool,
+    microphone: bool,
 }
 
 #[derive(Serialize)]
@@ -122,6 +127,8 @@ pub fn open_path<R: Runtime>(
                 theme_id: "",
                 theme_vars: String::new(),
                 restricted: false,
+                web: false,
+                microphone: false,
             },
         )
         .map_err(|error| AppError::Internal(error.to_string()))
@@ -135,7 +142,7 @@ pub fn open_offline<R: Runtime>(
     module_title: &str,
     module_path: &str,
     cookie_value: &str,
-    restricted: bool,
+    view: View,
     theme: &crate::theme::Theme,
 ) -> AppResult<()> {
     app.state::<MobileNodePlugin<R>>()
@@ -153,9 +160,53 @@ pub fn open_offline<R: Runtime>(
                 theme_id: &theme.id,
                 theme_vars: serde_json::to_string(&theme.vars)
                     .map_err(|error| AppError::Internal(error.to_string()))?,
-                restricted,
+                restricted: view != View::Package,
+                web: matches!(view, View::Module { web: true, .. }),
+                microphone: matches!(
+                    view,
+                    View::Module {
+                        microphone: true,
+                        ..
+                    }
+                ),
             },
         )
+        .map_err(|error| AppError::Internal(error.to_string()))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WebPayload {
+    /// `modules::installed::web::Command` in JSON; empty only asks for the tabs.
+    command: String,
+    max_tabs: usize,
+    /// A removed module, whose sites are to be forgotten.
+    forget: String,
+}
+
+/// Carry out a command of the web window and return its tabs.
+pub async fn web<R: Runtime>(
+    app: &AppHandle<R>,
+    command: Option<&crate::modules::installed::web::Command>,
+    max_tabs: usize,
+    forget: &str,
+) -> AppResult<crate::modules::installed::web::Tabs> {
+    let command = command
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| AppError::Internal(error.to_string()))?
+        .unwrap_or_default();
+    app.state::<MobileNodePlugin<R>>()
+        .0
+        .run_mobile_plugin_async(
+            "web",
+            WebPayload {
+                command,
+                max_tabs,
+                forget: forget.to_owned(),
+            },
+        )
+        .await
         .map_err(|error| AppError::Internal(error.to_string()))
 }
 

@@ -123,6 +123,9 @@ pub fn prepare(data_dir: &Path) {
 pub fn setup(app: &AppHandle, data_dir: &Path) {
     app.manage(ModuleSettings::load(data_dir));
     app.manage(installed::Installer::default());
+    app.manage(installed::Shown::default());
+    #[cfg(not(mobile))]
+    app.manage(installed::web::WebWindow::default());
     app.manage(Arc::new(installed::grants::Grants::load(data_dir)));
     for module in MODULES {
         module.setup(app);
@@ -189,7 +192,7 @@ pub async fn set_module_enabled(
     if !enabled {
         match module {
             Some(module) => module.stop(&app),
-            None => installed::close(&state, &id).await,
+            None => installed::close(&app, &state, &id).await,
         }
     }
     Ok(())

@@ -13,6 +13,12 @@ All notable changes will be documented here. The project follows Semantic Versio
   client. Such a module is a set of pages in the isolated view: it has no
   network access and no commands. Everything it asks for is off until switched
   on in the module's settings, and off again after an update.
+- A standard of permissions for modules, in groups: the node, NSP packages, files,
+  the network, the device, the system, the module's own data. Reading and changing
+  are separate, each has a switch of its own, and the card shows why the module
+  wants it, whether it is dangerous and when it was last used.
+- **Drive is no longer part of the client.** It is a module to install from a
+  file. Folders have to be chosen again; their files and the node's are untouched.
 
 ### Fixed
 

@@ -5,6 +5,7 @@ use tauri::{
 };
 
 use crate::error::{AppError, AppResult};
+use crate::modules::installed::{Shown, web};
 use crate::state::{ActiveView, AppState};
 
 pub fn full_bounds(size: PhysicalSize<u32>) -> Rect {
@@ -23,6 +24,7 @@ pub fn resize_content_webviews(app: &AppHandle, size: PhysicalSize<u32>) {
     if let Some(webview) = app.get_webview(label) {
         let _ = webview.set_bounds(full_bounds(size));
     }
+    web::arrange(app);
 }
 
 pub fn show_content(app: &AppHandle, view: ActiveView) -> AppResult<()> {
@@ -32,6 +34,9 @@ pub fn show_content(app: &AppHandle, view: ActiveView) -> AppResult<()> {
     let size = window
         .inner_size()
         .map_err(|error| AppError::Internal(error.to_string()))?;
+    if view != ActiveView::Offline {
+        app.state::<Shown>().leave(app);
+    }
     let active_label = match view {
         ActiveView::Node => "node",
         ActiveView::Offline => "offline",
@@ -58,11 +63,13 @@ pub fn show_content(app: &AppHandle, view: ActiveView) -> AppResult<()> {
         let _ = main.hide();
     }
     app.state::<AppState>().set_active_view(view);
+    web::arrange(app);
     Ok(())
 }
 
 pub fn show_home(app: &AppHandle) {
     lock_sealed_best_effort(app);
+    app.state::<Shown>().leave(app);
     for label in ["node", "offline"] {
         if let Some(webview) = app.get_webview(label) {
             let _ = webview.hide();
@@ -78,6 +85,7 @@ pub fn show_home(app: &AppHandle) {
         let _ = main.set_focus();
     }
     app.state::<AppState>().set_active_view(ActiveView::Desktop);
+    web::arrange(app);
 }
 
 pub fn navigate_back(app: &AppHandle) {
@@ -123,6 +131,9 @@ pub fn handle_chrome_action(app: &AppHandle, action: &str) {
 
 pub fn hide_or_close(app: &AppHandle) {
     lock_sealed_best_effort(app);
+    if app.state::<Shown>().leave(app) {
+        show_home(app);
+    }
     let Some(window) = app.get_window("main") else {
         return;
     };

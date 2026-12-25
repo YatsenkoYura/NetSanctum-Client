@@ -1,10 +1,12 @@
 //! A module package: an unsealed NSP2 container whose index carries a
 //! `client_module` object. Everything in it is checked before it is installed.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::permissions::Permission;
 use crate::error::{AppError, AppResult};
 use crate::nsp2::{NspReader, UnlockedNsp};
 
@@ -12,16 +14,6 @@ use crate::nsp2::{NspReader, UnlockedNsp};
 const FORMAT: u32 = 1;
 pub const MAX_PACKAGE: u64 = 64 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 256 * 1024 * 1024;
-
-/// What a module may ask for. Asking gives nothing: the person switches each on
-/// in the module's settings (`grants`). A name this client does not know fails to parse,
-/// so a module never runs with less than it asked for without saying so.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Permission {
-    /// Keep records of its own on this device.
-    Storage,
-}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Manifest {
@@ -33,8 +25,12 @@ pub struct Manifest {
     pub version: String,
     /// The page the module opens with.
     pub entry: String,
+    /// What it asks for, and in its own words why.
     #[serde(default)]
-    pub permissions: Vec<Permission>,
+    pub permissions: BTreeMap<Permission, String>,
+    /// Where on the node it goes with `node.read` and `node.write`: `/api/drive/`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node: Vec<String>,
 }
 
 fn refuse(reason: impl std::fmt::Display) -> AppError {
@@ -73,6 +69,23 @@ impl Manifest {
             || self.entry.contains(['#', '\\'])
         {
             return Err(refuse("неверный адрес начальной страницы"));
+        }
+        for (permission, reason) in &self.permissions {
+            if reason.trim().is_empty() || !is_text(reason, 200) {
+                let title = permission.about().title;
+                return Err(refuse(format!("«{title}»: не сказано, зачем")));
+            }
+        }
+        let node = [Permission::NodeRead, Permission::NodeWrite];
+        let asks = node.iter().any(|one| self.permissions.contains_key(one));
+        if asks == self.node.is_empty()
+            || self.node.len() > 8
+            || !self
+                .node
+                .iter()
+                .all(|prefix| super::node::is_prefix(prefix))
+        {
+            return Err(refuse("доступ к узлу и список его адресов не сходятся"));
         }
         Ok(())
     }

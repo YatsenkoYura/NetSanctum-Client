@@ -6,6 +6,10 @@ use crate::nsp2::NspWriter;
 use crate::offline_gateway::{OfflineAccess, OfflineGateway, SESSION_COOKIE};
 
 fn manifest(id: &str, permissions: &[&str]) -> Value {
+    let permissions: serde_json::Map<_, _> = permissions
+        .iter()
+        .map(|name| ((*name).to_owned(), json!("нужно для пробы")))
+        .collect();
     json!({"format": 1, "id": id, "title": "Проба", "version": "1.0",
         "entry": "/index.html", "permissions": permissions})
 }
@@ -51,10 +55,21 @@ impl Client {
         list(self.data.path(), &self.grants)
     }
 
+    fn permit(&self, id: &str, permission: Permission) {
+        switch(self.data.path(), &self.grants, id, permission, true).unwrap();
+    }
+
     async fn open(&self, gateway: &OfflineGateway, id: &str) -> OfflineAccess {
         let (path, api) = load(self.data.path(), &self.grants, id).unwrap();
         gateway.activate_module(path, api).await.unwrap()
     }
+}
+
+/// What is switched on for the first module of the list.
+fn granted(client: &Client) -> Vec<Permission> {
+    let list = client.list();
+    let asked = list[0].1.permissions.iter();
+    asked.filter(|one| one.granted).map(|one| one.id).collect()
 }
 
 async fn call(
@@ -84,7 +99,7 @@ fn an_offer_installs_updates_and_says_what_is_new() {
     next["version"] = json!("2.0");
     let offer = client.install(next);
     assert_eq!(offer.installed_version.as_deref(), Some("1.0"));
-    assert_eq!(offer.permissions, [Permission::Storage]);
+    assert!(offer.permissions.contains_key(&Permission::Storage));
     let installed = client.list();
     assert_eq!(installed.len(), 1);
     assert_eq!(installed[0].1.version, "2.0");
@@ -103,7 +118,7 @@ fn a_declined_offer_leaves_nothing_behind() {
 #[test]
 fn what_is_not_a_usable_module_is_refused() {
     let client = Client::new();
-    for id in ["lan", "drive", "modules", "../up", "Proba", "a", "x_y", ""] {
+    for id in ["lan", "node", "modules", "../up", "Proba", "a", "x_y", ""] {
         assert!(client.offer(manifest(id, &[])).is_err(), "{id}");
     }
     assert!(client.offer(manifest("proba", &["everything"])).is_err());
@@ -169,7 +184,7 @@ fn a_package_from_the_build_script_installs() {
         (offer.id.as_str(), offer.version.as_str()),
         ("fixture", "1.0.0")
     );
-    assert_eq!(offer.permissions, [Permission::Storage]);
+    assert!(offer.permissions.contains_key(&Permission::Storage));
 }
 
 #[tokio::test]
@@ -263,7 +278,7 @@ async fn nothing_works_until_it_is_switched_on_and_stops_when_switched_off() {
     let client = Client::new();
     let gateway = OfflineGateway::start(client.data.path()).await.unwrap();
     client.install(manifest("proba", &["storage"]));
-    assert!(client.list()[0].1.granted.is_empty());
+    assert!(granted(&client).is_empty());
     let access = client.open(&gateway, "proba").await;
     let path = "/_client/v1/records/c/x";
     let database = client.data.path().join("modules/proba/data.sqlite");
@@ -297,9 +312,9 @@ async fn an_update_or_a_new_installation_starts_with_nothing_allowed() {
     let client = Client::new();
     client.install(manifest("proba", &["storage"]));
     client.allow("proba", true);
-    assert_eq!(client.list()[0].1.granted, [Permission::Storage]);
+    assert_eq!(granted(&client), [Permission::Storage]);
     client.install(manifest("proba", &["storage"]));
-    assert!(client.list()[0].1.granted.is_empty());
+    assert!(granted(&client).is_empty());
 
     // A file put in place of the installed one, past the installer.
     client.allow("proba", true);
@@ -307,12 +322,12 @@ async fn an_update_or_a_new_installation_starts_with_nothing_allowed() {
     other["version"] = json!("9");
     let path = program(client.data.path(), "proba").unwrap();
     build(&path, json!({ "client_module": other }), "/index.html");
-    assert!(client.list()[0].1.granted.is_empty());
+    assert!(granted(&client).is_empty());
 
     client.allow("proba", true);
     uninstall(client.data.path(), &client.grants, "proba", false).unwrap();
     client.install(manifest("proba", &["storage"]));
-    assert!(client.list()[0].1.granted.is_empty());
+    assert!(granted(&client).is_empty());
 }
 
 #[tokio::test]
@@ -414,4 +429,417 @@ async fn a_request_for_another_site_sent_through_the_module_address_is_refused()
         stream.read_to_string(&mut answer).await.unwrap();
         assert_eq!(answer.split(' ').nth(1), Some(expected), "{line}");
     }
+}
+
+/// A node that answers with what it was asked, and keeps one blob.
+async fn node() -> url::Url {
+    use axum::{Router, extract::Request, http::header};
+    let router = Router::new().fallback(|request: Request| async move {
+        let token = request.headers().get(header::AUTHORIZATION);
+        if token.is_none_or(|token| token != "Bearer secret-token") {
+            return (StatusCode::UNAUTHORIZED, String::new());
+        }
+        let line = format!("{} {}", request.method(), request.uri());
+        if line == "GET /api/drive/blobs/one" {
+            return (StatusCode::OK, "blob".to_owned());
+        }
+        if line == "GET /api/drive/away" {
+            return (StatusCode::FOUND, String::new());
+        }
+        let body = axum::body::to_bytes(request.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        (
+            StatusCode::OK,
+            json!({ "line": line, "body": body }).to_string(),
+        )
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    url.parse().unwrap()
+}
+
+/// A module with the node and one chosen folder, everything asked for allowed
+/// except `denied`.
+async fn drive(
+    client: &Client,
+    gateway: &OfflineGateway,
+    denied: Option<Permission>,
+) -> (OfflineAccess, String, PathBuf, tempfile::TempDir) {
+    let mut module = manifest(
+        "proba",
+        &["files.read", "files.write", "node.read", "node.write"],
+    );
+    module["node"] = json!(["/api/drive/"]);
+    client.install(module);
+    for permission in [
+        Permission::FilesRead,
+        Permission::FilesWrite,
+        Permission::NodeRead,
+        Permission::NodeWrite,
+    ] {
+        if Some(permission) != denied {
+            client.permit("proba", permission);
+        }
+    }
+    let url = node().await;
+    let (path, mut api) = load(client.data.path(), &client.grants, "proba").unwrap();
+    api.node = node::NodeAccess::new(Box::new(move || {
+        Ok(crate::state::DownloadSession {
+            node_url: url.clone(),
+            credential: crate::node::SessionCredential::Bearer("secret-token".to_owned().into()),
+            data_dir: PathBuf::new(),
+            generation: 0,
+        })
+    }))
+    .unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = outside.path().join("work");
+    std::fs::create_dir(&root).unwrap();
+    let id = api.folders.add(&root).unwrap().id;
+    let access = gateway.activate_module(path, api).await.unwrap();
+    (access, id, root, outside)
+}
+
+#[tokio::test]
+async fn a_module_reaches_its_paths_on_the_node_without_seeing_the_token() {
+    let client = Client::new();
+    let gateway = OfflineGateway::start(client.data.path()).await.unwrap();
+    let (access, ..) = drive(&client, &gateway, None).await;
+    let path = "/_client/v1/node/api/drive/x?a=1";
+    let (status, body) = call(&access, Method::POST, path, Some(json!({"b": 2}))).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["line"], "POST /api/drive/x?a=1");
+    assert_eq!(body["body"], r#"{"b":2}"#);
+    let (_, about) = call(&access, Method::GET, "/_client/v1/node", None).await;
+    assert!(!about.to_string().contains("secret"));
+
+    for path in [
+        "/_client/v1/node/api/vault",
+        "/_client/v1/node/api/drive/%2e%2e%2fvault",
+    ] {
+        assert_eq!(
+            call(&access, Method::GET, path, None).await.0,
+            502,
+            "{path}"
+        );
+    }
+    // A redirect is not followed with the token in hand.
+    let path = "/_client/v1/node/api/drive/away";
+    assert_eq!(call(&access, Method::GET, path, None).await.0, 302);
+}
+
+#[tokio::test]
+async fn files_go_between_a_chosen_folder_and_the_node() {
+    use sha2::{Digest, Sha256};
+    let client = Client::new();
+    let gateway = OfflineGateway::start(client.data.path()).await.unwrap();
+    let (access, folder, root, _outside) = drive(&client, &gateway, None).await;
+    let send = |way: &str, body: Value| {
+        let path = format!("/_client/v1/transfer/{way}");
+        let access = &access;
+        async move { call(access, Method::POST, &path, Some(body)).await }
+    };
+
+    let hash = folders::hex(&Sha256::digest(b"blob"));
+    let mut wanted = json!({"folder": folder, "path": "a/b",
+        "node": "/api/drive/blobs/one", "sha256": hash});
+    assert_eq!(send("download", wanted.clone()).await.0, 200);
+    assert_eq!(std::fs::read(root.join("a/b")).unwrap(), b"blob");
+    let list = format!("/_client/v1/folders/{folder}");
+    let (_, files) = call(&access, Method::GET, &list, None).await;
+    assert_eq!(files[1]["sha256"], json!(hash));
+
+    wanted["sha256"] = json!("");
+    assert_eq!(send("download", wanted.clone()).await.0, 500);
+    wanted["path"] = json!("../../escaped");
+    assert_eq!(send("download", wanted.clone()).await.0, 500);
+    wanted["folder"] = json!("unknown");
+    assert_eq!(send("download", wanted).await.0, 500);
+    let upload = json!({"folder": folder, "path": "a/b",
+        "node": "/api/drive/blobs/two"});
+    assert_eq!(send("upload", upload.clone()).await.0, 200);
+    let mut wrong = upload;
+    wrong["node"] = json!("/api/vault/x");
+    assert_eq!(send("upload", wrong).await.0, 500);
+}
+
+#[tokio::test]
+async fn a_transfer_takes_reading_on_one_side_and_changing_on_the_other() {
+    let body = json!({"folder": "x", "path": "a", "node": "/api/drive/x"});
+    for (denied, blocked) in [
+        (Permission::FilesRead, "upload"),
+        (Permission::NodeWrite, "upload"),
+        (Permission::NodeRead, "download"),
+        (Permission::FilesWrite, "download"),
+    ] {
+        let client = Client::new();
+        let gateway = OfflineGateway::start(client.data.path()).await.unwrap();
+        let (access, ..) = drive(&client, &gateway, Some(denied)).await;
+        for way in ["upload", "download"] {
+            let path = format!("/_client/v1/transfer/{way}");
+            let (status, answer) = call(&access, Method::POST, &path, Some(body.clone())).await;
+            assert_eq!(status == 403, way == blocked, "{denied:?} {way}");
+            if way == blocked {
+                assert_eq!(answer["permission"], json!(denied));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn reading_the_node_does_not_allow_a_change() {
+    let client = Client::new();
+    let gateway = OfflineGateway::start(client.data.path()).await.unwrap();
+    let (access, ..) = drive(&client, &gateway, Some(Permission::NodeWrite)).await;
+    let path = "/_client/v1/node/api/drive/x";
+    assert_eq!(call(&access, Method::GET, path, None).await.0, 200);
+    for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+        assert_eq!(call(&access, method, path, None).await.0, 403);
+    }
+}
+
+#[test]
+fn a_permission_comes_with_a_reason() {
+    let client = Client::new();
+    let mut module = manifest("proba", &["storage"]);
+    for bad in [json!({"storage": " "}), json!(["storage"])] {
+        module["permissions"] = bad;
+        assert!(client.offer(module.clone()).is_err());
+    }
+    client.install(manifest("proba", &["storage"]));
+    let asked = &client.list()[0].1.permissions[0];
+    assert_eq!(asked.reason, "нужно для пробы");
+}
+
+#[test]
+fn what_is_not_supported_yet_can_be_asked_for_and_not_switched_on() {
+    let client = Client::new();
+    client.install(manifest("proba", &["camera"]));
+    let camera = Permission::Camera;
+    assert!(switch(client.data.path(), &client.grants, "proba", camera, true).is_err());
+    let print = package::fingerprint(&program(client.data.path(), "proba").unwrap()).unwrap();
+    client.grants.set("proba", &print, camera, true).unwrap();
+    assert!(granted(&client).is_empty());
+}
+
+#[tokio::test]
+async fn the_last_use_is_known_and_a_refusal_is_not_a_use() {
+    let client = Client::new();
+    let gateway = OfflineGateway::start(client.data.path()).await.unwrap();
+    client.install(manifest("proba", &["storage"]));
+    let access = client.open(&gateway, "proba").await;
+    let path = "/_client/v1/records/c";
+    assert_eq!(call(&access, Method::GET, path, None).await.0, 403);
+    assert!(client.list()[0].1.permissions[0].last_used.is_none());
+    client.allow("proba", true);
+    assert_eq!(call(&access, Method::GET, path, None).await.0, 200);
+    let used = client.list()[0].1.permissions[0].last_used;
+    assert!(used.is_some());
+    let again = Grants::load(client.data.path());
+    assert_eq!(again.last_used("proba", Permission::Storage), used);
+}
+
+#[test]
+fn access_to_the_node_names_its_paths() {
+    let client = Client::new();
+    assert!(client.offer(manifest("proba", &["node.read"])).is_err());
+    let mut module = manifest("proba", &["node.read"]);
+    module["node"] = json!(["/"]);
+    assert!(client.offer(module.clone()).is_err());
+    module["node"] = json!(["/api/drive/"]);
+    assert!(client.offer(module.clone()).is_ok());
+    // Paths without the permission would be shown to nobody.
+    module["permissions"] = json!({});
+    assert!(client.offer(module).is_err());
+}
+
+#[tokio::test]
+async fn each_permission_alone_gives_its_own_part_and_nothing_else() {
+    let client = Client::new();
+    let gateway = OfflineGateway::start(client.data.path()).await.unwrap();
+    let names: Vec<_> = permissions::STANDARD
+        .iter()
+        .map(|about| serde_json::to_value(about.id).unwrap())
+        .collect();
+    let names: Vec<_> = names.iter().map(|name| name.as_str().unwrap()).collect();
+    let mut module = manifest("proba", &names);
+    module["node"] = json!(["/api/drive/"]);
+    client.install(module);
+    let access = client.open(&gateway, "proba").await;
+    let requests = [
+        (Permission::NodeRead, Method::GET, "node"),
+        (Permission::NodeWrite, Method::POST, "node/api/drive/x"),
+        (Permission::PackagesRead, Method::GET, "packages"),
+        (Permission::PackagesAdd, Method::POST, "packages"),
+        (Permission::PackagesDelete, Method::DELETE, "packages/x"),
+        (Permission::FilesRead, Method::GET, "folders"),
+        (Permission::FilesWrite, Method::PUT, "folders/x/file"),
+        (Permission::Web, Method::GET, "web"),
+        (Permission::Storage, Method::GET, "records/c"),
+    ];
+    for only in permissions::STANDARD.iter().filter(|about| about.supported) {
+        let only = only.id;
+        client.permit("proba", only);
+        for (permission, method, path) in &requests {
+            let path = format!("/_client/v1/{path}");
+            let (status, _) = call(&access, method.clone(), &path, None).await;
+            assert_eq!(status != 403, *permission == only, "{only:?} and {path}");
+        }
+        let page = reqwest::Client::new()
+            .get(&access.url)
+            .header("Cookie", format!("{SESSION_COOKIE}={}", access.token))
+            .send()
+            .await
+            .unwrap();
+        let policy = page.headers()["permissions-policy"].to_str().unwrap();
+        assert!(policy.contains("camera=()"));
+        assert_eq!(
+            policy.contains("microphone=(self)"),
+            only == Permission::Microphone
+        );
+        switch(client.data.path(), &client.grants, "proba", only, false).unwrap();
+    }
+}
+
+async fn raw(
+    access: &OfflineAccess,
+    method: Method,
+    path: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Vec<u8>) {
+    let response = reqwest::Client::new()
+        .request(method, format!("{}{path}", access.origin))
+        .header("Cookie", format!("{SESSION_COOKIE}={}", access.token))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    (response.status(), response.bytes().await.unwrap().to_vec())
+}
+
+#[tokio::test]
+async fn a_module_reads_adds_and_deletes_packages() {
+    let client = Client::new();
+    let gateway = OfflineGateway::start(client.data.path()).await.unwrap();
+    client.install(manifest(
+        "proba",
+        &["packages.read", "packages.add", "packages.delete"],
+    ));
+    for one in [
+        Permission::PackagesRead,
+        Permission::PackagesAdd,
+        Permission::PackagesDelete,
+    ] {
+        client.permit("proba", one);
+    }
+    let access = client.open(&gateway, "proba").await;
+    let source = client.data.path().join("notes.nsp");
+    build(
+        &source,
+        json!({"package_id": "p1", "module_id": "vault", "package_title": "Заметки",
+            "root_url": "/index.html"}),
+        "/index.html",
+    );
+    let bytes = std::fs::read(&source).unwrap();
+    let all = "/_client/v1/packages";
+
+    let (status, added) = raw(
+        &access,
+        Method::POST,
+        &format!("{all}?name=../../x"),
+        bytes.clone(),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&added));
+    let added: Value = serde_json::from_slice(&added).unwrap();
+    assert_eq!(added["added"], json!(true));
+    let (_, again) = raw(&access, Method::POST, all, bytes.clone()).await;
+    let again: Value = serde_json::from_slice(&again).unwrap();
+    assert_eq!(again, json!({"id": added["id"], "added": false}));
+
+    let (_, list) = call(&access, Method::GET, all, None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["title"], json!("Заметки"));
+    assert!(
+        !list
+            .to_string()
+            .contains(client.data.path().to_str().unwrap())
+    );
+
+    let one = format!("{all}/{}", added["id"].as_str().unwrap());
+    assert_eq!(raw(&access, Method::GET, &one, vec![]).await.1, bytes);
+    // Not a package, and a module, which has to go through the installer.
+    assert_eq!(raw(&access, Method::POST, all, b"no".to_vec()).await.0, 500);
+    let module = std::fs::read(program(client.data.path(), "proba").unwrap()).unwrap();
+    assert_eq!(raw(&access, Method::POST, all, module).await.0, 500);
+
+    assert_eq!(raw(&access, Method::DELETE, &one, vec![]).await.0, 200);
+    assert_eq!(raw(&access, Method::DELETE, &one, vec![]).await.0, 404);
+    assert_eq!(raw(&access, Method::GET, &one, vec![]).await.0, 404);
+    // Nothing is left of what was received.
+    let left = std::fs::read_dir(root(client.data.path())).unwrap().count();
+    assert_eq!(left, 1);
+}
+
+#[tokio::test]
+async fn a_module_reads_and_writes_files_only_inside_a_chosen_folder() {
+    let client = Client::new();
+    let gateway = OfflineGateway::start(client.data.path()).await.unwrap();
+    let (access, folder, root, _outside) = drive(&client, &gateway, None).await;
+    let file = |path: &str| format!("/_client/v1/folders/{folder}/file?path={path}");
+    let put = raw(&access, Method::PUT, &file("a/b%20c.txt"), b"text".to_vec()).await;
+    assert_eq!(put.0, 200);
+    assert_eq!(std::fs::read(root.join("a/b c.txt")).unwrap(), b"text");
+    let got = raw(&access, Method::GET, &file("a/b%20c.txt"), vec![]).await;
+    assert_eq!((got.0.as_u16(), got.1.as_slice()), (200, &b"text"[..]));
+    assert_eq!(raw(&access, Method::GET, &file("a"), vec![]).await.0, 404);
+    assert_eq!(raw(&access, Method::GET, &file("no"), vec![]).await.0, 404);
+    for path in ["../x", "%2e%2e/x", "/etc/hostname", ""] {
+        assert_eq!(
+            raw(&access, Method::GET, &file(path), vec![]).await.0,
+            500,
+            "{path}"
+        );
+        assert_eq!(
+            raw(&access, Method::PUT, &file(path), b"x".to_vec())
+                .await
+                .0,
+            500,
+            "{path}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc", root.join("link")).unwrap();
+        let path = file("link/hostname");
+        assert_eq!(raw(&access, Method::GET, &path, vec![]).await.0, 500);
+    }
+}
+
+#[tokio::test]
+async fn adding_does_not_replace_a_package_without_the_right_to_delete() {
+    let client = Client::new();
+    let gateway = OfflineGateway::start(client.data.path()).await.unwrap();
+    client.install(manifest("proba", &["packages.add", "packages.delete"]));
+    client.permit("proba", Permission::PackagesAdd);
+    let access = client.open(&gateway, "proba").await;
+    let revision = |number: i64| {
+        let source = client.data.path().join("notes.nsp");
+        let info = json!({"package_id": "p1", "module_id": "vault", "package_title": "Заметки",
+            "node_origin": "https://node.example", "package_revision": number,
+            "root_url": "/index.html"});
+        build(&source, info, "/index.html");
+        std::fs::read(&source).unwrap()
+    };
+    let (first, second) = (revision(1), revision(2));
+    let all = "/_client/v1/packages";
+    let send = |bytes: &Vec<u8>| raw(&access, Method::POST, all, bytes.clone());
+    assert_eq!(send(&first).await.0, 200);
+    assert_eq!(send(&first).await.0, 200);
+    assert_eq!(send(&second).await.0, 500);
+    client.permit("proba", Permission::PackagesDelete);
+    assert_eq!(send(&second).await.0, 200);
 }

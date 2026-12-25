@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use super::package::Permission;
+use super::permissions::Permission;
 use crate::error::{AppError, AppResult};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -24,22 +24,76 @@ struct Grant {
 pub struct Grants {
     path: PathBuf,
     modules: Mutex<BTreeMap<String, Grant>>,
+    usage: Usage,
+}
+
+/// When each module last used each permission, for the person to see. In a file
+/// of its own: losing it takes nothing away and gives nothing.
+struct Usage {
+    path: PathBuf,
+    modules: Mutex<BTreeMap<String, BTreeMap<Permission, u64>>>,
+}
+
+/// How far behind the file may be, in seconds. A page may ask many times a second.
+const USAGE_STEP: u64 = 60;
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
+}
+
+fn read<T: Default + serde::de::DeserializeOwned>(path: &Path) -> T {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
 impl Grants {
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("module-grants.json");
-        let modules = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let modules = Mutex::new(read(&path));
+        let usage = data_dir.join("module-usage.json");
         Self {
             path,
-            modules: Mutex::new(modules),
+            modules,
+            usage: Usage {
+                modules: Mutex::new(read(&usage)),
+                path: usage,
+            },
         }
     }
 
+    /// The module has just used what it was allowed.
+    pub fn used(&self, id: &str, permissions: &[Permission]) {
+        let mut modules = self.usage.modules.lock().expect("module usage lock");
+        let (known, now) = (modules.entry(id.to_owned()).or_default(), now());
+        let mut stale = false;
+        for permission in permissions {
+            let last = known.entry(*permission).or_default();
+            // The clock may have been set back.
+            if now.abs_diff(*last) >= USAGE_STEP {
+                *last = now;
+                stale = true;
+            }
+        }
+        if stale && let Ok(payload) = serde_json::to_vec_pretty(&*modules) {
+            let _ = crate::atomic_file::write(&self.usage.path, &payload);
+        }
+    }
+
+    /// Seconds since 1970, to within a minute.
+    pub fn last_used(&self, id: &str, permission: Permission) -> Option<u64> {
+        let modules = self.usage.modules.lock().expect("module usage lock");
+        modules.get(id)?.get(&permission).copied()
+    }
+
     pub fn allows(&self, id: &str, fingerprint: &str, permission: Permission) -> bool {
+        permission.about().supported && self.is_set(id, fingerprint, permission)
+    }
+
+    fn is_set(&self, id: &str, fingerprint: &str, permission: Permission) -> bool {
         self.modules
             .lock()
             .expect("module grants lock")

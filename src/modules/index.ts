@@ -5,7 +5,36 @@ import type { ClientModule } from "./types";
 /** Every module compiled into this build, in the order of the menu. */
 export const clientModules: ClientModule[] = [lanModule];
 
-export type ModulePermission = "storage";
+/** One line of the standard. It is written in the core, `permissions.rs`. */
+export interface PermissionInfo {
+  id: string;
+  group: string;
+  title: string;
+  detail: string;
+  /** It can lose the person's data or show what is private. */
+  danger: boolean;
+  supported: boolean;
+}
+
+export const permissionGroups: Record<string, string> = {
+  node: "Узел",
+  packages: "Пакеты NSP",
+  files: "Файлы",
+  network: "Сеть",
+  device: "Устройство",
+  system: "Система",
+  own: "Свои данные",
+};
+
+/** A permission a module asks for. */
+export interface AskedPermission {
+  id: string;
+  /** Why, in the words of its author. */
+  reason: string;
+  granted: boolean;
+  /** Seconds since 1970, to within a minute. */
+  last_used: number | null;
+}
 
 export interface ModuleState {
   id: string;
@@ -15,9 +44,9 @@ export interface ModuleState {
     title: string;
     description: string;
     version: string;
-    /** What it asks for, and what of that the person has switched on. */
-    permissions: ModulePermission[];
-    granted: ModulePermission[];
+    permissions: AskedPermission[];
+    /** Where on the node it goes with the permissions for it. */
+    node: string[];
     broken: boolean;
   } | null;
 }
@@ -30,17 +59,13 @@ export interface ModuleOffer {
   title: string;
   description: string;
   version: string;
-  permissions: ModulePermission[];
+  /** By name, with the reason for each. */
+  permissions: Record<string, string>;
   installed_version: string | null;
 }
 
-export const permissionText: Record<ModulePermission, { title: string; detail: string }> = {
-  storage: {
-    title: "Хранить свои данные",
-    detail: "Записи модуля на этом устройстве, до 256 МиБ. Данные других модулей, пакеты и файлы ему не видны.",
-  },
-};
-
+/** Every permission there is, in the order to show them. */
+export const listPermissions = (): Promise<PermissionInfo[]> => invoke("module_permissions");
 export const listModules = (): Promise<ModuleState[]> => invoke("list_modules");
 export const setModuleEnabled = (id: string, enabled: boolean): Promise<void> =>
   invoke("set_module_enabled", { id, enabled });
@@ -50,6 +75,6 @@ export const answerModuleOffer = (id: string, accept: boolean): Promise<void> =>
   invoke("answer_module_offer", { id, accept });
 export const uninstallModule = (id: string, withData: boolean): Promise<void> =>
   invoke("uninstall_module", { id, withData });
-export const setModulePermission = (id: string, permission: ModulePermission, allowed: boolean): Promise<void> =>
+export const setModulePermission = (id: string, permission: string, allowed: boolean): Promise<void> =>
   invoke("set_module_permission", { id, permission, allowed });
 export const openModule = (id: string): Promise<void> => invoke("open_module", { id });

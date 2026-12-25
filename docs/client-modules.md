@@ -9,7 +9,7 @@ by name. It can be switched off in «Модули». There are two kinds:
 | Arrives | with a version of the client | as a `.nsp` file, at any time |
 | Runs in | the client's own window, trusted | the isolated view, like an offline package |
 | Can use | everything | what `/_client/v1/` offers and the person allowed |
-| Example | `lan`, the exchange on the local network | |
+| Example | `lan`, the exchange on the local network | the browser, Drive |
 
 # Compiled in
 
@@ -63,9 +63,17 @@ A directory with the pages and a `module.json`:
   "description": "Небольшое окно в интернет",
   "version": "1.0.0",
   "entry": "/index.html",
-  "permissions": ["storage"]
+  "permissions": {
+    "web": "Показывать сайты, которые вы открываете",
+    "storage": "Закладки и вкладки прошлого раза"
+  }
 }
 ```
+
+`permissions` are names from [the standard](#permissions), each with a reason of up
+to 200 characters: the person reads it next to the switch. With `node.read` or
+`node.write` the manifest also lists where on the node the module goes, and the
+person sees that list: `"node": ["/api/drive/"]`.
 
 `id` is 2-32 lowercase letters, digits and hyphens, and never changes: a package
 with the same id is an update. Pack it with
@@ -82,11 +90,49 @@ or another `format`, is refused: the module needs a newer client.
 ## Permissions
 
 `permissions` in `module.json` is a request, not a right. After installation
-every one is off; the person switches them on in «Модули» → «Настройки».
+every one is off; the person switches them on in «Модули», on the module's card.
 
-- The core checks each request on its own, in one place (`needs` in `api.rs`),
-  so switching off works at once, on a page already open.
-- A method missing from `needs` does not exist. A new method has to name its
+The standard is one list for the whole client, `STANDARD` in `permissions.rs`: the
+names, the groups, the texts the person reads. `needed` next to it says which
+requests each one covers. The interface shows what the core says.
+
+| Name | Group | What it gives | |
+| --- | --- | --- | --- |
+| `node.read` | node | `GET` to the paths in the manifest | |
+| `node.write` | node | every other method to the same paths | dangerous |
+| `packages.read` | NSP packages | the list and the files | |
+| `packages.add` | NSP packages | adding; a new revision in place of an old one also takes `packages.delete` | |
+| `packages.delete` | NSP packages | deleting any of them | dangerous |
+| `files.read` | files | choosing folders, reading what is in them | |
+| `files.write` | files | changing and deleting in the chosen folders | dangerous |
+| `web` | network | web pages in a window below the module's own page | |
+| `internet` | network | requests to named addresses | dangerous, not yet |
+| `lan` | network | devices on the local network | dangerous, not yet |
+| `microphone` | device | `getUserMedia({ audio: true })` while on the screen | dangerous |
+| `camera` | device | the camera while on the screen | dangerous, not yet |
+| `location` | device | the location while on the screen | dangerous, not yet |
+| `notifications` | system | notifications with the module's title | not yet |
+| `clipboard.read` | system | reading the clipboard | dangerous, not yet |
+| `clipboard.write` | system | writing to it | not yet |
+| `background` | system | going on after the module is closed | not yet |
+| `storage` | own data | records of its own | |
+
+Never given to any module: the access token, passphrases and keys of sealed
+packages, the data of other modules, starting programs, the permissions themselves.
+
+"Not yet" is part of the standard without anything behind it: a module may name it
+and the person sees that, but there is no switch to turn on.
+
+- Reading and changing are always two permissions. One that is dangerous, because
+  it loses data or shows what is private, is marked.
+- The card says when each was last used, to within a minute. A refusal is not a use.
+  It is kept in `module-usage.json`, apart from what is allowed.
+- To add a permission: a line in `STANDARD` and its requests in `needed`.
+- Each is switched by itself, and one never brings another.
+- The core checks each request on its own, in one place (`needed`), so switching
+  off works at once, on a page already open. The microphone is given when the page
+  opens, so changing it ends the page.
+- A method missing from `needed` does not exist. A new method has to name its
   permission there.
 - A grant is for one exact file, by the hash of its index. An update, a new
   installation or a file put in place of the old one starts with everything off.
@@ -104,11 +150,34 @@ matching status.
 
 | Request | Permission | Answer |
 | --- | --- | --- |
-| `GET /_client/v1/module` | | `id`, `version`, `client_version`, `permissions` it asks for, `granted` of them |
+| `GET /_client/v1/module` | | `id`, `version`, `client_version`, `permissions` it asks for, `granted` of them, `platform` (`desktop` or `mobile`), `request`: what it was opened for, or null |
 | `GET /_client/v1/records/<collection>` | `storage` | `records`, 500 at a time in the order of ids; `next` is the `?after=` of the following page, or null |
 | `GET /_client/v1/records/<collection>/<id>` | `storage` | a record: `id`, `data`, `updated_at` |
 | `PUT /_client/v1/records/<collection>/<id>` | `storage` | the saved record; the body is its `data`, any JSON up to 1 MiB |
 | `DELETE /_client/v1/records/<collection>/<id>` | `storage` | `{}` |
+| `GET /_client/v1/packages` | `packages.read` | every package: `id`, `title`, `sealed`, `size`, `added_at`, `module`, `revision` |
+| `GET /_client/v1/packages/<id>` | `packages.read` | the `.nsp` file. A sealed one stays encrypted |
+| `POST /_client/v1/packages?name=<name>` | `packages.add` | adds the `.nsp` in the body: `id`, and `added`, false if it was here already. `name` is the title of a sealed one |
+| `DELETE /_client/v1/packages/<id>` | `packages.delete` | `{}` |
+| `GET /_client/v1/web` | `web` | `tabs` (`id`, `url`, `title`, `loading`) and the `active` one |
+| `POST /_client/v1/web` | `web` | the same, after a command, see below |
+| `GET /_client/v1/folders` | `files.read` | the chosen folders: `id`, `name`, `available` |
+| `POST /_client/v1/folders` | `files.read` | opens the system dialog; the chosen folder, or null. On a phone there is no dialog: `{"name"}` makes a folder in the app's documents |
+| `DELETE /_client/v1/folders/<id>` | `files.read` | forgets the choice, the files stay |
+| `GET /_client/v1/folders/<id>` | `files.read` | everything inside: `path`, `kind`, `size`, `sha256` |
+| `POST /_client/v1/folders/<id>` | `files.write` | `{"do":"make","path"}`, `{"do":"remove","path"}`, `{"do":"rename","from","to"}` |
+| `GET /_client/v1/folders/<id>/file?path=<path>` | `files.read` | the contents of a file |
+| `PUT /_client/v1/folders/<id>/file?path=<path>` | `files.write` | writes the body, whole or not at all; its `sha256` |
+| `GET /_client/v1/node` | `node.read` | `origin` of the connected node, or null |
+| any `/_client/v1/node/<path>` | `node.read`, or `node.write` for anything but `GET` | the node's own answer; the body is JSON up to 16 MiB |
+| `POST /_client/v1/transfer/download` | `node.read` and `files.write` | `{"folder","path","node","sha256"}`: a file from the node, `GET`, into a folder. It appears only if it matches `sha256` |
+| `POST /_client/v1/transfer/upload` | `files.read` and `node.write` | `{"folder","path","node"}`: a file from a folder to the node, `PUT` |
+
+Commands of the web window: `{"do":"open","url"}`, `{"do":"go","tab","url"}`,
+`back`, `forward`, `reload` and `close` with a `tab`, `{"do":"show","tab","top"}`
+and `{"do":"clear"}`. The sites are drawn over the module's page from `top` CSS
+pixels down; `"tab": null` gives the module the whole window. Titles, addresses
+and new windows change on their own, so ask for the tabs now and then.
 
 Names of collections and ids are 1-64 letters, digits, `-` and `_`. Make ids with
 `crypto.randomUUID()`: two devices must never give one id to different things.
@@ -124,24 +193,36 @@ Service workers, pop-ups and downloads are refused.
   links to other sites are not followed.
 - Each opening has an address (port) of its own, so nothing a browser engine
   keeps by origin is shared between modules or found again.
-- Camera, microphone and location are refused, even if the client has them.
+- Camera and location are refused, even if the client has them, and so is the
+  microphone without its permission. With it, a request for the camera and the
+  microphone together is refused whole. Leaving the module ends its page, so it
+  never listens from behind. Windows, macOS and Android ask the person as well.
 - It can press the buttons of the desktop header: go home, minimise, hide.
 - The content policy does not cover `<link rel="preconnect">`, which is enough to
   carry data out in a host name. So on Linux and Android the view has the
   module's own address as its proxy, and the gateway refuses anything meant for
   another one. **On Windows and macOS this is not closed yet.**
 - The session decides whose records are read, so one module cannot name another.
+- A site in the web window has no command of the client either, and cookies
+  apart from the node's: `modules/<id>/web`, or a profile of its own on Android.
+  It gets no camera, microphone or download. The module learns its address and
+  title only. But **a module with `web` can send out what it knows**, in an
+  address. On Android the proxy above covers the whole app, so a module with
+  `web` is not behind it.
+- A page never learns where a chosen folder is. Links in it are not listed or
+  followed, and a folder that holds the client's own data cannot be chosen.
+- A request to the node is checked after its address is resolved, the client
+  adds the token, and a redirect is not followed.
 - Records are not encrypted on disk. The database is readable by the user alone.
 - **Packages are not signed.** A file with the id of an installed module replaces
   it, and gets its data once the person allows `storage` again.
 - A module package is refused by the package library, so it does not arrive over
   the LAN exchange or run as an offline package.
 
-On disk a module is `modules/<id>/module.nsp`, and what it keeps is
-`modules/<id>/data.sqlite`. Deletions leave a mark and every change is numbered,
+On disk a module is `modules/<id>/module.nsp`; what it keeps is in the same
+directory: `data.sqlite`, `folders.json` and `web/`. Deletions leave a mark and every change is numbered,
 which is what syncing with a node will need.
 
 # Not there yet
 
-Drive is still part of the shell. An installed module cannot open web pages, use
-folders or sync its records with a node.
+An installed module cannot sync its records with a node.

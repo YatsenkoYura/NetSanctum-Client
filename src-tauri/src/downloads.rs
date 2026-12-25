@@ -12,6 +12,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
+use crate::modules::installed::View;
 use crate::node::{NodeClient, SessionCredential};
 use crate::nsp_store::{self, NspMetadata, PackageInsert, PackageRecord};
 use crate::nsp2::spec::{FOOTER_SIZE, HEADER_SIZE};
@@ -1364,27 +1365,28 @@ async fn open_offline_access(
         record.module_id.as_deref().unwrap_or(""),
         record.module_title.as_deref().unwrap_or(""),
         "OFFLINE PACKAGE",
-        false,
+        View::Package,
         access,
     )
     .await
 }
 
 /// Show a page of the loopback gateway in the isolated view. `label` stands in
-/// the desktop header. `restricted` is for an installed module: the view then
-/// refuses what a package of the node may do, such as following a link out.
+/// the desktop header. For an installed module the view refuses what a package
+/// of the node may do, such as following a link out.
 pub(crate) async fn show_offline(
     app: &AppHandle,
     module_id: &str,
     module_title: &str,
     label: &str,
-    restricted: bool,
+    view: View,
     access: crate::offline_gateway::OfflineAccess,
 ) -> AppResult<()> {
+    app.state::<crate::modules::installed::Shown>().clear(app);
     #[cfg(not(mobile))]
     {
-        let _ = (module_id, module_title);
-        crate::offline_view::open_access(app, access, label, restricted).await
+        let _ = module_title;
+        crate::offline_view::open_access(app, access, module_id, label, view).await
     }
     #[cfg(target_os = "android")]
     {
@@ -1400,13 +1402,13 @@ pub(crate) async fn show_offline(
             module_title,
             "",
             &access.token,
-            restricted,
+            view,
             &crate::theme::ThemeStore::new(app.state::<AppState>().data_dir()).load(),
         )
     }
     #[cfg(all(mobile, not(target_os = "android")))]
     {
-        let _ = (app, module_id, module_title, label, restricted, access);
+        let _ = (app, module_id, module_title, label, view, access);
         Err(AppError::Internal(
             "Offline packages are not supported on this platform yet.".into(),
         ))

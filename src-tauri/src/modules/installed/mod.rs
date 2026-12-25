@@ -8,28 +8,35 @@
 //! what it keeps. They are apart so that an update never touches the data.
 
 pub mod api;
+pub mod folders;
 pub mod grants;
+pub mod node;
 pub mod package;
+pub mod packages;
+pub mod permissions;
 pub mod records;
+pub mod web;
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use super::ModuleSettings;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use api::ModuleApi;
 use grants::Grants;
-use package::{Manifest, Permission};
+use package::Manifest;
+use permissions::Permission;
 
 const STAGING_PREFIX: &str = ".incoming-";
 
 /// Taken by the client's own sections in the interface.
-const RESERVED: [&str; 5] = ["packages", "downloads", "drive", "node", "modules"];
+const RESERVED: [&str; 4] = ["packages", "downloads", "node", "modules"];
 
 fn storage(error: impl std::fmt::Display) -> AppError {
     AppError::Storage(error.to_string())
@@ -71,9 +78,20 @@ pub fn prepare(data_dir: &Path) {
             .to_string_lossy()
             .starts_with(STAGING_PREFIX)
         {
-            let _ = std::fs::remove_file(entry.path());
+            let path = entry.path();
+            let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir_all(&path));
         }
     }
+}
+
+/// A permission a module asks for.
+#[derive(Debug, Serialize)]
+pub struct Asked {
+    pub id: Permission,
+    /// Why, in the words of its author.
+    pub reason: String,
+    pub granted: bool,
+    pub last_used: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -81,10 +99,9 @@ pub struct Installed {
     pub title: String,
     pub description: String,
     pub version: String,
-    /// What the module asks for.
-    pub permissions: Vec<Permission>,
-    /// What of that is switched on.
-    pub granted: Vec<Permission>,
+    pub permissions: Vec<Asked>,
+    /// Where on the node it goes with permissions for it.
+    pub node: Vec<String>,
     /// The file no longer reads; it can still be removed or replaced.
     pub broken: bool,
 }
@@ -103,16 +120,20 @@ pub fn list(data_dir: &Path, grants: &Grants) -> Vec<(String, Installed)> {
                 .and_then(|manifest| Ok((manifest, package::fingerprint(&path)?)));
             let installed = match read {
                 Ok((manifest, fingerprint)) if manifest.id == id => Installed {
-                    granted: manifest
+                    permissions: manifest
                         .permissions
-                        .iter()
-                        .copied()
-                        .filter(|permission| grants.allows(&id, &fingerprint, *permission))
+                        .into_iter()
+                        .map(|(permission, reason)| Asked {
+                            granted: grants.allows(&id, &fingerprint, permission),
+                            last_used: grants.last_used(&id, permission),
+                            id: permission,
+                            reason,
+                        })
                         .collect(),
                     title: manifest.title,
                     description: manifest.description,
                     version: manifest.version,
-                    permissions: manifest.permissions,
+                    node: manifest.node,
                     broken: false,
                 },
                 _ => Installed {
@@ -120,7 +141,7 @@ pub fn list(data_dir: &Path, grants: &Grants) -> Vec<(String, Installed)> {
                     description: String::new(),
                     version: String::new(),
                     permissions: Vec::new(),
-                    granted: Vec::new(),
+                    node: Vec::new(),
                     broken: true,
                 },
             };
@@ -147,7 +168,7 @@ pub struct Offer {
     title: String,
     description: String,
     version: String,
-    permissions: Vec<Permission>,
+    permissions: BTreeMap<Permission, String>,
     /// Set when this replaces an installed module.
     installed_version: Option<String>,
 }
@@ -227,15 +248,22 @@ pub fn load(data_dir: &Path, grants: &Arc<Grants>, id: &str) -> AppResult<(PathB
     let api = ModuleApi {
         fingerprint: package::fingerprint(&path)?,
         grants: grants.clone(),
+        data_dir: data_dir.to_owned(),
         database: directory(data_dir, id)?.join("data.sqlite"),
         records: Mutex::new(None),
+        folders: Arc::new(folders::Folders::load(&directory(data_dir, id)?, data_dir)),
+        node: node::NodeAccess::new(Box::new(|| Err(AppError::SessionMissing)))?,
+        request: None,
+        app: None,
+        choosing: tokio::sync::Mutex::new(()),
         manifest,
     };
     Ok((path, api))
 }
 
 /// End the module's session: its page, if one is still open, gets nothing more.
-pub async fn close(state: &AppState, id: &str) {
+pub async fn close(app: &AppHandle, state: &AppState, id: &str) {
+    app.state::<Shown>().forget(app, id);
     if let Ok(gateway) = state.offline_gateway().await {
         gateway.close_module(id).await;
     }
@@ -289,6 +317,7 @@ pub async fn offer_module(
 /// Install what `offer_module` showed, or drop it.
 #[tauri::command]
 pub async fn answer_module_offer(
+    app: AppHandle,
     state: State<'_, AppState>,
     installer: State<'_, Installer>,
     grants: State<'_, Arc<Grants>>,
@@ -302,7 +331,7 @@ pub async fn answer_module_offer(
     let pending = pending
         .filter(|pending| pending.manifest.id == id)
         .ok_or_else(|| AppError::InvalidModule("выберите файл ещё раз".into()))?;
-    close(&state, &id).await;
+    close(&app, &state, &id).await;
     let data_dir = state.data_dir().to_owned();
     let grants = grants.inner().clone();
     blocking(move || install(&data_dir, &grants, pending)).await
@@ -310,16 +339,22 @@ pub async fn answer_module_offer(
 
 #[tauri::command]
 pub async fn uninstall_module(
+    app: AppHandle,
     state: State<'_, AppState>,
     settings: State<'_, ModuleSettings>,
     grants: State<'_, Arc<Grants>>,
     id: String,
     with_data: bool,
 ) -> AppResult<()> {
-    close(&state, &id).await;
+    close(&app, &state, &id).await;
     let data_dir = state.data_dir().to_owned();
     let (removed, grants) = (id.clone(), grants.inner().clone());
     blocking(move || uninstall(&data_dir, &grants, &removed, with_data)).await?;
+    // Android keeps what sites stored outside the module's directory.
+    #[cfg(target_os = "android")]
+    if with_data {
+        crate::mobile_node::web(&app, None, 0, &id).await?;
+    }
     // Installed again later, it starts switched on like any other.
     settings.set_enabled(&id, true)
 }
@@ -329,14 +364,25 @@ pub async fn uninstall_module(
 #[tauri::command]
 pub async fn set_module_permission(
     state: State<'_, AppState>,
+    app: AppHandle,
     grants: State<'_, Arc<Grants>>,
     id: String,
     permission: Permission,
     allowed: bool,
 ) -> AppResult<()> {
+    if permission == Permission::Web && !allowed {
+        web::close_all(&app);
+    }
     let data_dir = state.data_dir().to_owned();
     let grants = grants.inner().clone();
-    blocking(move || switch(&data_dir, &grants, &id, permission, allowed)).await
+    let module = id.clone();
+    let switched = blocking(move || switch(&data_dir, &grants, &module, permission, allowed)).await;
+    // The engine decides on the microphone when the page opens, and a page that
+    // already listens would go on: it starts again with the new answer.
+    if permission == Permission::Microphone {
+        close(&app, &state, &id).await;
+    }
+    switched
 }
 
 fn switch(
@@ -349,9 +395,14 @@ fn switch(
     let path = program(data_dir, id)?;
     if !package::read_manifest(&path)?
         .permissions
-        .contains(&permission)
+        .contains_key(&permission)
     {
         return Err(AppError::InvalidModule("модуль этого не просит".into()));
+    }
+    if !permission.about().supported {
+        return Err(AppError::InvalidModule(
+            "это разрешение пока не поддерживается".into(),
+        ));
     }
     grants.set(id, &package::fingerprint(&path)?, permission, allowed)
 }
@@ -367,16 +418,151 @@ pub async fn open_module(
     if !settings.is_enabled(&id) {
         return Err(AppError::ModuleDisabled);
     }
+    if app.state::<Shown>().show_again(&app, &id) {
+        return Ok(());
+    }
+    start(&app, &state, &grants, id, None).await
+}
+
+/// Open a module because something else asked: `request` is what for, and the
+/// page finds it in `/_client/v1/module`.
+pub async fn open_for(app: &AppHandle, id: &str, request: serde_json::Value) -> AppResult<()> {
+    let state = app.state::<AppState>();
+    if !exists(state.data_dir(), id) {
+        return Err(AppError::ModuleMissing);
+    }
+    if !app.state::<ModuleSettings>().is_enabled(id) {
+        return Err(AppError::ModuleDisabled);
+    }
+    let grants = app.state::<Arc<Grants>>();
+    start(app, &state, &grants, id.to_owned(), Some(request)).await
+}
+
+/// What the isolated view is opened for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum View {
+    /// An offline package of a node.
+    Package,
+    Module {
+        /// It may open web pages. On Android its own page then cannot be held to
+        /// the client's address: the proxy there is one for all views.
+        web: bool,
+        microphone: bool,
+    },
+}
+
+/// The module whose page is in the view, so that coming back to it does not
+/// start it anew. On Android leaving the view closes it.
+#[derive(Default)]
+pub struct Shown(Mutex<Option<Opened>>);
+
+struct Opened {
+    id: String,
+    microphone: bool,
+}
+
+impl Shown {
+    #[cfg(not(mobile))]
+    fn show_again(&self, app: &AppHandle, id: &str) -> bool {
+        self.is(id)
+            && app.get_webview("offline").is_some()
+            && crate::window_chrome::show_content(app, crate::state::ActiveView::Offline).is_ok()
+    }
+
+    #[cfg(mobile)]
+    fn show_again(&self, _app: &AppHandle, _id: &str) -> bool {
+        false
+    }
+
+    /// The view is about to hold something else.
+    pub fn clear(&self, app: &AppHandle) {
+        *self.0.lock().expect("shown module lock") = None;
+        web::close_all(app);
+    }
+
+    fn forget(&self, app: &AppHandle, id: &str) {
+        if self.is(id) {
+            self.clear(app);
+            end_page(app);
+        }
+    }
+
+    fn is(&self, id: &str) -> bool {
+        let shown = self.0.lock().expect("shown module lock");
+        shown.as_ref().is_some_and(|opened| opened.id == id)
+    }
+
+    /// The view is about to be hidden. A page that may hear the microphone does
+    /// not stay behind: it would go on listening. True if it was ended.
+    #[cfg(not(mobile))]
+    pub fn leave(&self, app: &AppHandle) -> bool {
+        let shown = self.0.lock().expect("shown module lock");
+        let listens = shown.as_ref().is_some_and(|opened| opened.microphone);
+        drop(shown);
+        if listens {
+            self.clear(app);
+            end_page(app);
+        }
+        listens
+    }
+
+    fn set(&self, id: &str, microphone: bool) {
+        *self.0.lock().expect("shown module lock") = Some(Opened {
+            id: id.to_owned(),
+            microphone,
+        });
+    }
+}
+
+/// End the page. The view itself stays, hidden, until the next one opens. Not at
+/// once, because this may be called by the view itself.
+#[cfg(not(mobile))]
+fn end_page(app: &AppHandle) {
+    if let Some(view) = app.get_webview("offline") {
+        let _ = view.hide();
+        tauri::async_runtime::spawn(async move {
+            let _ = view.navigate("about:blank".parse().expect("valid static URL"));
+        });
+    }
+}
+
+#[cfg(mobile)]
+fn end_page(_app: &AppHandle) {}
+
+async fn start(
+    app: &AppHandle,
+    state: &AppState,
+    grants: &Arc<Grants>,
+    id: String,
+    request: Option<serde_json::Value>,
+) -> AppResult<()> {
     let data_dir = state.data_dir().to_owned();
-    let grants = grants.inner().clone();
-    let (path, api) = blocking(move || load(&data_dir, &grants, &id)).await?;
+    let grants = grants.clone();
+    let (path, mut api) = blocking(move || load(&data_dir, &grants, &id)).await?;
+    let session = app.clone();
+    api.node = node::NodeAccess::new(Box::new(move || {
+        session.state::<AppState>().download_session()
+    }))?;
+    #[cfg(mobile)]
+    if api.allows(Permission::Microphone) {
+        api.grants.used(&api.manifest.id, &[Permission::Microphone]);
+    }
+    api.request = request;
+    api.app = Some(app.clone());
+    let microphone = api.allows(Permission::Microphone);
+    let kind = View::Module {
+        web: api.allows(Permission::Web),
+        microphone,
+    };
     let (id, title) = (api.manifest.id.clone(), api.manifest.title.clone());
     let access = state
         .offline_gateway()
         .await?
         .activate_module(path, api)
         .await?;
-    crate::downloads::show_offline(&app, &id, &title, &title, true, access).await
+    crate::downloads::show_offline(app, &id, &title, &title, kind, access).await?;
+    app.state::<Shown>().set(&id, microphone);
+    Ok(())
 }
 
 #[cfg(test)]

@@ -500,7 +500,7 @@ async fn handle(State(runtime): State<Arc<Runtime>>, request: Request<Body>) -> 
     );
     response.headers_mut().insert(
         "permissions-policy",
-        header::HeaderValue::from_static(api::PERMISSIONS_POLICY),
+        header::HeaderValue::from_static(module.permissions_policy()),
     );
     response
 }

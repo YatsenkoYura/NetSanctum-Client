@@ -4,5 +4,5 @@
   "description": "Checks that the build script and the client agree",
   "version": "1.0.0",
   "entry": "/index.html",
-  "permissions": ["storage"]
+  "permissions": { "storage": "Checks a permission with its reason" }
 }

@@ -1,7 +1,11 @@
 use cookie::SameSite;
+use std::sync::Arc;
 use tauri::{AppHandle, Manager, WebviewBuilder, WebviewUrl, webview::Cookie};
 
 use crate::error::{AppError, AppResult};
+use crate::modules::installed::View;
+use crate::modules::installed::grants::Grants;
+use crate::modules::installed::permissions::Permission;
 use crate::offline_gateway::{OfflineAccess, SESSION_COOKIE};
 use crate::state::AppState;
 
@@ -11,28 +15,70 @@ const HOME_NAVIGATION_HOST: &str = "desktop.invalid";
 /// Turn off in the engine what an installed module must not have. Its page
 /// loads only after this.
 #[cfg(target_os = "linux")]
-fn restrict(webview: &tauri::Webview) -> AppResult<()> {
+fn restrict(webview: &tauri::Webview, microphone: Option<Heard>) -> AppResult<()> {
+    let media = microphone.is_some();
     webview
-        .with_webview(|platform| {
-            use webkit2gtk::{PermissionRequestExt, SettingsExt, WebViewExt};
+        .with_webview(move |platform| {
+            use webkit2gtk::{SettingsExt, WebViewExt};
             let view = platform.inner();
             if let Some(settings) = WebViewExt::settings(&view) {
-                settings.set_enable_media_stream(false);
+                settings.set_enable_media_stream(media);
                 settings.set_enable_webrtc(false);
                 settings.set_enable_dns_prefetching(false);
                 settings.set_enable_html5_local_storage(false);
                 settings.set_enable_html5_database(false);
             }
-            view.connect_permission_request(|_, request| {
-                request.deny();
-                true
-            });
         })
-        .map_err(|error| AppError::Internal(error.to_string()))
+        .map_err(|error| AppError::Internal(error.to_string()))?;
+    answer_devices(webview, microphone)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn restrict(_webview: &tauri::Webview) -> AppResult<()> {
+fn restrict(webview: &tauri::Webview, microphone: Option<Heard>) -> AppResult<()> {
+    answer_devices(webview, microphone)
+}
+
+/// Called when a page is given the microphone.
+pub type Heard = Box<dyn Fn() + Send>;
+
+/// Answer no to the camera, the location and the like, and to the microphone
+/// unless it is allowed. A request for both the camera and the microphone is
+/// refused whole. Windows and macOS ask the person themselves.
+pub fn answer_devices(webview: &tauri::Webview, microphone: Option<Heard>) -> AppResult<()> {
+    #[cfg(target_os = "linux")]
+    webview
+        .with_webview(move |platform| {
+            use webkit2gtk::glib::prelude::Cast;
+            use webkit2gtk::{
+                PermissionRequestExt, UserMediaPermissionRequest, UserMediaPermissionRequestExt,
+                WebViewExt,
+            };
+            platform
+                .inner()
+                .connect_permission_request(move |_, request| {
+                    let audio_only = request
+                        .downcast_ref::<UserMediaPermissionRequest>()
+                        .is_some_and(|media| {
+                            media.is_for_audio_device() && !media.is_for_video_device()
+                        });
+                    if let Some(heard) = microphone.as_ref().filter(|_| audio_only) {
+                        heard();
+                        request.allow();
+                    } else {
+                        request.deny();
+                    }
+                    true
+                });
+        })
+        .map_err(|error| AppError::Internal(error.to_string()))?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = webview;
+        // There is no telling when: count it from the opening.
+        if let Some(heard) = microphone {
+            heard();
+        }
+    }
     Ok(())
 }
 
@@ -42,9 +88,11 @@ fn restrict(_webview: &tauri::Webview) -> AppResult<()> {
 pub async fn open_access(
     app: &AppHandle,
     access: OfflineAccess,
+    module_id: &str,
     label: &str,
-    restricted: bool,
+    view: View,
 ) -> AppResult<()> {
+    let restricted = view != View::Package;
     let root_url = access.root_url.clone();
     if !root_url.starts_with('/') || root_url.starts_with("//") || root_url.contains('#') {
         return Err(AppError::InvalidPackage("invalid offline root URL".into()));
@@ -179,7 +227,21 @@ pub async fn open_access(
         )
         .map_err(|error| AppError::Internal(error.to_string()))?;
     if restricted {
-        restrict(&offline_webview)?;
+        let microphone = matches!(
+            view,
+            View::Module {
+                microphone: true,
+                ..
+            }
+        )
+        .then(|| {
+            let (app, id) = (app.clone(), module_id.to_owned());
+            Box::new(move || {
+                app.state::<Arc<Grants>>()
+                    .used(&id, &[Permission::Microphone]);
+            }) as Heard
+        });
+        restrict(&offline_webview, microphone)?;
     }
     let cookie = Cookie::build((SESSION_COOKIE, access.token))
         .domain("127.0.0.1")

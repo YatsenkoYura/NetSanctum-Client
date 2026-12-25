@@ -180,16 +180,6 @@ impl NodeClient {
         Ok(diagnostics)
     }
 
-    pub async fn get_authenticated(
-        &self,
-        node_url: &Url,
-        relative_url: &str,
-        credential: &SessionCredential,
-    ) -> AppResult<reqwest::Response> {
-        self.get_authenticated_with_unlock(node_url, relative_url, credential, None)
-            .await
-    }
-
     /// A GET that may also carry the per-tab Vault unlock header. Ordinary
     /// packages pass `None`; a sealed manifest needs the token a 423 asked for.
     pub async fn get_authenticated_with_unlock(
@@ -233,9 +223,6 @@ impl NodeClient {
             .map_err(|error| AppError::Download(safe_network_error(&error)))
     }
 
-    /// A ranged GET for continuing a partially written download. Only the
-    /// node's answer says whether the range resumed anything: `206` continues
-    /// the file at `start`, anything else makes the caller start over.
     pub async fn post_authenticated_json(
         &self,
         node_url: &Url,
@@ -273,48 +260,9 @@ impl NodeClient {
             .map_err(|e| AppError::Download(safe_network_error(&e)))
     }
 
-    pub async fn put_authenticated_file(
-        &self,
-        node_url: &Url,
-        relative_url: &str,
-        credential: &SessionCredential,
-        path: &std::path::Path,
-    ) -> AppResult<reqwest::Response> {
-        if !relative_url.starts_with('/') || relative_url.starts_with("//") {
-            return Err(AppError::InvalidPackage(
-                "resource URL must be an absolute path".into(),
-            ));
-        }
-        let url = node_url
-            .join(relative_url)
-            .map_err(|e| AppError::InvalidPackage(e.to_string()))?;
-        if url.origin() != node_url.origin() || url.fragment().is_some() {
-            return Err(AppError::InvalidPackage(
-                "resource URL must remain on the node origin".into(),
-            ));
-        }
-        let file = tokio::fs::File::open(path)
-            .await
-            .map_err(|e| AppError::Storage(e.to_string()))?;
-        let stream = tokio_util::io::ReaderStream::new(file);
-        let request = self
-            .download_client
-            .put(url)
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/octet-stream");
-        let request = match credential {
-            SessionCredential::Bearer(t) => request.bearer_auth(t.as_str()),
-            SessionCredential::Cookie(c) => {
-                request.header(COOKIE, format!("access_token={}", c.as_str()))
-            }
-        };
-        request
-            .body(reqwest::Body::wrap_stream(stream))
-            .send()
-            .await
-            .map_err(|e| AppError::Download(safe_network_error(&e)))
-    }
-
+    /// A ranged GET for continuing a partially written download. Only the
+    /// node's answer says whether the range resumed anything: `206` continues
+    /// the file at `start`, anything else makes the caller start over.
     pub async fn get_ranged_with_unlock(
         &self,
         node_url: &Url,
@@ -329,6 +277,27 @@ impl NodeClient {
             .header(reqwest::header::RANGE, format!("bytes={start}-"));
         if let Some(etag) = if_range {
             request = request.header(reqwest::header::IF_RANGE, etag);
+        }
+        request
+            .send()
+            .await
+            .map_err(|error| AppError::Download(safe_network_error(&error)))
+    }
+
+    /// A request of an installed module. `modules::installed::node` has checked
+    /// the address.
+    pub async fn send_for_module(
+        &self,
+        method: reqwest::Method,
+        url: Url,
+        credential: &SessionCredential,
+        body: Option<(&str, reqwest::Body)>,
+    ) -> AppResult<reqwest::Response> {
+        let mut request = apply_credential(self.download_client.request(method, url), credential);
+        if let Some((kind, body)) = body {
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, kind)
+                .body(body);
         }
         request
             .send()

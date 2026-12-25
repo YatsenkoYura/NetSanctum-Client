@@ -54,6 +54,7 @@ if-addrs = "0.16"
 # and denies every permission request nobody answers. Same crate and features
 # wry already builds, so it adds nothing to the dependency tree.
 [target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18.2"
 webkit2gtk = { version = "=2.0.2", features = ["v2_40"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
