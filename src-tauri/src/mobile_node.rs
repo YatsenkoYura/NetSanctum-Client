@@ -313,8 +313,8 @@ struct PickedFile {
 /// is. An empty list means the picker was dismissed.
 pub async fn pick_files<R: Runtime>(
     app: &AppHandle<R>,
-) -> AppResult<Vec<crate::lan::files::Outgoing>> {
-    use crate::lan::files::{Entry, Outgoing, Source, clean_component, unique};
+) -> AppResult<Vec<crate::modules::lan::files::Outgoing>> {
+    use crate::modules::lan::files::{Entry, Outgoing, Source, clean_component, unique};
     use std::os::fd::FromRawFd;
 
     let picked: Option<PickedFiles> = app
@@ -352,10 +352,10 @@ pub async fn pick_files<R: Runtime>(
             source: Some(source),
         });
     }
-    if out.len() > crate::lan::files::MAX_FILES {
+    if out.len() > crate::modules::lan::files::MAX_FILES {
         return Err(AppError::Internal(format!(
             "За раз можно передать не больше {} файлов",
-            crate::lan::files::MAX_FILES
+            crate::modules::lan::files::MAX_FILES
         )));
     }
     Ok(out)

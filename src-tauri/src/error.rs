@@ -45,6 +45,8 @@ pub enum AppError {
     RangeNotSatisfiable,
     #[error("Ошибка локального хранилища: {0}")]
     Storage(String),
+    #[error("Этот модуль выключен. Включите его в разделе «Модули».")]
+    ModuleDisabled,
     #[error("Внутренняя ошибка приложения: {0}")]
     Internal(String),
 }

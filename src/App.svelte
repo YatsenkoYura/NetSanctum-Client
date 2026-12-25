@@ -3,8 +3,10 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { open as pickFile, save as pickSavePath } from "@tauri-apps/plugin-dialog";
   import { onMount, tick } from "svelte";
-  import LanExchange from "./LanExchange.svelte";
+  import { derived } from "svelte/store";
   import PassphrasePrompt from "./PassphrasePrompt.svelte";
+  import { clientModules, listModules, setModuleEnabled } from "./modules";
+  import type { ClientModule, ModuleHost, ModuleStatus } from "./modules/types";
   import {
     bootstrap,
     bindDriveWorkspace,
@@ -50,13 +52,13 @@
     type DriveMirrorDirection,
     type DriveMirrorPreview,
     type ImportNspResult,
-    type LanStatus,
     type ModuleShortcutTarget,
     type NodeTheme,
     type NspPackage,
   } from "./lib/api";
 
-  type View = "packages" | "downloads" | "drive" | "lan" | "node";
+  // The client's own sections, or the id of a module.
+  type View = string;
   type SortKey = "added" | "name" | "size";
   type DownloadState = { status: string; progress: number; message: string };
   // A question asked inside the window instead of the browser's confirm() and
@@ -70,7 +72,6 @@
     run: (value: string) => Promise<void> | void;
   };
   type Command = { label: string; hint: string; run: () => void };
-  const tabOrder: View[] = ["packages", "downloads", "drive", "lan", "node"];
 
   let connection: ConnectionState = {
     status: "disconnected",
@@ -133,8 +134,12 @@
   let paletteIndex = 0;
   let toast = "";
   let toastTimer: number | undefined;
-  let lanEnabled = false;
-  let lan: LanStatus | null = null;
+  let enabledIds = new Set<string>();
+  let moduleBusy = "";
+  const moduleStatus = derived(
+    clientModules.map((module) => module.status),
+    (all) => Object.fromEntries(all.map((status, index) => [clientModules[index].id, status])) as Record<string, ModuleStatus>,
+  );
   let searchInput: HTMLInputElement | undefined;
   let paletteInput: HTMLInputElement | undefined;
   let dialogInput: HTMLInputElement | undefined;
@@ -151,14 +156,16 @@
     packages: "Пакеты",
     downloads: "Загрузки",
     drive: "Drive",
-    lan: "Обмен по сети",
     node: "Узел",
+    modules: "Модули",
+    ...Object.fromEntries(clientModules.map((module) => [module.id, module.title])),
   };
   const icons: Record<string, string> = {
     packages: '<path d="M3 7l9-4 9 4v10l-9 4-9-4z"/><path d="M3 7l9 4 9-4M12 11v10"/>',
     downloads: '<path d="M12 3v12m-5-5l5 5 5-5M4 21h16"/>',
     drive: '<path d="M20 11a8 8 0 0 0-14.3-4.9L4 8m0-5v5h5M4 13a8 8 0 0 0 14.3 4.9L20 16m0 5v-5h-5"/>',
-    lan: '<path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M2 9a15 15 0 0 1 20 0"/><circle cx="12" cy="19.5" r=".8"/>',
+    modules: '<rect x="4" y="4" width="7" height="7" rx="1"/><rect x="4" y="13" width="7" height="7" rx="1"/><rect x="13" y="13" width="7" height="7" rx="1"/><path d="M16.5 4v7M13 7.5h7"/>',
+    ...Object.fromEntries(clientModules.map((module) => [module.id, module.icon])),
     node: '<rect x="3" y="4" width="18" height="7" rx="1"/><rect x="3" y="13" width="18" height="7" rx="1"/><path d="M7 7.5h.01M7 16.5h.01"/>',
     search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>',
     lock: '<rect x="5" y="11" width="14" height="10" rx="1"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
@@ -172,6 +179,7 @@
     try {
       const [state, mobilePlatform] = await Promise.all([bootstrap(), isMobile()]);
       connection = state.connection;
+      enabledIds = new Set((await listModules()).filter((module) => module.enabled).map((module) => module.id));
       packages = await listNspPackages();
       driveMounts = await listDriveMounts();
       vaultExists = state.vault_exists;
@@ -654,7 +662,17 @@
   $: allShownChecked = shown.length > 0 && shown.every((item) => checked.has(item.container_id));
   $: downloading = downloadStatus?.status === "downloading" ? downloadStatus : null;
   $: driveChanged = Object.values(drivePlans).filter((p) => p.local_changes + p.remote_changes + p.conflicts.length > 0).length;
-  $: lanAttention = Boolean(lan?.session?.incoming_offer) || Boolean(lan?.session && !lan.session.paired && lan.session.code);
+  $: activeModules = clientModules.filter((module) => enabledIds.has(module.id));
+  $: tabOrder = ["packages", "downloads", "drive", ...activeModules.map((module) => module.id), "node"];
+  $: moduleHost = {
+    mobile,
+    packages,
+    packageTitle,
+    packageSubtitle,
+    formatSize,
+    describeError,
+    reloadPackages: () => void reloadPackages(),
+  } satisfies ModuleHost;
   $: connected = connection.status === "connected";
   $: if (selected && editFor !== selected.container_id) {
     editFor = selected.container_id;
@@ -958,10 +976,27 @@
     }
   }
 
-  function sendOverLan(item: NspPackage) {
-    lanEnabled = true;
-    go("lan");
-    showToast(`Подключитесь к устройству и отправьте «${packageTitle(item)}»`);
+  // ---------- modules ----------
+
+  function runModule(module: ClientModule, run: () => void) {
+    run();
+    go(module.id);
+  }
+
+  async function switchModule(module: ClientModule, on: boolean) {
+    moduleBusy = module.id;
+    try {
+      await setModuleEnabled(module.id, on);
+      if (!on) module.reset?.();
+      const next = new Set(enabledIds);
+      if (on) next.add(module.id);
+      else next.delete(module.id);
+      enabledIds = next;
+    } catch (cause) {
+      error = describeError(cause);
+    } finally {
+      moduleBusy = "";
+    }
   }
 
   // ---------- smart shortcuts (Android) ----------
@@ -1060,7 +1095,7 @@
   // ---------- command palette and keys ----------
 
   function commands(): Command[] {
-    const list: Command[] = (Object.keys(views) as View[]).map((key) => ({
+    const list: Command[] = [...tabOrder, "modules"].map((key) => ({
       label: `Перейти: ${views[key]}`,
       hint: "раздел",
       run: () => go(key),
@@ -1069,14 +1104,11 @@
     if (connected) list.push({ label: "Открыть узел", hint: "действие", run: () => void showNode() });
     else list.push({ label: vaultExists ? "Разблокировать хранилище" : "Подключиться к узлу", hint: "действие", run: () => go("node") });
     if (connected && !mobile) list.push({ label: "Заблокировать хранилище", hint: "действие", run: () => void lock() });
-    list.push({
-      label: lanEnabled ? "Выключить обмен по сети" : "Включить обмен по сети",
-      hint: "действие",
-      run: () => {
-        lanEnabled = !lanEnabled;
-        go("lan");
-      },
-    });
+    for (const module of activeModules) {
+      for (const action of module.commands?.() ?? []) {
+        list.push({ label: action.label, hint: "действие", run: () => runModule(module, action.run) });
+      }
+    }
     for (const group of groupNames) {
       list.push({ label: `Группа: ${group}`, hint: "фильтр", run: () => selectGroup(group) });
     }
@@ -1263,12 +1295,18 @@
             {@html icon("drive")} Drive
             {#if driveChanged}<span class="badge">{driveChanged}</span>{:else}<span class="count">{driveMounts.length}</span>{/if}
           </button>
-          <button type="button" class:on={view === "lan"} on:click={() => go("lan")}>
-            {@html icon("lan")} Обмен по сети
-            {#if lanAttention}<span class="badge">!</span>{:else if lanEnabled}<span class="badge">вкл</span>{/if}
-          </button>
+          {#each activeModules as module (module.id)}
+            {@const badge = $moduleStatus[module.id].badge}
+            <button type="button" class:on={view === module.id} on:click={() => go(module.id)}>
+              {@html icon(module.id)} {module.title}
+              {#if badge}<span class="badge">{badge}</span>{/if}
+            </button>
+          {/each}
           <button type="button" class:on={view === "node"} on:click={() => go("node")}>
             {@html icon("node")} Узел
+          </button>
+          <button type="button" class:on={view === "modules"} on:click={() => go("modules")}>
+            {@html icon("modules")} Модули
           </button>
         </nav>
       </aside>
@@ -1288,7 +1326,12 @@
               <button type="button" class="btn sm ghost" on:click={() => renameGroup(groupFilter)}>Переименовать</button>
             {/if}
             <span class="spacer"></span>
-            <button type="button" class="btn" on:click={() => { lanEnabled = true; go("lan"); }}>{@html icon("lan")} Обмен по сети</button>
+            {#each activeModules as module (module.id)}
+              {#if module.launch}
+                {@const launch = module.launch}
+                <button type="button" class="btn" on:click={() => runModule(module, launch.run)}>{@html icon(module.id)} {launch.label}</button>
+              {/if}
+            {/each}
             <button type="button" class="btn pri" disabled={transferBusy !== ""} on:click={importPackage}>
               {@html icon("plus")} {transferBusy === "import" ? "Импорт…" : "Импорт .nsp"}
             </button>
@@ -1495,6 +1538,7 @@
           <div class="head">
             <h1>Узел</h1>
             <span class="spacer"></span>
+            {#if mobile}<button type="button" class="btn" on:click={() => go("modules")}>{@html icon("modules")} Модули</button>{/if}
             {#if connected}<button type="button" class="btn pri" on:click={showNode}>{@html icon("open")} Открыть узел</button>{/if}
           </div>
           {#if connected}
@@ -1600,7 +1644,7 @@
               <div class="cards">
                 <article class="card">
                   <div class="card-head">
-                    <div class="card-title"><b>Без подключения доступно</b><small>офлайн-пакеты, импорт и обмен по сети</small></div>
+                    <div class="card-title"><b>Без подключения доступно</b><small>офлайн-пакеты, импорт и модули</small></div>
                   </div>
                   {#each [...packages].sort((a, b) => b.added_at - a.added_at).slice(0, 4) as item (item.container_id)}
                     <div class="card-row">
@@ -1610,7 +1654,12 @@
                   {/each}
                   <div class="card-row actions">
                     <button type="button" class="btn sm" on:click={() => go("packages")}>Все пакеты ({packages.length})</button>
-                    <button type="button" class="btn sm" on:click={() => { lanEnabled = true; go("lan"); }}>Обмен по сети</button>
+                    {#each activeModules as module (module.id)}
+                      {#if module.launch}
+                        {@const launch = module.launch}
+                        <button type="button" class="btn sm" on:click={() => runModule(module, launch.run)}>{launch.label}</button>
+                      {/if}
+                    {/each}
                   </div>
                 </article>
                 <article class="card">
@@ -1623,38 +1672,32 @@
           {/if}
         {/if}
 
-        <!-- Kept mounted while on, so the device stays visible from any section. -->
-        <div class:hidden={view !== "lan"}>
-          <div class="head"><h1>Обмен по сети</h1></div>
-          <div class="section">
-            {#if lanEnabled}
-              <LanExchange
-                {packages}
-                title={packageTitle}
-                subtitle={packageSubtitle}
-                size={formatSize}
-                describe={describeError}
-                onReceived={() => void reloadPackages()}
-                onStatus={(status) => (lan = status)}
-                onStop={() => (lanEnabled = false)}
-                {mobile}
-              />
-            {:else}
+        {#if view === "modules"}
+          <div class="head"><h1>Модули</h1></div>
+          <div class="section cards">
+            {#each clientModules as module (module.id)}
+              {@const on = enabledIds.has(module.id)}
               <article class="card">
                 <div class="card-head">
-                  <div class="card-title">
-                    <b>Обмен выключен</b>
-                    <small>Пока обмен включён, это устройство видно другим в той же сети</small>
-                  </div>
-                  <button type="button" class="btn pri sm" on:click={() => (lanEnabled = true)}>Включить обмен</button>
-                </div>
-                <div class="card-body small muted">
-                  Передаются пакеты из библиотеки и любые файлы и папки. Передача шифруется, а каждое соединение подтверждается одинаковым кодом на обоих экранах. Пакеты с паролем передаются запечатанными.
+                  {@html icon(module.id)}
+                  <div class="card-title"><b>{module.title}</b><small>{module.description}</small></div>
+                  {#if on}<button type="button" class="btn sm" on:click={() => go(module.id)}>Открыть</button>{/if}
+                  <button type="button" class="btn sm" class:pri={!on} disabled={moduleBusy !== ""} on:click={() => switchModule(module, !on)}>
+                    {on ? "Выключить" : "Включить"}
+                  </button>
                 </div>
               </article>
-            {/if}
+            {/each}
+            <div class="small muted">Выключенный модуль не работает в фоне и не виден в меню. Его данные остаются на устройстве.</div>
           </div>
-        </div>
+        {/if}
+
+        <!-- Kept mounted while on, so a module goes on working from any section. -->
+        {#each activeModules as module (module.id)}
+          <div class:hidden={view !== module.id}>
+            <svelte:component this={module.section} host={moduleHost} />
+          </div>
+        {/each}
       </main>
 
       {#if selected && view === "packages"}
@@ -1694,7 +1737,14 @@
                 {@html icon("lock")} {transferBusy === `seal:${item.container_id}` ? "Экспорт…" : "Экспорт с паролем"}
               </button>
             {/if}
-            <button type="button" class="btn sm left" on:click={() => sendOverLan(item)}>{@html icon("lan")} Отправить по сети</button>
+            {#each activeModules as module (module.id)}
+              {#if module.packageAction}
+                {@const action = module.packageAction}
+                <button type="button" class="btn sm left" on:click={() => runModule(module, () => showToast(action.run(packageTitle(item))))}>
+                  {@html icon(module.id)} {action.label}
+                </button>
+              {/if}
+            {/each}
             {#if canShortcut(item)}
               <button type="button" class="btn sm left" on:click={() => addModuleShortcut(item)}>Ярлык на рабочий стол</button>
             {/if}
@@ -1724,19 +1774,22 @@
   <footer class="status">
     <span><i class="dot" class:on={connected} class:warn={connection.status === "vault_locked"}></i>{labels[connection.status]}{connection.node_url ? ` · ${host(connection.node_url)}` : ""}</span>
     <span>пакетов {packages.length} · {formatSize(totalSize)}</span>
-    <span>обмен {lanEnabled ? (lan?.session?.paired ? `с ${lan.session.peer_name}` : "включён") : "выключен"}</span>
+    {#each activeModules as module (module.id)}
+      {@const line = $moduleStatus[module.id].line}
+      {#if line}<span>{line}</span>{/if}
+    {/each}
     <span>Drive {driveMounts.length ? `${driveMounts.length} ${plural(driveMounts.length, "папка", "папки", "папок")}` : "без папок"}{driveChanged ? `, с изменениями ${driveChanged}` : ""}</span>
     <span class="right">тема узла {themeId || "по умолчанию"}</span>
   </footer>
 
-  <nav class="tabs" aria-label="Разделы">
+  <nav class="tabs" aria-label="Разделы" style:--tabs={tabOrder.length}>
     {#each tabOrder as key}
       <button type="button" class:on={view === key} on:click={() => go(key)}>
         {@html icon(key)}
-        {key === "lan" ? "Обмен" : views[key]}
+        {clientModules.find((module) => module.id === key)?.shortTitle ?? views[key]}
         {#if key === "downloads" && downloading}<span class="badge">{Math.round(downloading.progress * 100)}</span>
         {:else if key === "drive" && driveChanged}<span class="badge">{driveChanged}</span>
-        {:else if key === "lan" && (lanAttention || lanEnabled)}<span class="badge">{lanAttention ? "!" : "•"}</span>
+        {:else if $moduleStatus[key]?.tabBadge}<span class="badge">{$moduleStatus[key].tabBadge}</span>
         {:else if key === "node" && !connected}<span class="badge">!</span>{/if}
       </button>
     {/each}

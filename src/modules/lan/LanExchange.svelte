@@ -13,8 +13,8 @@
     lanStatus,
     lanStop,
     type LanStatus,
-    type NspPackage,
-  } from "./lib/api";
+  } from "./api";
+  import type { NspPackage } from "../../lib/api";
 
   export let packages: NspPackage[];
   export let title: (item: NspPackage) => string;
@@ -88,11 +88,16 @@
     connecting = false;
   }
 
+  // Refused when the whole module was switched off, which stopped it already.
+  function stop() {
+    lanStop().catch(() => {});
+  }
+
   onMount(() => {
     // Listening starts with this panel and ends with it.
     void run(lanStart).then(() => {
       // Closed while it was starting: the stop sent then came too early.
-      if (closed) void lanStop();
+      if (closed) stop();
       else void refresh();
     });
   });
@@ -101,7 +106,7 @@
     closed = true;
     window.clearTimeout(timer);
     onStatus(null);
-    void lanStop();
+    stop();
   });
 </script>
 

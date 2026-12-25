@@ -16,10 +16,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::State;
+use tauri::ipc::Invoke;
+use tauri::{AppHandle, Manager, State, Wry};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
+use super::ClientModule;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 pub use discovery::Peer;
@@ -27,7 +29,43 @@ pub use session::View;
 use session::{Command, SharedView};
 
 /// Where incoming files wait until they are checked; emptied at start.
-pub(crate) const STAGING_DIR: &str = "lan-staging";
+const STAGING_DIR: &str = "lan-staging";
+
+pub struct LanModule;
+
+impl ClientModule for LanModule {
+    fn id(&self) -> &'static str {
+        "lan"
+    }
+
+    fn prepare(&self, data_dir: &Path) {
+        let _ = std::fs::remove_dir_all(data_dir.join(STAGING_DIR));
+    }
+
+    fn setup(&self, app: &AppHandle) {
+        app.manage(LanService::default());
+    }
+
+    fn handle(&self, invoke: Invoke<Wry>) -> bool {
+        let handler: fn(Invoke<Wry>) -> bool = tauri::generate_handler![
+            lan_start,
+            lan_stop,
+            lan_status,
+            lan_connect,
+            lan_confirm,
+            lan_send,
+            lan_send_files,
+            lan_send_device_files,
+            lan_answer,
+            lan_disconnect,
+        ];
+        handler(invoke)
+    }
+
+    fn stop(&self, app: &AppHandle) {
+        app.state::<LanService>().stop();
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
@@ -299,10 +337,17 @@ impl LanService {
 
 #[tauri::command]
 pub async fn lan_start(
+    app: AppHandle,
     state: State<'_, AppState>,
     lan: State<'_, LanService>,
 ) -> AppResult<Status> {
-    lan.start(state.data_dir()).await
+    let status = lan.start(state.data_dir()).await?;
+    // Switched off while it was starting: the stop sent then came too early.
+    if !super::is_enabled(&app, LanModule.id()) {
+        lan.stop();
+        return Err(AppError::ModuleDisabled);
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -349,10 +394,7 @@ pub async fn lan_send_files(lan: State<'_, LanService>, paths: Vec<String>) -> A
 /// Pick files with the Android system picker and send them. `false` means the
 /// picker was dismissed.
 #[tauri::command]
-pub async fn lan_send_device_files(
-    app: tauri::AppHandle,
-    lan: State<'_, LanService>,
-) -> AppResult<bool> {
+pub async fn lan_send_device_files(app: AppHandle, lan: State<'_, LanService>) -> AppResult<bool> {
     #[cfg(target_os = "android")]
     {
         let files = crate::mobile_node::pick_files(&app).await?;
@@ -373,7 +415,7 @@ pub async fn lan_send_device_files(
 /// Downloads/NetSanctum (on Android through the shared Downloads collection).
 #[tauri::command]
 pub fn lan_answer(
-    app: tauri::AppHandle,
+    app: AppHandle,
     lan: State<'_, LanService>,
     accept: bool,
     folder: Option<String>,
@@ -388,7 +430,7 @@ pub fn lan_answer(
 }
 
 #[cfg(target_os = "android")]
-fn files_target(app: &tauri::AppHandle, _folder: Option<String>) -> AppResult<files::Target> {
+fn files_target(app: &AppHandle, _folder: Option<String>) -> AppResult<files::Target> {
     let app = app.clone();
     Ok(files::Target::Publish(Arc::new(move |path, relative| {
         crate::mobile_node::publish_received_file(&app, path, relative)
@@ -396,8 +438,7 @@ fn files_target(app: &tauri::AppHandle, _folder: Option<String>) -> AppResult<fi
 }
 
 #[cfg(not(target_os = "android"))]
-fn files_target(app: &tauri::AppHandle, folder: Option<String>) -> AppResult<files::Target> {
-    use tauri::Manager;
+fn files_target(app: &AppHandle, folder: Option<String>) -> AppResult<files::Target> {
     let folder = match folder.filter(|folder| !folder.trim().is_empty()) {
         Some(folder) => PathBuf::from(folder),
         None => app

@@ -7,10 +7,10 @@ mod downloads;
 mod drive_mirror;
 mod drive_sync;
 mod error;
-mod lan;
 mod library;
 #[cfg(target_os = "android")]
 mod mobile_node;
+mod modules;
 mod node;
 #[cfg(not(mobile))]
 mod node_view;
@@ -512,14 +512,68 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(target_os = "android")]
     let builder = builder.plugin(mobile_node::init());
+    // The client's own commands. A module's are listed in the module.
+    let core: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+        modules::list_modules,
+        modules::set_module_enabled,
+        bootstrap,
+        get_theme,
+        report_theme,
+        diagnose_node,
+        shortcut_online_available,
+        download_package,
+        downloads::list_nsp_packages,
+        downloads::open_nsp_offline,
+        downloads::open_sealed_nsp_offline,
+        downloads::lock_nsp_session,
+        downloads::import_nsp,
+        downloads::export_nsp,
+        downloads::export_nsp_package,
+        downloads::import_nsp_from_device,
+        downloads::take_incoming_nsp,
+        downloads::export_nsp_to_device,
+        downloads::open_sealed_nsp_prompted,
+        passphrase_prompt::passphrase_prompt_spec,
+        passphrase_prompt::passphrase_prompt_submit,
+        passphrase_prompt::passphrase_prompt_cancel,
+        downloads::rekey_nsp,
+        downloads::rename_sealed_alias,
+        downloads::rename_nsp_package,
+        downloads::set_nsp_package_group,
+        downloads::rename_nsp_group,
+        downloads::delete_nsp_package,
+        downloads::rescan_nsp_library,
+        connect_node,
+        save_mobile_session,
+        unlock_vault,
+        unlock_shortcut,
+        open_node,
+        open_node_module,
+        disconnect_node,
+        lock_vault,
+        reset_connection,
+        list_drive_mounts,
+        bind_drive_workspace,
+        unlink_drive_workspace,
+        plan_drive_sync,
+        execute_drive_sync,
+        mirror_drive_workspace,
+        is_mobile,
+        create_module_shortcut,
+        take_mobile_shortcut,
+        show_home,
+        navigate_back,
+        hide_to_tray,
+    ];
     builder
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
+            modules::prepare(&data_dir);
             let state = AppState::new(&data_dir).map_err(|error| error.to_string())?;
             app.manage(state);
             app.manage(passphrase_prompt::PassphrasePrompter::default());
-            app.manage(lan::LanService::default());
+            modules::setup(app.handle(), &data_dir);
             #[cfg(not(mobile))]
             {
                 let tray_available = window_chrome::install_tray(app).is_ok();
@@ -548,66 +602,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            bootstrap,
-            get_theme,
-            report_theme,
-            diagnose_node,
-            shortcut_online_available,
-            download_package,
-            downloads::list_nsp_packages,
-            downloads::open_nsp_offline,
-            downloads::open_sealed_nsp_offline,
-            downloads::lock_nsp_session,
-            downloads::import_nsp,
-            downloads::export_nsp,
-            downloads::export_nsp_package,
-            downloads::import_nsp_from_device,
-            downloads::take_incoming_nsp,
-            downloads::export_nsp_to_device,
-            downloads::open_sealed_nsp_prompted,
-            passphrase_prompt::passphrase_prompt_spec,
-            passphrase_prompt::passphrase_prompt_submit,
-            passphrase_prompt::passphrase_prompt_cancel,
-            downloads::rekey_nsp,
-            downloads::rename_sealed_alias,
-            downloads::rename_nsp_package,
-            downloads::set_nsp_package_group,
-            downloads::rename_nsp_group,
-            downloads::delete_nsp_package,
-            downloads::rescan_nsp_library,
-            connect_node,
-            save_mobile_session,
-            unlock_vault,
-            unlock_shortcut,
-            open_node,
-            open_node_module,
-            disconnect_node,
-            lock_vault,
-            reset_connection,
-            list_drive_mounts,
-            bind_drive_workspace,
-            unlink_drive_workspace,
-            plan_drive_sync,
-            execute_drive_sync,
-            mirror_drive_workspace,
-            is_mobile,
-            create_module_shortcut,
-            take_mobile_shortcut,
-            lan::lan_start,
-            lan::lan_stop,
-            lan::lan_status,
-            lan::lan_connect,
-            lan::lan_confirm,
-            lan::lan_send,
-            lan::lan_send_files,
-            lan::lan_send_device_files,
-            lan::lan_answer,
-            lan::lan_disconnect,
-            show_home,
-            navigate_back,
-            hide_to_tray,
-        ])
+        .invoke_handler(move |invoke| modules::route(invoke, core))
         .run(tauri::generate_context!())
         .expect("Netsanctum Client runtime failed");
 }

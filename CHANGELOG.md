@@ -4,6 +4,12 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+### Added
+
+- A Modules section where optional parts of the client are switched on and off.
+  LAN exchange is the first module; while it is off it does not run, answer or
+  appear in the menu. Modules are described in `docs/client-modules.md`.
+
 ## [3.5.0] - 2026-12-17
 
 ### Added

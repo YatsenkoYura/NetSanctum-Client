@@ -154,7 +154,7 @@ publish over a newer refresh or a later delete. Exact duplicate manifest URLs re
 
 ## Local network exchange
 
-`src-tauri/src/lan/` moves `.nsp` containers between two clients without a node.
+`src-tauri/src/modules/lan/`, a client module (`docs/client-modules.md`), moves `.nsp` containers between two clients without a node.
 
 - Nothing listens until the exchange window is open; closing it stops the TCP
   listener, the discovery socket and any session.
