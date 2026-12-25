@@ -1153,6 +1153,9 @@ pub(crate) fn import_nsp_file(data_dir: &Path, source: &Path) -> AppResult<Packa
     if nsp_store::find_package(data_dir, &inspect.container_id)?.is_some() {
         return Err(AppError::AlreadyExists(inspect.container_id));
     }
+    if !inspect.sealed && crate::modules::installed::package::is_module(source) {
+        return Err(AppError::ModuleInLibrary);
+    }
     let packages_dir = data_dir.join("packages");
     std::fs::create_dir_all(&packages_dir)
         .map_err(|error| storage_error("create package directory", &packages_dir, error))?;
@@ -1356,13 +1359,36 @@ async fn open_offline_access(
     record: &nsp_store::PackageRecord,
     access: crate::offline_gateway::OfflineAccess,
 ) -> AppResult<()> {
+    show_offline(
+        app,
+        record.module_id.as_deref().unwrap_or(""),
+        record.module_title.as_deref().unwrap_or(""),
+        "OFFLINE PACKAGE",
+        false,
+        access,
+    )
+    .await
+}
+
+/// Show a page of the loopback gateway in the isolated view. `label` stands in
+/// the desktop header. `restricted` is for an installed module: the view then
+/// refuses what a package of the node may do, such as following a link out.
+pub(crate) async fn show_offline(
+    app: &AppHandle,
+    module_id: &str,
+    module_title: &str,
+    label: &str,
+    restricted: bool,
+    access: crate::offline_gateway::OfflineAccess,
+) -> AppResult<()> {
     #[cfg(not(mobile))]
     {
-        let _ = record;
-        crate::offline_view::open_access(app, access).await
+        let _ = (module_id, module_title);
+        crate::offline_view::open_access(app, access, label, restricted).await
     }
     #[cfg(target_os = "android")]
     {
+        let _ = label;
         // The package opens in the same native WebView as a live node, pointed
         // at the loopback gateway with its capability cookie. The "node" origin
         // is the gateway itself: there is no remote node behind a local file.
@@ -1370,16 +1396,17 @@ async fn open_offline_access(
             app,
             &access.url,
             &access.origin,
-            record.module_id.as_deref().unwrap_or(""),
-            record.module_title.as_deref().unwrap_or(""),
+            module_id,
+            module_title,
             "",
             &access.token,
+            restricted,
             &crate::theme::ThemeStore::new(app.state::<AppState>().data_dir()).load(),
         )
     }
     #[cfg(all(mobile, not(target_os = "android")))]
     {
-        let _ = (app, record, access);
+        let _ = (app, module_id, module_title, label, restricted, access);
         Err(AppError::Internal(
             "Offline packages are not supported on this platform yet.".into(),
         ))
@@ -1620,7 +1647,7 @@ async fn export_package_to(
 
 /// Remove the private copy of an incoming document and its one-off directory.
 #[cfg(target_os = "android")]
-fn discard_device_copy(path: &Path) {
+pub(crate) fn discard_device_copy(path: &Path) {
     let _ = std::fs::remove_file(path);
     if let Some(parent) = path.parent() {
         let _ = std::fs::remove_dir(parent);

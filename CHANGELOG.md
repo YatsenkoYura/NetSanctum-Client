@@ -9,6 +9,10 @@ All notable changes will be documented here. The project follows Semantic Versio
 - A Modules section where optional parts of the client are switched on and off.
   LAN exchange is the first module; while it is off it does not run, answer or
   appear in the menu. Modules are described in `docs/client-modules.md`.
+- Modules can be installed from a file, updated and removed without updating the
+  client. Such a module is a set of pages in the isolated view: it has no
+  network access and no commands. Everything it asks for is off until switched
+  on in the module's settings, and off again after an update.
 
 ### Fixed
 

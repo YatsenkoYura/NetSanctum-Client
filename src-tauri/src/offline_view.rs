@@ -8,10 +8,43 @@ use crate::state::AppState;
 const OFFLINE_WEBVIEW_LABEL: &str = "offline";
 const HOME_NAVIGATION_HOST: &str = "desktop.invalid";
 
+/// Turn off in the engine what an installed module must not have. Its page
+/// loads only after this.
+#[cfg(target_os = "linux")]
+fn restrict(webview: &tauri::Webview) -> AppResult<()> {
+    webview
+        .with_webview(|platform| {
+            use webkit2gtk::{PermissionRequestExt, SettingsExt, WebViewExt};
+            let view = platform.inner();
+            if let Some(settings) = WebViewExt::settings(&view) {
+                settings.set_enable_media_stream(false);
+                settings.set_enable_webrtc(false);
+                settings.set_enable_dns_prefetching(false);
+                settings.set_enable_html5_local_storage(false);
+                settings.set_enable_html5_database(false);
+            }
+            view.connect_permission_request(|_, request| {
+                request.deny();
+                true
+            });
+        })
+        .map_err(|error| AppError::Internal(error.to_string()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn restrict(_webview: &tauri::Webview) -> AppResult<()> {
+    Ok(())
+}
+
 /// Open an already-activated NSP2 container in the isolated offline webview.
 /// The caller owns the gateway session; this function only installs the
 /// capability cookie and shows the encrypted-at-rest container's root page.
-pub async fn open_access(app: &AppHandle, access: OfflineAccess) -> AppResult<()> {
+pub async fn open_access(
+    app: &AppHandle,
+    access: OfflineAccess,
+    label: &str,
+    restricted: bool,
+) -> AppResult<()> {
     let root_url = access.root_url.clone();
     if !root_url.starts_with('/') || root_url.starts_with("//") || root_url.contains('#') {
         return Err(AppError::InvalidPackage("invalid offline root URL".into()));
@@ -20,6 +53,14 @@ pub async fn open_access(app: &AppHandle, access: OfflineAccess) -> AppResult<()
         .parse()
         .map_err(|error: url::ParseError| AppError::Internal(error.to_string()))?;
     let allowed_origin = access.origin.clone();
+    // The content policy does not cover everything that opens a connection
+    // (`<link rel="preconnect">`). With the module's own address as the proxy,
+    // the view has nowhere else to connect to. Android does the same.
+    #[cfg(target_os = "linux")]
+    let own_address: tauri::Url = access
+        .origin
+        .parse()
+        .map_err(|error: url::ParseError| AppError::Internal(error.to_string()))?;
     let main_window = app
         .get_window("main")
         .ok_or_else(|| AppError::Internal("главное окно не найдено".into()))?;
@@ -32,6 +73,8 @@ pub async fn open_access(app: &AppHandle, access: OfflineAccess) -> AppResult<()
     let theme = crate::theme::ThemeStore::new(app.state::<AppState>().data_dir()).load();
     let theme_json =
         serde_json::to_string(&theme).map_err(|error| AppError::Internal(error.to_string()))?;
+    let label_json =
+        serde_json::to_string(label).map_err(|error| AppError::Internal(error.to_string()))?;
     let initialization_script = r#"
       (() => {
         addEventListener("DOMContentLoaded", () => {
@@ -69,10 +112,10 @@ pub async fn open_access(app: &AppHandle, access: OfflineAccess) -> AppResult<()
           };
           chrome.append(button("←", "Назад", () => action("back")));
           chrome.append(button("NC", "Client Home", () => action("home")));
-          chrome.append(button("LOCK", "Забыть ключи sealed-пакетов", () => action("lock-sealed")));
+          if (__LOCKABLE__) chrome.append(button("LOCK", "Забыть ключи sealed-пакетов", () => action("lock-sealed")));
           const label = document.createElement("div");
           label.className = "nsd-label";
-          label.textContent = "OFFLINE PACKAGE";
+          label.textContent = __LABEL__;
           chrome.append(label);
           const drag = document.createElement("div");
           drag.className = "nsd-drag";
@@ -89,7 +132,10 @@ pub async fn open_access(app: &AppHandle, access: OfflineAccess) -> AppResult<()
         }, { once: true });
       })();
     "#
-    .replace("__THEME__", &theme_json);
+    .replace("__LOCKABLE__", if restricted { "false" } else { "true" })
+    .replace("__THEME__", &theme_json)
+    // Last: the label is the only text that came from a package.
+    .replace("__LABEL__", &label_json);
     let builder = WebviewBuilder::new(
         OFFLINE_WEBVIEW_LABEL,
         WebviewUrl::External("about:blank".parse().expect("valid static URL")),
@@ -111,6 +157,20 @@ pub async fn open_access(app: &AppHandle, access: OfflineAccess) -> AppResult<()
         }
         url.as_str() == "about:blank" || url.origin().ascii_serialization() == allowed_origin
     });
+    let builder = if restricted {
+        // The page's own policy says the same; this holds without it.
+        builder
+            .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+            .on_download(|_, _| false)
+    } else {
+        builder
+    };
+    #[cfg(target_os = "linux")]
+    let builder = if restricted {
+        builder.proxy_url(own_address)
+    } else {
+        builder
+    };
     let offline_webview = main_window
         .add_child(
             builder,
@@ -118,6 +178,9 @@ pub async fn open_access(app: &AppHandle, access: OfflineAccess) -> AppResult<()
             tauri::LogicalSize::new(1, 1),
         )
         .map_err(|error| AppError::Internal(error.to_string()))?;
+    if restricted {
+        restrict(&offline_webview)?;
+    }
     let cookie = Cookie::build((SESSION_COOKIE, access.token))
         .domain("127.0.0.1")
         .path("/")

@@ -5,7 +5,20 @@
   import { onMount, tick } from "svelte";
   import { derived } from "svelte/store";
   import PassphrasePrompt from "./PassphrasePrompt.svelte";
-  import { clientModules, listModules, setModuleEnabled } from "./modules";
+  import {
+    answerModuleOffer,
+    clientModules,
+    listModules,
+    offerModule,
+    openModule,
+    permissionText,
+    setModuleEnabled,
+    setModulePermission,
+    uninstallModule,
+    type InstalledModule,
+    type ModuleOffer,
+    type ModulePermission,
+  } from "./modules";
   import type { ClientModule, ModuleHost, ModuleStatus } from "./modules/types";
   import {
     bootstrap,
@@ -70,6 +83,7 @@
     danger?: boolean;
     input?: { label: string; value: string; placeholder?: string; list?: string[]; maxlength?: number };
     run: (value: string) => Promise<void> | void;
+    cancel?: () => void;
   };
   type Command = { label: string; hint: string; run: () => void };
 
@@ -135,6 +149,9 @@
   let toast = "";
   let toastTimer: number | undefined;
   let enabledIds = new Set<string>();
+  let installedModules: InstalledModule[] = [];
+  /** The installed module whose settings are unfolded. */
+  let moduleSettingsId = "";
   let moduleBusy = "";
   const moduleStatus = derived(
     clientModules.map((module) => module.status),
@@ -179,7 +196,7 @@
     try {
       const [state, mobilePlatform] = await Promise.all([bootstrap(), isMobile()]);
       connection = state.connection;
-      enabledIds = new Set((await listModules()).filter((module) => module.enabled).map((module) => module.id));
+      await reloadModules();
       packages = await listNspPackages();
       driveMounts = await listDriveMounts();
       vaultExists = state.vault_exists;
@@ -663,7 +680,7 @@
   $: downloading = downloadStatus?.status === "downloading" ? downloadStatus : null;
   $: driveChanged = Object.values(drivePlans).filter((p) => p.local_changes + p.remote_changes + p.conflicts.length > 0).length;
   $: activeModules = clientModules.filter((module) => enabledIds.has(module.id));
-  $: tabOrder = ["packages", "downloads", "drive", ...activeModules.map((module) => module.id), "node"];
+  $: tabOrder = ["packages", "downloads", "drive", ...activeModules.map((module) => module.id), ...(installedModules.length ? ["modules"] : []), "node"];
   $: moduleHost = {
     mobile,
     packages,
@@ -983,20 +1000,102 @@
     go(module.id);
   }
 
-  async function switchModule(module: ClientModule, on: boolean) {
-    moduleBusy = module.id;
+  async function reloadModules() {
+    const all = await listModules();
+    enabledIds = new Set(all.filter((module) => module.enabled).map((module) => module.id));
+    installedModules = all.filter((module): module is InstalledModule => module.installed !== null);
+  }
+
+  async function withModule(id: string, work: () => Promise<void>) {
+    error = "";
+    moduleBusy = id;
     try {
-      await setModuleEnabled(module.id, on);
-      if (!on) module.reset?.();
-      const next = new Set(enabledIds);
-      if (on) next.add(module.id);
-      else next.delete(module.id);
-      enabledIds = next;
+      await work();
     } catch (cause) {
       error = describeError(cause);
     } finally {
       moduleBusy = "";
     }
+  }
+
+  const switchModule = (id: string, on: boolean) =>
+    withModule(id, async () => {
+      await setModuleEnabled(id, on);
+      if (!on) clientModules.find((module) => module.id === id)?.reset?.();
+      await reloadModules();
+    });
+
+  // The switch shows what the core answers, so a refused change springs back.
+  async function switchPermission(id: string, permission: ModulePermission, input: HTMLInputElement) {
+    await withModule(id, () => setModulePermission(id, permission, input.checked));
+    await reloadModules().catch((cause) => (error = describeError(cause)));
+    input.checked = installedModules.some((module) => module.id === id && module.installed.granted.includes(permission));
+  }
+
+  const openInstalled = (module: InstalledModule) => withModule(module.id, () => openModule(module.id));
+
+  const chooseModule = () =>
+    withModule("*", async () => {
+      let path: string | null = null;
+      if (!mobile) {
+        const picked = await pickFile({
+          multiple: false,
+          directory: false,
+          title: "Установить модуль",
+          filters: [{ name: "NetSanctum module", extensions: ["nsp"] }],
+        });
+        if (typeof picked !== "string") return;
+        path = picked;
+      }
+      const offer = await offerModule(path);
+      if (offer) await askToInstall(offer);
+    });
+
+  function askToInstall(offer: ModuleOffer) {
+    const update = offer.installed_version !== null;
+    const wants = offer.permissions.map((permission) => `«${permissionText[permission].title}»`).join(", ");
+    return ask({
+      title: update ? `Обновить «${offer.title}»?` : `Установить «${offer.title}»?`,
+      text: [
+        offer.description,
+        update ? `Версия ${offer.installed_version || "неизвестна"} → ${offer.version}. Данные модуля сохранятся.` : `Версия ${offer.version}.`,
+        wants
+          ? `Просит доступ: ${wants}. ${update ? "После обновления всё снова выключено" : "Сейчас всё выключено"}: включить можно в настройках модуля.`
+          : "Доступов не просит.",
+        "Клиент не проверяет, кто автор: ставьте только модули, которым доверяете.",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      ok: update ? "Обновить" : "Установить",
+      run: async () => {
+        await answerModuleOffer(offer.id, true);
+        await reloadModules();
+        moduleSettingsId = offer.id;
+        showToast(update ? `«${offer.title}» обновлён` : `«${offer.title}» установлен`);
+      },
+      cancel: () => void answerModuleOffer(offer.id, false),
+    });
+  }
+
+  function removeModule(module: InstalledModule, withData: boolean) {
+    void ask({
+      title: `Удалить «${module.installed.title}»?`,
+      text: withData
+        ? "Модуль и всё, что он сохранил на этом устройстве, будут удалены безвозвратно."
+        : "Данные модуля останутся на устройстве и вернутся, если установить его снова.",
+      ok: "Удалить",
+      danger: true,
+      run: async () => {
+        await uninstallModule(module.id, withData);
+        await reloadModules();
+      },
+    });
+  }
+
+  function closeDialog() {
+    if (dialogBusy) return;
+    dialog?.cancel?.();
+    dialog = null;
   }
 
   // ---------- smart shortcuts (Android) ----------
@@ -1095,11 +1194,16 @@
   // ---------- command palette and keys ----------
 
   function commands(): Command[] {
-    const list: Command[] = [...tabOrder, "modules"].map((key) => ({
+    const list: Command[] = [...new Set([...tabOrder, "modules"])].map((key) => ({
       label: `Перейти: ${views[key]}`,
       hint: "раздел",
       run: () => go(key),
     }));
+    for (const module of installedModules) {
+      if (enabledIds.has(module.id) && !module.installed.broken) {
+        list.push({ label: `Открыть: ${module.installed.title}`, hint: "модуль", run: () => void openInstalled(module) });
+      }
+    }
     list.push({ label: "Импорт .nsp", hint: "действие", run: () => void importPackage() });
     if (connected) list.push({ label: "Открыть узел", hint: "действие", run: () => void showNode() });
     else list.push({ label: vaultExists ? "Разблокировать хранилище" : "Подключиться к узлу", hint: "действие", run: () => go("node") });
@@ -1172,7 +1276,7 @@
       return;
     }
     if (event.key === "Escape") {
-      if (dialog && !dialogBusy) dialog = null;
+      if (dialog) closeDialog();
       else if (pendingDriveBind) pendingDriveBind = null;
       else if (mirrorMount) mirrorMount = null;
       else if (selectedId) selectedId = "";
@@ -1301,6 +1405,13 @@
               {@html icon(module.id)} {module.title}
               {#if badge}<span class="badge">{badge}</span>{/if}
             </button>
+          {/each}
+          {#each installedModules as module (module.id)}
+            {#if enabledIds.has(module.id) && !module.installed.broken}
+              <button type="button" on:click={() => openInstalled(module)}>
+                {@html icon("modules")} <span class="ellipsis">{module.installed.title}</span>
+              </button>
+            {/if}
           {/each}
           <button type="button" class:on={view === "node"} on:click={() => go("node")}>
             {@html icon("node")} Узел
@@ -1673,7 +1784,11 @@
         {/if}
 
         {#if view === "modules"}
-          <div class="head"><h1>Модули</h1></div>
+          <div class="head">
+            <h1>Модули</h1>
+            <span class="spacer"></span>
+            <button type="button" class="btn pri" disabled={moduleBusy !== ""} on:click={chooseModule}>{@html icon("plus")} Установить из файла</button>
+          </div>
           <div class="section cards">
             {#each clientModules as module (module.id)}
               {@const on = enabledIds.has(module.id)}
@@ -1682,10 +1797,70 @@
                   {@html icon(module.id)}
                   <div class="card-title"><b>{module.title}</b><small>{module.description}</small></div>
                   {#if on}<button type="button" class="btn sm" on:click={() => go(module.id)}>Открыть</button>{/if}
-                  <button type="button" class="btn sm" class:pri={!on} disabled={moduleBusy !== ""} on:click={() => switchModule(module, !on)}>
+                  <button type="button" class="btn sm" class:pri={!on} disabled={moduleBusy !== ""} on:click={() => switchModule(module.id, !on)}>
                     {on ? "Выключить" : "Включить"}
                   </button>
                 </div>
+              </article>
+            {/each}
+            {#each installedModules as module (module.id)}
+              {@const on = enabledIds.has(module.id)}
+              {@const info = module.installed}
+              <article class="card">
+                <div class="card-head">
+                  {@html icon("modules")}
+                  <div class="card-title">
+                    <b>{info.title}</b>
+                    <small>{info.broken ? "Файл модуля повреждён: установите его заново" : info.description}</small>
+                  </div>
+                  {#if !info.broken}
+                    {#if on}<button type="button" class="btn sm" disabled={moduleBusy !== ""} on:click={() => openInstalled(module)}>Открыть</button>{/if}
+                    <button type="button" class="btn sm" class:pri={!on} disabled={moduleBusy !== ""} on:click={() => switchModule(module.id, !on)}>
+                      {on ? "Выключить" : "Включить"}
+                    </button>
+                  {/if}
+                </div>
+                <div class="card-row actions">
+                  <div class="card-title">
+                    <small>
+                      {info.version ? `версия ${info.version}` : "версия неизвестна"}{info.permissions.length ? ` · доступов включено: ${info.granted.length} из ${info.permissions.length}` : ""}
+                    </small>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn sm ghost"
+                    aria-expanded={moduleSettingsId === module.id}
+                    on:click={() => (moduleSettingsId = moduleSettingsId === module.id ? "" : module.id)}
+                  >
+                    Настройки
+                  </button>
+                </div>
+                {#if moduleSettingsId === module.id}
+                  <div class="card-body">
+                    {#each info.permissions as permission (permission)}
+                      <label class="check">
+                        <input
+                          class="switch"
+                          type="checkbox"
+                          role="switch"
+                          checked={info.granted.includes(permission)}
+                          disabled={moduleBusy !== ""}
+                          on:change={(event) => switchPermission(module.id, permission, event.currentTarget)}
+                        />
+                        <span>{permissionText[permission].title}<small>{permissionText[permission].detail}</small></span>
+                      </label>
+                    {:else}
+                      {#if !info.broken}<div class="small muted">Модуль не просит никаких доступов.</div>{/if}
+                    {/each}
+                    {#if info.permissions.length}
+                      <div class="small muted">Выключенный доступ перестаёт работать сразу. После обновления модуля всё снова выключено.</div>
+                    {/if}
+                    <div class="row-actions">
+                      <button type="button" class="btn sm ghost" disabled={moduleBusy !== ""} on:click={() => removeModule(module, false)}>Удалить</button>
+                      <button type="button" class="btn sm ghost bad" disabled={moduleBusy !== ""} on:click={() => removeModule(module, true)}>Удалить с данными</button>
+                    </div>
+                  </div>
+                {/if}
               </article>
             {/each}
             <div class="small muted">Выключенный модуль не работает в фоне и не виден в меню. Его данные остаются на устройстве.</div>
@@ -1824,7 +1999,7 @@
 {/if}
 
 {#if dialog}
-  <div class="scrim" role="presentation" on:click={(event) => event.target === event.currentTarget && !dialogBusy && (dialog = null)}>
+  <div class="scrim" role="presentation" on:click={(event) => event.target === event.currentTarget && closeDialog()}>
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
     <form class="contents" on:submit|preventDefault={submitDialog}>
       <header>
@@ -1843,7 +2018,7 @@
         </div>
       {/if}
       <footer>
-        <button type="button" class="btn ghost" disabled={dialogBusy} on:click={() => (dialog = null)}>Отмена</button>
+        <button type="button" class="btn ghost" disabled={dialogBusy} on:click={closeDialog}>Отмена</button>
         <button type="submit" class="btn" class:pri={!dialog.danger} class:bad={dialog.danger} disabled={dialogBusy}>{dialogBusy ? "Секунду…" : dialog.ok}</button>
       </footer>
     </form>

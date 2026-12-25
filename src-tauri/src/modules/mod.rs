@@ -1,5 +1,6 @@
-//! Client modules: optional features compiled into the client that the rest of
-//! it does not know by name.
+//! Client modules: optional features that the rest of the client does not know
+//! by name. This file is about the ones compiled in; the ones installed from a
+//! file are in `installed`.
 //!
 //! A module lives in its own directory, implements [`ClientModule`] and is
 //! listed once in [`MODULES`]. Its commands are named `<id>_*` and reach it
@@ -8,14 +9,16 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Invoke;
 use tauri::{AppHandle, Manager, State, Wry};
 
 use crate::error::{AppError, AppResult};
+use crate::state::AppState;
 
+pub mod installed;
 pub mod lan;
 
 /// Every module of this build. The order is not shown anywhere: the interface
@@ -95,8 +98,10 @@ impl ModuleSettings {
 
 #[derive(Debug, Serialize)]
 pub struct ModuleState {
-    id: &'static str,
+    id: String,
     enabled: bool,
+    /// Absent for a module compiled into the client.
+    installed: Option<installed::Installed>,
 }
 
 fn find(id: &str) -> Option<&'static dyn ClientModule> {
@@ -109,6 +114,7 @@ fn owner(command: &str) -> Option<&'static dyn ClientModule> {
 }
 
 pub fn prepare(data_dir: &Path) {
+    installed::prepare(data_dir);
     for module in MODULES {
         module.prepare(data_dir);
     }
@@ -116,6 +122,8 @@ pub fn prepare(data_dir: &Path) {
 
 pub fn setup(app: &AppHandle, data_dir: &Path) {
     app.manage(ModuleSettings::load(data_dir));
+    app.manage(installed::Installer::default());
+    app.manage(Arc::new(installed::grants::Grants::load(data_dir)));
     for module in MODULES {
         module.setup(app);
     }
@@ -144,27 +152,45 @@ pub fn is_enabled(app: &AppHandle, id: &str) -> bool {
 }
 
 #[tauri::command]
-pub fn list_modules(settings: State<'_, ModuleSettings>) -> Vec<ModuleState> {
+pub fn list_modules(
+    state: State<'_, AppState>,
+    settings: State<'_, ModuleSettings>,
+    grants: State<'_, Arc<installed::grants::Grants>>,
+) -> Vec<ModuleState> {
     MODULES
         .iter()
-        .map(|module| ModuleState {
-            id: module.id(),
-            enabled: settings.is_enabled(module.id()),
+        .map(|module| (module.id().to_owned(), None))
+        .chain(
+            installed::list(state.data_dir(), &grants)
+                .into_iter()
+                .map(|(id, installed)| (id, Some(installed))),
+        )
+        .map(|(id, installed)| ModuleState {
+            enabled: settings.is_enabled(&id),
+            id,
+            installed,
         })
         .collect()
 }
 
 #[tauri::command]
-pub fn set_module_enabled(
+pub async fn set_module_enabled(
     app: AppHandle,
+    state: State<'_, AppState>,
     settings: State<'_, ModuleSettings>,
     id: String,
     enabled: bool,
 ) -> AppResult<()> {
-    let module = find(&id).ok_or_else(|| AppError::Internal(format!("Нет такого модуля: {id}")))?;
-    settings.set_enabled(module.id(), enabled)?;
+    let module = find(&id);
+    if module.is_none() && !installed::exists(state.data_dir(), &id) {
+        return Err(AppError::ModuleMissing);
+    }
+    settings.set_enabled(&id, enabled)?;
     if !enabled {
-        module.stop(&app);
+        match module {
+            Some(module) => module.stop(&app),
+            None => installed::close(&state, &id).await,
+        }
     }
     Ok(())
 }

@@ -320,6 +320,22 @@ input[type="radio"] {
   margin-top: 2px;
 }
 
+.check .switch {
+  flex: none;
+  appearance: none;
+  width: 34px;
+  height: 18px;
+  margin: 1px 0 0;
+  border: 1px solid var(--muted);
+  background: linear-gradient(var(--muted), var(--muted)) 2px center / 12px 12px no-repeat;
+  cursor: pointer;
+}
+
+.check .switch:checked {
+  border-color: var(--accent);
+  background: linear-gradient(var(--accent), var(--accent)) 18px center / 12px 12px no-repeat;
+}
+
 .check small {
   display: block;
   color: var(--muted);
@@ -1150,6 +1166,7 @@ input[type="radio"] {
 
 .dialog header p {
   margin: 4px 0 0;
+  white-space: pre-line;
   color: var(--muted);
   font-size: 12px;
   overflow-wrap: anywhere;

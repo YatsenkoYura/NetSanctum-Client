@@ -12,6 +12,7 @@ use tokio::sync::RwLock;
 use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
+use crate::modules::installed::api::{self, ModuleApi};
 use crate::nsp2::{NspError, NspReader, UnlockedNsp};
 
 pub const SESSION_COOKIE: &str = "netsanctum_offline";
@@ -28,6 +29,8 @@ const SEALED_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// `SEALED_IDLE_TIMEOUT` of silence and zeroized on drop.
 #[derive(Clone)]
 struct ContainerSession {
+    /// The address it is served at.
+    origin: String,
     container_id: String,
     token: String,
     #[allow(dead_code)]
@@ -35,6 +38,8 @@ struct ContainerSession {
     reader: Arc<std::sync::Mutex<UnlockedNsp>>,
     sealed: bool,
     last_accessed: Instant,
+    /// Set for an installed module, whose pages may also call the client.
+    module: Option<Arc<ModuleApi>>,
 }
 
 impl ContainerSession {
@@ -130,33 +135,30 @@ fn spawn_container_reaper(runtime: Arc<Runtime>) {
     });
 }
 
+/// One open installed module, served apart from everything else.
+struct ModuleServer {
+    runtime: Arc<Runtime>,
+    server: tauri::async_runtime::JoinHandle<()>,
+}
+
 pub struct OfflineGateway {
     origin: String,
     runtime: Arc<Runtime>,
+    modules: RwLock<HashMap<String, ModuleServer>>,
 }
 
 impl OfflineGateway {
     pub async fn start(data_dir: &Path) -> AppResult<Self> {
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .map_err(|error| AppError::Internal(error.to_string()))?;
-        let address = listener
-            .local_addr()
-            .map_err(|error| AppError::Internal(error.to_string()))?;
         let runtime = Arc::new(Runtime {
             data_dir: data_dir.to_owned(),
             container_sessions: RwLock::new(HashMap::new()),
         });
         spawn_container_reaper(runtime.clone());
-        let router = Router::new().fallback(handle).with_state(runtime.clone());
-        tauri::async_runtime::spawn(async move {
-            if let Err(error) = axum::serve(listener, router).await {
-                eprintln!("[offline-gateway] server stopped: {error}");
-            }
-        });
+        let (origin, _) = serve(runtime.clone()).await?;
         Ok(Self {
-            origin: format!("http://127.0.0.1:{}", address.port()),
+            origin,
             runtime,
+            modules: RwLock::new(HashMap::new()),
         })
     }
 
@@ -202,26 +204,63 @@ impl OfflineGateway {
         }
         let unlocked = unlock_nsp2_container(reader, passphrase).await?;
         let root_url = index_root_url(&unlocked.index);
-        let token = random_token()?;
-        let session = ContainerSession {
-            container_id: container_id.clone(),
-            token: token.clone(),
-            root_url: root_url.clone(),
-            reader: Arc::new(std::sync::Mutex::new(unlocked)),
+        open_session(
+            &self.origin,
+            &self.runtime,
+            container_id,
+            unlocked,
+            root_url,
             sealed,
-            last_accessed: Instant::now(),
-        };
-        self.runtime
-            .container_sessions
+            None,
+        )
+        .await
+    }
+
+    /// Open an installed module's file at an address of its own. A new port each
+    /// time makes a new origin, so whatever a browser engine keeps by origin
+    /// (local storage, databases, service workers) is neither shared between
+    /// modules nor there the next time: `storage` cannot be got around.
+    pub async fn activate_module(
+        &self,
+        path: PathBuf,
+        module: ModuleApi,
+    ) -> AppResult<OfflineAccess> {
+        let reader = tokio::task::spawn_blocking(move || NspReader::open(path))
+            .await
+            .map_err(|error| AppError::Internal(error.to_string()))?
+            .map_err(nsp2_app_error)?;
+        let unlocked = unlock_nsp2_container(reader, None).await?;
+        let (id, root_url) = (module.manifest.id.clone(), module.manifest.entry.clone());
+        let runtime = Arc::new(Runtime {
+            data_dir: self.runtime.data_dir.clone(),
+            container_sessions: RwLock::new(HashMap::new()),
+        });
+        let (origin, server) = serve(runtime.clone()).await?;
+        let access = open_session(
+            &origin,
+            &runtime,
+            id.clone(),
+            unlocked,
+            root_url,
+            false,
+            Some(Arc::new(module)),
+        )
+        .await?;
+        self.close_module(&id).await;
+        self.modules
             .write()
             .await
-            .insert(container_id, session);
-        Ok(OfflineAccess {
-            origin: self.origin.clone(),
-            token,
-            url: format!("{}{}", self.origin, root_url),
-            root_url,
-        })
+            .insert(id, ModuleServer { runtime, server });
+        Ok(access)
+    }
+
+    /// Shut a module's address. A page still open gets nothing more.
+    pub async fn close_module(&self, id: &str) {
+        let closed = self.modules.write().await.remove(id);
+        if let Some(module) = closed {
+            module.runtime.container_sessions.write().await.clear();
+            module.server.abort();
+        }
     }
 
     /// Forget one container session and wipe its decrypted index immediately.
@@ -276,6 +315,56 @@ impl OfflineGateway {
         drop(sessions);
         drop(dropped);
     }
+}
+
+/// Listen on a free loopback port and answer from `runtime`.
+async fn serve(runtime: Arc<Runtime>) -> AppResult<(String, tauri::async_runtime::JoinHandle<()>)> {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|error| AppError::Internal(error.to_string()))?;
+    let address = listener
+        .local_addr()
+        .map_err(|error| AppError::Internal(error.to_string()))?;
+    let router = Router::new().fallback(handle).with_state(runtime);
+    let server = tauri::async_runtime::spawn(async move {
+        if let Err(error) = axum::serve(listener, router).await {
+            eprintln!("[offline-gateway] server stopped: {error}");
+        }
+    });
+    Ok((format!("http://127.0.0.1:{}", address.port()), server))
+}
+
+async fn open_session(
+    origin: &str,
+    runtime: &Runtime,
+    container_id: String,
+    unlocked: UnlockedNsp,
+    root_url: String,
+    sealed: bool,
+    module: Option<Arc<ModuleApi>>,
+) -> AppResult<OfflineAccess> {
+    let token = random_token()?;
+    let session = ContainerSession {
+        origin: origin.to_owned(),
+        container_id: container_id.clone(),
+        token: token.clone(),
+        root_url: root_url.clone(),
+        reader: Arc::new(std::sync::Mutex::new(unlocked)),
+        sealed,
+        last_accessed: Instant::now(),
+        module,
+    };
+    runtime
+        .container_sessions
+        .write()
+        .await
+        .insert(container_id, session);
+    Ok(OfflineAccess {
+        origin: origin.to_owned(),
+        token,
+        url: format!("{origin}{root_url}"),
+        root_url,
+    })
 }
 
 /// Locate an NSP2 file by `container_id`: first the `nsp_packages` registry,
@@ -369,7 +458,8 @@ fn index_root_url(index: &crate::nsp2::NspIndex) -> String {
 
 async fn handle(State(runtime): State<Arc<Runtime>>, request: Request<Body>) -> Response<Body> {
     let method = request.method().clone();
-    if method != Method::GET && method != Method::HEAD {
+    let to_client = request.uri().path().starts_with(api::PREFIX);
+    if !to_client && method != Method::GET && method != Method::HEAD {
         return plain(
             StatusCode::METHOD_NOT_ALLOWED,
             "Offline packages are read-only",
@@ -381,7 +471,38 @@ async fn handle(State(runtime): State<Arc<Runtime>>, request: Request<Body>) -> 
     let Some(session) = runtime.container_session_by_token(&token).await else {
         return plain(StatusCode::FORBIDDEN, "Invalid offline session");
     };
-    handle_container_session(&runtime, session, request).await
+    let Some(module) = session.module.clone() else {
+        if to_client {
+            return plain(StatusCode::NOT_FOUND, "Only installed modules have this");
+        }
+        return handle_container_session(&runtime, session, request).await;
+    };
+    // The view of a module uses this address as its proxy, so whatever a page
+    // manages to send elsewhere arrives here with the other address in it.
+    let foreign = request.uri().authority().is_some_and(|authority| {
+        session.origin.strip_prefix("http://") != Some(authority.as_str())
+    });
+    if foreign {
+        return plain(StatusCode::FORBIDDEN, "Modules have no network access");
+    }
+    // A service worker would outlive the page it came from.
+    if request.headers().contains_key("service-worker") {
+        return plain(StatusCode::FORBIDDEN, "Service workers are not available");
+    }
+    let mut response = if to_client {
+        api::handle(&module, request).await
+    } else {
+        handle_container_session(&runtime, session, request).await
+    };
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_static(api::CSP),
+    );
+    response.headers_mut().insert(
+        "permissions-policy",
+        header::HeaderValue::from_static(api::PERMISSIONS_POLICY),
+    );
+    response
 }
 
 struct ContainerResourceMeta {

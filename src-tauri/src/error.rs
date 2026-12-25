@@ -47,6 +47,12 @@ pub enum AppError {
     Storage(String),
     #[error("Этот модуль выключен. Включите его в разделе «Модули».")]
     ModuleDisabled,
+    #[error("Этот файл нельзя установить как модуль: {0}")]
+    InvalidModule(String),
+    #[error("Модуль не установлен.")]
+    ModuleMissing,
+    #[error("Это модуль, а не офлайн-пакет. Установите его в разделе «Модули».")]
+    ModuleInLibrary,
     #[error("Внутренняя ошибка приложения: {0}")]
     Internal(String),
 }

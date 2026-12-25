@@ -54,6 +54,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -75,6 +76,8 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import app.tauri.annotation.Command
@@ -108,6 +111,8 @@ class OpenNodeArgs {
   lateinit var cookieValue: String
   var themeId: String = ""
   var themeVars: String = ""
+  /** An installed module: nothing beyond its own pages, whatever the app may do. */
+  var restricted: Boolean = false
 }
 
 @InvokeArg
@@ -832,7 +837,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
 
       webView.settings.apply {
         javaScriptEnabled = true
-        domStorageEnabled = true
+        domStorageEnabled = !args.restricted
         mediaPlaybackRequiresUserGesture = false
         useWideViewPort = true
         loadWithOverviewMode = false
@@ -846,13 +851,13 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       val preferences = activity.getSharedPreferences("netsanctum_ui", Activity.MODE_PRIVATE)
       webView.settings.textZoom = preferences.getInt("text_zoom", 100)
       webView.keepScreenOn = preferences.getBoolean("keep_screen_on", false)
-      webView.preserveMediaWhenHidden = preferences.getBoolean("background_media", true)
+      webView.preserveMediaWhenHidden = !args.restricted && preferences.getBoolean("background_media", true)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
       }
       val mediaOrigin = "${nodeUri.scheme}://${nodeUri.encodedAuthority}"
-      installMediaMessageListener(webView, nodeUri, args.moduleTitle, mediaOrigin)
-      if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+      if (!args.restricted) installMediaMessageListener(webView, nodeUri, args.moduleTitle, mediaOrigin)
+      if (!args.restricted && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
         WebViewCompat.addDocumentStartJavaScript(
           webView,
           mediaBridgeScript(preferences.getBoolean("background_media", true)),
@@ -914,7 +919,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
           // The microphone (Vault voice notes) and nothing else.
           val audioOnly = request.resources.isNotEmpty() &&
             request.resources.all { it == PermissionRequest.RESOURCE_AUDIO_CAPTURE }
-          if (!audioOnly) {
+          if (args.restricted || !audioOnly) {
             request.deny()
             return
           }
@@ -1006,10 +1011,13 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
           super.onPageStarted(view, url, favicon)
           loading.visibility = View.VISIBLE
           releaseMedia(view)
-          installMediaBridge(view, preferences.getBoolean("background_media", true))
+          if (!args.restricted) installMediaBridge(view, preferences.getBoolean("background_media", true))
         }
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+          // A link out would carry data with it, and a download request would
+          // use the node's session: a module gets neither.
+          if (args.restricted) return !sameOrigin(nodeUri, request.url)
           if (request.isForMainFrame && isDownloadRequest(request.url)) {
             request.url.getQueryParameter("manifest")?.let { requestDownload(it) }
             return true
@@ -1022,7 +1030,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         override fun onPageFinished(view: WebView, url: String) {
           super.onPageFinished(view, url)
           loading.visibility = View.GONE
-          installMediaBridge(view, preferences.getBoolean("background_media", true))
+          if (!args.restricted) installMediaBridge(view, preferences.getBoolean("background_media", true))
           if (
             args.cookieName == "access_token" &&
             sameOrigin(nodeUri, Uri.parse(url))
@@ -1038,7 +1046,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
             installOfflineTheme(view, args.themeId, args.themeVars)
             paintToolbar(toolbar, offlineVars(args.themeVars))
             themeChoices = emptyList()
-            moduleButton.text = "OFFLINE"
+            moduleButton.text = if (args.restricted) args.moduleTitle else "OFFLINE"
             moduleButton.isEnabled = false
             languageButton.visibility = View.GONE
           }
@@ -1095,6 +1103,12 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         cookies.setCookie(args.nodeUrl, "${args.cookieName}=; Path=/; Max-Age=0$secure")
         releaseMedia(webView)
         webView.stopLoading()
+        if (args.restricted) {
+          WebStorage.getInstance().deleteOrigin(mediaOrigin)
+          if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            ProxyController.getInstance().clearProxyOverride({ it.run() }, {})
+          }
+        }
         (container.parent as? ViewGroup)?.removeView(container)
         webView.destroy()
         showSystemBars()
@@ -1115,7 +1129,26 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         ),
       )
       ViewCompat.requestApplyInsets(container)
-      webView.loadUrl(args.nodeUrl)
+      if (!args.restricted) {
+        webView.loadUrl(args.nodeUrl)
+      } else if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+        // The content policy does not cover everything that opens a connection
+        // (`<link rel="preconnect">`). With the module's own address as the
+        // proxy, a page has nowhere else to connect to. The override is for the
+        // whole app, but no other view is open now, and the shell needs none.
+        ProxyController.getInstance().setProxyOverride(
+          ProxyConfig.Builder().addProxyRule(mediaOrigin).build(),
+          { activity.runOnUiThread(it) },
+          { if (activeNodeContainer === container) webView.loadUrl(args.nodeUrl) },
+        )
+      } else {
+        closeNode?.invoke()
+        Toast.makeText(
+          activity,
+          "Обновите Android System WebView: без этого модуль нельзя изолировать от сети",
+          Toast.LENGTH_LONG,
+        ).show()
+      }
     }
     invoke.resolve()
   }

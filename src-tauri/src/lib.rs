@@ -516,6 +516,11 @@ pub fn run() {
     let core: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         modules::list_modules,
         modules::set_module_enabled,
+        modules::installed::offer_module,
+        modules::installed::answer_module_offer,
+        modules::installed::uninstall_module,
+        modules::installed::set_module_permission,
+        modules::installed::open_module,
         bootstrap,
         get_theme,
         report_theme,

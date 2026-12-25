@@ -24,6 +24,8 @@ struct OpenNodePayload<'a> {
     /// The theme an offline package is shown in; empty for the live node.
     theme_id: &'a str,
     theme_vars: String,
+    /// An installed module: the view gives it nothing beyond its own pages.
+    restricted: bool,
 }
 
 #[derive(Serialize)]
@@ -119,6 +121,7 @@ pub fn open_path<R: Runtime>(
                 cookie_value: session.cookie_value.as_str(),
                 theme_id: "",
                 theme_vars: String::new(),
+                restricted: false,
             },
         )
         .map_err(|error| AppError::Internal(error.to_string()))
@@ -132,6 +135,7 @@ pub fn open_offline<R: Runtime>(
     module_title: &str,
     module_path: &str,
     cookie_value: &str,
+    restricted: bool,
     theme: &crate::theme::Theme,
 ) -> AppResult<()> {
     app.state::<MobileNodePlugin<R>>()
@@ -149,6 +153,7 @@ pub fn open_offline<R: Runtime>(
                 theme_id: &theme.id,
                 theme_vars: serde_json::to_string(&theme.vars)
                     .map_err(|error| AppError::Internal(error.to_string()))?,
+                restricted,
             },
         )
         .map_err(|error| AppError::Internal(error.to_string()))
