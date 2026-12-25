@@ -9,7 +9,7 @@ npm run check
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-Linux development additionally requires WebKitGTK 4.1 and AppIndicator development packages. See the README for distribution-specific commands.
+Linux development additionally requires WebKitGTK 4.1 and AppIndicator development packages. See `docs/development.md` for distribution-specific commands.
 
 ## Before a pull request
 

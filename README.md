@@ -1,185 +1,136 @@
 # Netsanctum Client
 
-Native desktop and mobile client for [NetSanctum](https://github.com/YatsenkoYura/NetSanctum).
+**The app for your [NetSanctum](https://github.com/YatsenkoYura/NetSanctum) server, on Linux, Windows, macOS and Android.**
 
-Netsanctum Client connects to an existing node. It does not run Docker, PostgreSQL, Redis, Celery, or module Python code on the user's computer. Online modules are rendered in a sandboxed WebView; selected module packages can be downloaded and opened through the local offline runtime.
+It opens your server in its own window and saves what you choose to the device, so music, notes and
+other content stay available without a connection.
 
-> [!WARNING]
-> Netsanctum Client 2.0 unifies the desktop and Android clients in one release line. Offline package contracts are versioned, but the project is still evolving. Keep a backup of important data stored on the server.
+![Saved packages with the details of one open](docs/screenshots/packages.webp)
 
-## Features
+> [!NOTE]
+> The client needs a running NetSanctum server (a "node"); it does not contain one. Its interface is
+> in Russian for now, so the button names below are given as they appear. All screenshots use
+> invented data.
 
-- Connect to a self-hosted NetSanctum node using its master token.
-- Store the master token in an application-owned encrypted vault.
-- Use the node's existing Jinja/HTMX module interfaces in a native desktop window.
-- Save versioned NSP packages and large binary resources to the device.
-- Group downloaded data by module instead of hardcoding Music, Video Archive, Vault, or future modules.
-- Open downloaded packages through an authenticated loopback HTTP runtime.
-- Stream offline audio and video with HTTP Range support.
-- Keep remote node pages outside the trusted Tauri IPC boundary.
-- Minimize to the system tray.
+[What it can do](#what-it-can-do) · [Download](#download) · [First start](#first-start) · [Security](#security) · [Documentation](#documentation)
 
-## Downloads
+## What it can do
 
-Installers are published on the repository's [GitHub Releases](https://github.com/YatsenkoYura/netsanctum-desktop/releases) page after a `vX.Y.Z` tag passes all platform builds.
+- **Open your server** with all its modules, in the theme you chose there.
+- **Work offline.** Save an album or a workspace as a package and open it without a connection,
+  including audio and video.
+- **Keep packages in order.** Groups, search, sorting, and import and export as `.nsp` files. An
+  exported copy can be protected with a password.
+- **Send files between devices** on the same network, without the server or the internet.
+- **Get anywhere from the keyboard** with <kbd>Ctrl</kbd>+<kbd>K</kbd>.
+- **Stay out of the way** in the system tray (desktop).
 
-| Platform | Release files |
+### Exchange on the local network
+
+Turn on «Обмен по сети» on both devices, compare the six digits, and send packages, files or whole
+folders. The transfer is encrypted.
+
+![Pairing two devices by comparing a code](docs/screenshots/lan-code.webp)
+
+### On Android
+
+The same sections, as tabs at the bottom.
+
+<p>
+  <img src="docs/screenshots/android-packages.webp" width="30%" alt="Saved packages on a phone">
+  <img src="docs/screenshots/android-node.webp" width="30%" alt="Connected server on a phone">
+  <img src="docs/screenshots/android-lan.webp" width="30%" alt="Pairing with a laptop on a phone">
+</p>
+
+### Modules
+
+*Not in 3.5.0; coming in the next release.*
+
+Extra features can be installed from a file without updating the client. A new module has no
+permissions: you see what it asks for and why, and switch each one on yourself.
+
+![Permissions of an installed module](docs/screenshots/modules.webp)
+
+## Download
+
+Get the newest version from [**Releases**](https://github.com/YatsenkoYura/NetSanctum-Client/releases/latest):
+
+| System | File |
 | --- | --- |
-| Linux x86_64 | `.AppImage`, `.deb`, `.rpm` |
-| Windows x86_64 | NSIS `.exe`, `.msi` |
-| macOS Apple Silicon | ARM64 `.dmg` |
-| macOS Intel | x86_64 `.dmg` |
-| Android | signed ARM64 `.apk` |
+| Windows x86_64 | `.exe` (installer) or `.msi` |
+| macOS, Apple Silicon | `darwin_aarch64` `.dmg` |
+| macOS, Intel | `darwin_x64` `.dmg` |
+| Linux x86_64 | `.AppImage`, `.deb` or `.rpm` |
+| Android, ARM64 | `.apk` |
 
-Early releases are not code-signed. Windows may show an Unknown Publisher/SmartScreen warning. macOS may require allowing the application in Privacy & Security. Download builds only from this repository.
+The desktop builds are not code-signed yet, so Windows may show a SmartScreen warning, and macOS may
+ask you to allow the app in Privacy & Security. Download only from this repository.
 
-### Arch Linux repository
+<details>
+<summary><b>Arch Linux: install and update with pacman</b></summary>
 
-Netsanctum Client publishes an unsigned pacman repository generated from the official Debian release package. Add this block to `/etc/pacman.conf`:
+Add to `/etc/pacman.conf`:
 
 ```ini
 [netsanctum]
 SigLevel = Never
-Server = https://github.com/YatsenkoYura/NetSanctum-Desktop/releases/download/arch-repo
+Server = https://github.com/YatsenkoYura/NetSanctum-Client/releases/download/arch-repo
 ```
 
-Install the application and perform a full system upgrade:
+Then install it together with a full system upgrade:
 
 ```bash
 sudo pacman -Syu netsanctum-desktop
 ```
 
-Future versions are installed by the usual `sudo pacman -Syu`. The repository is delivered over HTTPS and pacman verifies package hashes from its database, but packages are not currently signed.
+Later versions arrive with the usual `sudo pacman -Syu`. The repository is served over HTTPS and
+pacman checks package hashes from its database, but the packages are not signed.
 
-## First Start
+</details>
 
-1. Start or open an existing NetSanctum node.
-2. Enter its HTTPS URL and master token.
-3. Create a local vault password of at least 10 characters.
-4. Re-enter the vault password after each application restart.
-5. Open a supported item on the node and use **Save to device**.
-6. Return to Client Home and open the saved module from the local archive.
+## First start
 
-The vault password is never persisted. Losing it requires reconnecting the node; it does not alter server data.
+![Connection form](docs/screenshots/connect.webp)
 
-## Security Model
+1. Open «Узел» and enter the address of your server and its master token.
+2. Choose a password of at least 10 characters for the local vault that will hold the token. On
+   Android you can let the system keystore protect it instead.
+3. Press «Подключиться», then «Открыть узел».
+4. To keep something offline, press «Сохранить на устройство» in a module that supports it. It will
+   appear in «Пакеты».
 
-- Argon2id derives a vault key from the user's password.
-- XChaCha20-Poly1305 encrypts and authenticates the master token.
-- Node HTML runs without filesystem, shell, or generic Tauri command access.
-- Native downloads accept only same-origin relative manifest and resource URLs.
-- Redirects are disabled for authenticated package downloads.
-- Offline resources are available only through a random per-process loopback capability.
-- SQLite stores metadata; binary objects are addressed by SHA-256.
+The desktop app asks for the vault password after every restart. It is not stored anywhere: if you
+forget it, reset the vault and connect again with the token. Saved packages and data on the server
+are not affected.
 
-See [the architecture document](docs/architecture.md) and [security policy](SECURITY.md) for details.
+Use HTTPS. «Разрешить HTTP» sends the token unprotected and is only for a local network you trust.
 
-## Development
+## Security
 
-Requirements:
+- The master token is encrypted on the device (Argon2id and XChaCha20-Poly1305).
+- Pages of the server and of offline packages run in isolation, without access to your files or to
+  the app's commands.
+- Packages are downloaded only from your own server and checked by SHA-256.
+- Packages without a password are not encrypted on the device. Open packages from other people only
+  if you trust them.
 
-- Node.js 24
-- Rust 1.89 (installed automatically by `rust-toolchain.toml`)
-- npm
-- platform WebView/build dependencies
+Details are in the [architecture document](docs/architecture.md). To report a problem, see the
+[security policy](SECURITY.md).
 
-Ubuntu/Debian dependencies:
+## Documentation
 
-```bash
-sudo apt-get install build-essential libayatana-appindicator3-dev \
-  librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev patchelf
-```
+| Document | Read it to |
+| --- | --- |
+| [Development](docs/development.md) | build the client, including for Android, and make releases |
+| [Client modules](docs/client-modules.md) | write a module and learn the permissions |
+| [Architecture](docs/architecture.md) | see how the token, packages and exchange work |
+| [NSP v2 format](docs/nsp-v2-spec.md) | read or write `.nsp` files |
+| [Contributing](CONTRIBUTING.md) | send a change |
+| [Changelog](CHANGELOG.md) | see what is new |
 
-Arch-based dependencies:
-
-```bash
-sudo pacman -S base-devel webkit2gtk-4.1 libayatana-appindicator librsvg
-```
-
-Run the application:
-
-```bash
-npm ci
-npm run version:check
-npm run tauri dev
-```
-
-Run checks:
-
-```bash
-npm run check
-npm run build
-npm audit --audit-level=high
-cargo fmt --check --manifest-path src-tauri/Cargo.toml
-cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
-cargo test --locked --manifest-path src-tauri/Cargo.toml --all-features
-```
-
-### Android
-
-The Android target shares the Rust vault,
-connection validation, and library shell with desktop. Live node pages open in
-a separate native WebView with no Tauri IPC bridge. Package manifests are
-validated and downloaded by the Rust core into app-private Android storage.
-Downloaded modules can be opened through the app-private offline runtime.
-
-Install Android Studio with the Android SDK Platform, Platform-Tools, NDK,
-Build-Tools, and Command-line Tools. Install `rustup`, then initialize the
-generated Android project and build an arm64 release APK:
-
-```bash
-rustup target add aarch64-linux-android
-npm run tauri -- android init
-npm run tauri -- android build --apk --target aarch64
-```
-
-The local unsigned APK is written to
-`src-tauri/gen/android/app/build/outputs/apk/universal/release/`. The generated
-Android Studio project remains untracked and can be recreated with
-`npm run tauri -- android init`; `npm run build` copies the tracked native
-WebView plugin into it before each Android build.
-
-Tagged GitHub releases publish a signed ARM64 APK. Configure these repository
-secrets before pushing a release tag:
-
-- `ANDROID_KEYSTORE_BASE64`: base64-encoded release keystore
-- `ANDROID_KEYSTORE_PASSWORD`: keystore password
-- `ANDROID_KEY_ALIAS`: signing key alias
-- `ANDROID_KEY_PASSWORD`: signing key password
-
-Keep the release keystore backed up securely. Android updates must be signed by
-the same key as the installed application.
-
-Optional repository hooks:
-
-```bash
-pre-commit install
-```
-
-## Releases
-
-All version sources are kept in sync by `scripts/version.mjs`.
-
-```bash
-npm run version:set -- 2.0.1
-npm run version:check
-git commit -am "chore(release): prepare v2.0.1"
-git tag -a v2.0.1 -m "Netsanctum Client v2.0.1"
-git push origin main v2.0.1
-```
-
-The tag must exactly match the version in `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`. GitHub Actions builds every installer into a draft and publishes the release only after all jobs succeed.
-
-## Repository Layout
-
-```text
-src/                  Svelte desktop shell
-src-tauri/src/        Rust application core
-src-tauri/icons/      platform application icons
-docs/architecture.md  security and package contracts
-.github/workflows/    CI and tagged release automation
-```
+To run it from source: `npm ci`, then `npm run tauri dev`. The required packages are listed in
+[Development](docs/development.md).
 
 ## License
 
-Mozilla Public License 2.0. See `LICENSE`.
+[Mozilla Public License 2.0](LICENSE)
