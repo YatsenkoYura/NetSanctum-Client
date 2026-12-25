@@ -1,6 +1,6 @@
 [package]
 name = "netsanctum-desktop"
-version = "3.5.0"
+version = "4.0.0-beta.1"
 description = "Secure offline client companion for NetSanctum"
 authors = ["NetSanctum contributors"]
 edition = "2024"

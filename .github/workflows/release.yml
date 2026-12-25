@@ -226,10 +226,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release edit "${GITHUB_REF_NAME}" --draft=false
+        run: |
+          # A beta must not become the release that "latest" points to.
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            gh release edit "${GITHUB_REF_NAME}" --draft=false --prerelease --latest=false
+          else
+            gh release edit "${GITHUB_REF_NAME}" --draft=false
+          fi
 
   publish-arch:
     name: Update Arch repository
+    # Everyone gets what is in this repository with a usual upgrade: no betas.
+    if: ${{ !contains(github.ref_name, '-') }}
     needs: publish
     runs-on: ubuntu-22.04
     permissions:

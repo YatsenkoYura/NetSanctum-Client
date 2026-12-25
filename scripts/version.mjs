@@ -19,12 +19,16 @@ const cargoLockVersion = cargoLock.match(cargoLockPattern)?.[0].match(/version =
 
 if (command === "set") {
   if (!requested || !isSemver(requested)) {
-    throw new Error("Usage: npm run version:set -- X.Y.Z");
+    throw new Error("Usage: npm run version:set -- X.Y.Z or X.Y.Z-beta.N");
   }
   packageJson.version = requested;
   packageLock.version = requested;
   packageLock.packages[""].version = requested;
   tauriConfig.version = requested;
+  // An MSI version is numbers only, so a beta gets its number as the fourth.
+  const [base, beta] = requested.split("-beta.");
+  if (beta) tauriConfig.bundle.windows = { wix: { version: `${base}.${beta}` } };
+  else delete tauriConfig.bundle.windows;
   writeJson(packagePath, packageJson);
   writeJson(lockPath, packageLock);
   writeJson(tauriPath, tauriConfig);
@@ -59,7 +63,7 @@ if (command === "set") {
 }
 
 function isSemver(value) {
-  return /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value);
+  return /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-beta\.[1-9]\d*)?$/.test(value);
 }
 
 function readJson(path) {

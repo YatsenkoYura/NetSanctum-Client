@@ -2517,7 +2517,7 @@ dependencies = [
 
 [[package]]
 name = "netsanctum-desktop"
-version = "3.5.0"
+version = "4.0.0-beta.1"
 dependencies = [
  "argon2",
  "axum",
