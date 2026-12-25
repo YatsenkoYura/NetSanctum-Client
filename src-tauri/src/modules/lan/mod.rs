@@ -63,7 +63,7 @@ impl ClientModule for LanModule {
     }
 
     fn stop(&self, app: &AppHandle) {
-        app.state::<LanService>().stop();
+        stop_exchange(app, &app.state::<LanService>());
     }
 }
 
@@ -335,6 +335,20 @@ impl LanService {
     }
 }
 
+/// Let this device hear the announcements of others. Only Android needs it,
+/// and only while the exchange is on: it costs battery.
+fn hear_announcements(app: &AppHandle, on: bool) {
+    #[cfg(target_os = "android")]
+    crate::mobile_node::set_multicast_lock(app, on);
+    #[cfg(not(target_os = "android"))]
+    let _ = (app, on);
+}
+
+fn stop_exchange(app: &AppHandle, lan: &LanService) {
+    lan.stop();
+    hear_announcements(app, false);
+}
+
 #[tauri::command]
 pub async fn lan_start(
     app: AppHandle,
@@ -342,17 +356,18 @@ pub async fn lan_start(
     lan: State<'_, LanService>,
 ) -> AppResult<Status> {
     let status = lan.start(state.data_dir()).await?;
+    hear_announcements(&app, true);
     // Switched off while it was starting: the stop sent then came too early.
     if !super::is_enabled(&app, LanModule.id()) {
-        lan.stop();
+        stop_exchange(&app, &lan);
         return Err(AppError::ModuleDisabled);
     }
     Ok(status)
 }
 
 #[tauri::command]
-pub fn lan_stop(lan: State<'_, LanService>) {
-    lan.stop();
+pub fn lan_stop(app: AppHandle, lan: State<'_, LanService>) {
+    stop_exchange(&app, &lan);
 }
 
 #[tauri::command]

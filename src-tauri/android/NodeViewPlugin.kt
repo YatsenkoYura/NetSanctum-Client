@@ -29,6 +29,7 @@ import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.ParcelFileDescriptor
 import android.os.Build
 import android.os.IBinder
@@ -127,6 +128,11 @@ class CreateShortcutArgs {
 }
 
 @InvokeArg
+class MulticastLockArgs {
+  var held: Boolean = false
+}
+
+@InvokeArg
 class VaultKeyArgs {
   lateinit var value: String
 }
@@ -188,6 +194,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
   private var mediaDurationMs = -1L
   private var mediaPlaybackRate = 1f
   private var mediaWakeLock: PowerManager.WakeLock? = null
+  private var multicastLock: WifiManager.MulticastLock? = null
   private var mediaServiceStarted = false
   @Volatile private var downloadServiceStarted = false
   @Volatile private var downloadNotification: Notification? = null
@@ -587,6 +594,27 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
   fun clearVaultKey(invoke: Invoke) {
     clearStoredVaultKey()
     invoke.resolve()
+  }
+
+  /** Wi-Fi drops incoming broadcasts, LAN discovery among them, unless this is held. */
+  @Command
+  fun setMulticastLock(invoke: Invoke) {
+    try {
+      if (invoke.parseArgs(MulticastLockArgs::class.java).held) {
+        val lock = multicastLock
+          ?: (activity.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+            .createMulticastLock("Netsanctum:LanDiscovery")
+            .apply { setReferenceCounted(false) }
+            .also { multicastLock = it }
+        lock.acquire()
+      } else {
+        multicastLock?.takeIf { it.isHeld }?.release()
+        multicastLock = null
+      }
+      invoke.resolve()
+    } catch (error: Exception) {
+      invoke.reject("Could not change the multicast lock: ${error.message}")
+    }
   }
 
   @Command

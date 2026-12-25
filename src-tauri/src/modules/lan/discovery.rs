@@ -1,8 +1,9 @@
 //! Finding other devices that have the exchange window open.
 //!
 //! Each device broadcasts a small announcement. Whoever hears one answers the
-//! sender directly, so a device that can send broadcasts but not receive them
-//! (Android without a multicast lock) still learns who is around.
+//! sender directly, so one side hearing the other is enough for both. Android
+//! drops incoming broadcasts unless the app holds a multicast lock, so two
+//! phones hear nothing without it: see `set_multicast_lock` in `mobile_node.rs`.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -136,6 +137,34 @@ fn bind() -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(socket.into())
 }
 
+/// The address every device of one network listens to, if there is one.
+fn broadcast_of(ip: Ipv4Addr, netmask: Ipv4Addr) -> Option<Ipv4Addr> {
+    // A /31 or /32 (a tunnel, usually) has no broadcast address.
+    let usable = u32::from(netmask).count_ones() <= 30;
+    (usable && !ip.is_loopback() && is_local(IpAddr::V4(ip)))
+        .then(|| Ipv4Addr::from(u32::from(ip) | !u32::from(netmask)))
+}
+
+/// Where to announce. 255.255.255.255 leaves by one interface only, the one
+/// with the default route: on a phone that shares its connection that is the
+/// mobile network and not its own Wi-Fi. So every local network is addressed
+/// as well. Read each time, because networks come and go.
+fn announce_to() -> Vec<SocketAddr> {
+    let mut targets = vec![Ipv4Addr::BROADCAST];
+    for interface in if_addrs::get_if_addrs().unwrap_or_default() {
+        if let if_addrs::IfAddr::V4(address) = interface.addr
+            && let Some(broadcast) = broadcast_of(address.ip, address.netmask)
+            && !targets.contains(&broadcast)
+        {
+            targets.push(broadcast);
+        }
+    }
+    targets
+        .into_iter()
+        .map(|ip| SocketAddr::from((ip, DISCOVERY_PORT)))
+        .collect()
+}
+
 /// Announce and listen until the task is aborted.
 pub fn start(
     id: String,
@@ -148,14 +177,15 @@ pub fn start(
     Ok(tokio::spawn(async move {
         let own = (id, name, port);
         let hello = announcement(&own.0, &own.1, own.2, false);
-        let everyone = SocketAddr::from((Ipv4Addr::BROADCAST, DISCOVERY_PORT));
         let mut ticker = tokio::time::interval(ANNOUNCE_EVERY);
         let mut buffer = [0_u8; 1024];
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    // No network yet is not an error: try again next tick.
-                    let _ = socket.send_to(&hello, everyone).await;
+                    for target in announce_to() {
+                        // No network yet is not an error: try again next tick.
+                        let _ = socket.send_to(&hello, target).await;
+                    }
                 }
                 received = socket.recv_from(&mut buffer) => {
                     let Ok((length, from)) = received else { continue };
@@ -197,6 +227,23 @@ mod tests {
         let own_view = ("other".into(), "Ноут".into(), 5000);
         assert!(receive(&answer, from, &own_view, &theirs).is_none());
         assert_eq!(theirs.list().len(), 1);
+    }
+
+    #[test]
+    fn each_local_network_has_its_own_broadcast_address() {
+        let of = |ip: [u8; 4], mask: [u8; 4]| broadcast_of(ip.into(), mask.into());
+        assert_eq!(
+            of([192, 168, 43, 1], [255, 255, 255, 0]),
+            Some([192, 168, 43, 255].into())
+        );
+        assert_eq!(
+            of([10, 1, 2, 3], [255, 255, 240, 0]),
+            Some([10, 1, 15, 255].into())
+        );
+        // Loopback, a public address and a point-to-point tunnel.
+        assert_eq!(of([127, 0, 0, 1], [255, 0, 0, 0]), None);
+        assert_eq!(of([8, 8, 8, 8], [255, 255, 255, 0]), None);
+        assert_eq!(of([10, 8, 0, 2], [255, 255, 255, 255]), None);
     }
 
     /// Real sockets on the real network, so only on request:

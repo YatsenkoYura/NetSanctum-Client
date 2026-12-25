@@ -158,7 +158,8 @@ publish over a newer refresh or a later delete. Exact duplicate manifest URLs re
 
 - Nothing listens until the exchange window is open; closing it stops the TCP
   listener, the discovery socket and any session.
-- Discovery is a UDP broadcast on port 47873 carrying a random id, the device
+- Discovery is a UDP broadcast on port 47873, sent to 255.255.255.255 and to the
+  broadcast address of every local network, carrying a random id, the device
   name and the TCP port. Whoever hears it answers by unicast. Only private,
   link-local and loopback addresses are accepted, for discovery and for
   connections; an address can also be typed in by hand.

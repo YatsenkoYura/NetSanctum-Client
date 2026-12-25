@@ -10,6 +10,12 @@ All notable changes will be documented here. The project follows Semantic Versio
   LAN exchange is the first module; while it is off it does not run, answer or
   appear in the menu. Modules are described in `docs/client-modules.md`.
 
+### Fixed
+
+- LAN exchange: two Android devices find each other by themselves. Android drops
+  incoming broadcasts unless the app asks for them, and the app now does while
+  the exchange is on. A device that shares its own connection is found too.
+
 ## [3.5.0] - 2026-12-17
 
 ### Added

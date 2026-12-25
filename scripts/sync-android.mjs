@@ -60,6 +60,13 @@ if (!manifest.includes("android.permission.RECORD_AUDIO")) {
     '<uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
   );
 }
+// LAN discovery: lets the app hear broadcasts over Wi-Fi.
+if (!manifest.includes("android.permission.CHANGE_WIFI_MULTICAST_STATE")) {
+  manifest = manifest.replace(
+    '<uses-permission android:name="android.permission.INTERNET" />',
+    '<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />',
+  );
+}
 if (!manifest.includes('android:name=".MediaPlaybackService"')) {
   manifest = manifest.replace(
     "        <provider",

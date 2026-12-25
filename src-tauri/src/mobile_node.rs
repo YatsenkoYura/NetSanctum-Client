@@ -229,6 +229,23 @@ pub fn clear_vault_password<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+#[derive(Serialize)]
+struct MulticastLockPayload {
+    held: bool,
+}
+
+/// Without the lock the phone's Wi-Fi drops broadcasts before any app sees
+/// them. Discovery still half-works then, so a failure is only logged.
+pub fn set_multicast_lock<R: Runtime>(app: &AppHandle<R>, held: bool) {
+    if let Some(plugin) = app.try_state::<MobileNodePlugin<R>>()
+        && let Err(error) = plugin
+            .0
+            .run_mobile_plugin::<()>("setMulticastLock", MulticastLockPayload { held })
+    {
+        eprintln!("multicast lock: {error}");
+    }
+}
+
 #[derive(Deserialize)]
 struct DeviceFile {
     path: String,
