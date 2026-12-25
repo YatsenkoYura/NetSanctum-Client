@@ -257,11 +257,12 @@ fn query(request: &Request<Body>, name: &str) -> String {
 /// The contents of a file, never as something the browser engine would open.
 async fn send_file(path: PathBuf) -> Response<Body> {
     let opened = async {
-        let file = tokio::fs::File::open(path).await?;
-        let meta = file.metadata().await?;
-        if !meta.is_file() {
+        // Asked before opening: Windows does not open a folder at all.
+        if !tokio::fs::metadata(&path).await?.is_file() {
             return Err(std::io::ErrorKind::NotFound.into());
         }
+        let file = tokio::fs::File::open(path).await?;
+        let meta = file.metadata().await?;
         Ok::<_, std::io::Error>((file, meta.len()))
     };
     match opened.await {

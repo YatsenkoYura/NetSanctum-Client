@@ -333,7 +333,9 @@ mod tests {
         assert!(folders.add(home.path()).is_err());
         assert!(folders.add(&home.path().join("client")).is_err());
         assert!(folders.add(&home.path().join("client/modules")).is_err());
-        assert!(folders.add(Path::new("/")).is_err());
+        // The root of the same disk: on Windows "/" may be another one.
+        let root = home.path().ancestors().last().unwrap();
+        assert!(folders.add(root).is_err());
         assert!(folders.list().is_empty());
     }
 

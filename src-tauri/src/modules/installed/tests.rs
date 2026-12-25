@@ -200,6 +200,9 @@ async fn a_module_keeps_records_that_outlive_an_update_and_removal() {
     let (status, saved) = call(&access, Method::PUT, path, Some(json!({"a": 1}))).await;
     assert_eq!((status, &saved["data"]), (StatusCode::OK, &json!({"a": 1})));
 
+    // As the client does before it touches the files of a module: Windows does
+    // not replace or delete an open one.
+    gateway.close_module("proba").await;
     client.install(manifest("proba", &["storage"]));
     uninstall(client.data.path(), &client.grants, "proba", false).unwrap();
     client.install(manifest("proba", &["storage"]));
@@ -212,6 +215,7 @@ async fn a_module_keeps_records_that_outlive_an_update_and_removal() {
     assert_eq!(call(&access, Method::DELETE, path, None).await.0, 404);
 
     call(&access, Method::PUT, path, Some(json!(1))).await;
+    gateway.close_module("proba").await;
     uninstall(client.data.path(), &client.grants, "proba", true).unwrap();
     client.install(manifest("proba", &["storage"]));
     client.allow("proba", true);
