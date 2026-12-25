@@ -146,7 +146,10 @@ fn open_dialog(app: &AppHandle, confirm: bool) -> AppResult<()> {
         PROMPT_WINDOW_LABEL,
         WebviewUrl::App("index.html?view=passphrase".into()),
     )
-    .title("Netsanctum — парольная фраза")
+    .title(crate::i18n::tr(
+        "Netsanctum — парольная фраза",
+        "Netsanctum — passphrase",
+    ))
     // Two fields and a hint need more room than one.
     .inner_size(460.0, if confirm { 480.0 } else { 392.0 })
     .resizable(false)

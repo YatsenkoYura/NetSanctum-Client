@@ -39,6 +39,18 @@ cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets --all-f
 cargo test --locked --manifest-path src-tauri/Cargo.toml --all-features
 ```
 
+## Translations
+
+Texts are written in Russian in the code, and the Russian text is the key of its
+English translation in `src/lib/en.json`. In the interface, wrap a text in
+`$t("…")`, with values as `{name}`. Messages and errors of the Rust core, and
+what the Android plugin returns with `reject`, stay plain Russian: the interface
+translates them with `$tm`. What the native side shows by itself (the tray,
+the bars above a page, Android menus and notifications) takes both languages in
+place: `tr("…", "…")`.
+
+`npm run check` fails when a text has no English, or a translation is not used.
+
 ## Android
 
 The Android target shares the Rust vault,
@@ -91,6 +103,9 @@ git commit -am "chore(release): prepare v2.0.1"
 git tag -a v2.0.1 -m "Netsanctum Client v2.0.1"
 git push origin main v2.0.1
 ```
+
+A beta is `X.Y.Z-beta.N`. It is published as a pre-release: it does not become
+"latest" and does not go to the pacman repository.
 
 The tag must exactly match the version in `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`. GitHub Actions builds every installer into a draft and publishes the release only after all jobs succeed.
 

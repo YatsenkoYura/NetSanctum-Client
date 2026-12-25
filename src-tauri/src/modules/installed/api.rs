@@ -496,10 +496,10 @@ async fn choose_folder(api: &ModuleApi, choice: Choice) -> AppResult<Option<fold
         use tauri_plugin_dialog::DialogExt;
         let _ = choice;
         let (send, receive) = tokio::sync::oneshot::channel();
-        let mut dialog = app
-            .dialog()
-            .file()
-            .set_title(format!("Папка для модуля «{}»", api.manifest.title));
+        let mut dialog = app.dialog().file().set_title(
+            crate::i18n::tr("Папка для модуля «{}»", "Folder for the module “{}”")
+                .replace("{}", &api.manifest.title),
+        );
         if let Some(window) = app.get_window("main") {
             dialog = dialog.set_parent(&window);
         }

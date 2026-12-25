@@ -71,6 +71,20 @@ struct VaultKeyResponse {
     value: String,
 }
 
+#[derive(Serialize)]
+struct LanguagePayload<'a> {
+    language: &'a str,
+}
+
+/// The menus, notices and notifications of the native side.
+pub fn set_language<R: Runtime>(app: &AppHandle<R>, language: &str) -> AppResult<()> {
+    let plugin = app.state::<MobileNodePlugin<R>>();
+    plugin
+        .0
+        .run_mobile_plugin::<()>("setLanguage", LanguagePayload { language })
+        .map_err(|error| AppError::Internal(error.to_string()))
+}
+
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("mobile-node")
         .setup(|app, api| {

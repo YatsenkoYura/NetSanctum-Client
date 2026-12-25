@@ -62,6 +62,8 @@
     type NspPackage,
   } from "./lib/api";
 
+  import { lang, switchLanguage, t, tm } from "./lib/i18n";
+
   // The client's own sections, or the id of a module.
   type View = string;
   type SortKey = "added" | "name" | "size";
@@ -208,7 +210,7 @@
       downloadStatus = event.payload;
       if (event.payload.status !== "downloading") {
         downloadLog = [{ ...event.payload, at: Date.now() }, ...downloadLog].slice(0, 30);
-        showToast(event.payload.message);
+        showToast($tm(event.payload.message));
       }
     });
     // Mobile has no second window, so the native side asks the shell to show the
@@ -228,14 +230,14 @@
     void getTheme().then((theme) => (themeId = theme.id), () => {});
     const unlistenDriveNeeded = listen<string>("drive-module-needed", (event) => {
       view = "modules";
-      error = `Узел просит открыть Drive. Установите модуль Drive из файла или включите его. (${event.payload})`;
+      error = $t("Узел просит открыть Drive. Установите модуль Drive из файла или включите его. ({url})", { url: event.payload });
     });
     const handleDownloadRequest = (event: Event) => {
       const manifestUrl = (event as CustomEvent<unknown>).detail;
       if (typeof manifestUrl !== "string") return;
       void downloadPackage(manifestUrl)
         .then((queued) => {
-          if (!queued) showToast("Этот пакет уже загружается");
+          if (!queued) showToast($t("Этот пакет уже загружается"));
         })
         .catch((cause) => {
           error = describeError(cause);
@@ -288,6 +290,14 @@
     if (next === "packages") groupFilter = "*";
   }
 
+  async function changeLanguage() {
+    try {
+      await switchLanguage();
+    } catch (cause) {
+      error = describeError(cause);
+    }
+  }
+
   function showToast(message: string) {
     if (!message) return;
     toast = message;
@@ -319,34 +329,35 @@
   }
 
   function describeError(cause: unknown): string {
-    if (cause instanceof Error) return cause.message;
-    if (typeof cause === "string") return cause;
+    if (cause instanceof Error) return $tm(cause.message);
+    if (typeof cause === "string") return $tm(cause);
     if (cause && typeof cause === "object" && "message" in cause && typeof (cause as { message: unknown }).message === "string") {
-      return (cause as { message: string }).message;
+      return $tm((cause as { message: string }).message);
     }
-    return "Не удалось выполнить операцию.";
+    return $t("Не удалось выполнить операцию.");
   }
 
-  function formatSize(bytes: number): string {
-    if (bytes < 1024) return `${bytes} Б`;
-    if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} КБ`;
-    if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} МБ`;
-    return `${(bytes / 1024 ** 3).toFixed(1)} ГБ`;
-  }
+  // Reactive, so that what is on the screen follows the language.
+  $: formatSize = (bytes: number): string => {
+    if (bytes < 1024) return `${bytes} ${$t("Б")}`;
+    if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} ${$t("КБ")}`;
+    if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} ${$t("МБ")}`;
+    return `${(bytes / 1024 ** 3).toFixed(1)} ${$t("ГБ")}`;
+  };
 
-  function formatSavedAt(value: number): string {
+  $: formatSavedAt = (value: number): string => {
     if (!Number.isFinite(value)) return String(value);
-    return new Date(value * 1000).toLocaleString("ru", {
+    return new Date(value * 1000).toLocaleString($lang === "en" ? "en-GB" : "ru", {
       day: "numeric",
       month: "short",
       hour: "2-digit",
       minute: "2-digit",
     });
-  }
+  };
 
-  function formatTime(ms: number): string {
-    return new Date(ms).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" });
-  }
+  $: formatTime = (ms: number): string => {
+    return new Date(ms).toLocaleTimeString($lang === "en" ? "en-GB" : "ru", { hour: "2-digit", minute: "2-digit" });
+  };
 
   function host(value: string | null): string {
     if (!value) return "";
@@ -373,10 +384,10 @@
   async function connect() {
     error = "";
     if (!rememberWithoutPassword && vaultPassword !== vaultPasswordConfirmation) {
-      error = "Пароли локального хранилища не совпадают.";
+      error = $t("Пароли локального хранилища не совпадают.");
       return;
     }
-    connectionProgress = "Проверяем доступ к узлу…";
+    connectionProgress = $t("Проверяем доступ к узлу…");
     submitting = true;
     try {
       connection = await connectNode({
@@ -400,11 +411,11 @@
 
   async function runDiagnostics() {
     diagnosticsOpen = true;
-    diagnostics = ["Диагностика запущена…"];
+    diagnostics = [$t("Диагностика запущена…")];
     try {
       diagnostics = await diagnoseNode(nodeUrl, allowInsecureHttp);
     } catch (cause) {
-      diagnostics = [`Диагностика не выполнена: ${describeError(cause)}`];
+      diagnostics = [$t("Диагностика не выполнена: {error}", { error: describeError(cause) })];
     }
   }
 
@@ -426,7 +437,7 @@
     error = "";
     try {
       connection = await lockVault();
-      showToast("Хранилище заблокировано");
+      showToast($t("Хранилище заблокировано"));
     } catch (cause) {
       error = describeError(cause);
     }
@@ -443,9 +454,9 @@
 
   function disconnect() {
     void ask({
-      title: "Отключить узел?",
-      text: "Токен и сохранённый адрес удалятся с устройства. Офлайн-пакеты останутся.",
-      ok: "Отключить",
+      title: $t("Отключить узел?"),
+      text: $t("Токен и сохранённый адрес удалятся с устройства. Офлайн-пакеты останутся."),
+      ok: $t("Отключить"),
       danger: true,
       run: async () => {
         connection = await disconnectNode();
@@ -456,9 +467,9 @@
 
   function resetVault() {
     void ask({
-      title: "Сбросить хранилище?",
-      text: "Сохранённый узел и токен сотрутся, подключиться можно будет заново с токеном. Скачанные пакеты останутся на устройстве.",
-      ok: "Сбросить",
+      title: $t("Сбросить хранилище?"),
+      text: $t("Сохранённый узел и токен сотрутся, подключиться можно будет заново с токеном. Скачанные пакеты останутся на устройстве."),
+      ok: $t("Сбросить"),
       danger: true,
       run: async () => {
         connection = await resetConnection();
@@ -537,7 +548,7 @@
         .toLowerCase()
         .includes(needle);
     });
-    if (sort === "name") result.sort((a, b) => packageTitle(a).localeCompare(packageTitle(b), "ru"));
+    if (sort === "name") result.sort((a, b) => packageTitle(a).localeCompare(packageTitle(b), $lang));
     else if (sort === "size") result.sort((a, b) => b.file_size - a.file_size);
     else result.sort((a, b) => b.added_at - a.added_at);
     return result;
@@ -574,7 +585,7 @@
       }
       await reloadPackages();
       editFor = "";
-      showToast("Сохранено");
+      showToast($t("Сохранено"));
     } catch (cause) {
       error = describeError(cause);
     } finally {
@@ -584,10 +595,10 @@
 
   function renameGroup(from: string) {
     void ask({
-      title: "Переименовать группу",
-      text: "Новое имя получат все пакеты группы. Имя существующей группы объединит их.",
-      ok: "Переименовать",
-      input: { label: "Имя группы", value: from, list: groupNames, maxlength: 64 },
+      title: $t("Переименовать группу"),
+      text: $t("Новое имя получат все пакеты группы. Имя существующей группы объединит их."),
+      ok: $t("Переименовать"),
+      input: { label: $t("Имя группы"), value: from, list: groupNames, maxlength: 64 },
       run: async (value) => {
         const to = value.trim();
         if (!to || to === from) return;
@@ -601,9 +612,9 @@
   function moveChecked() {
     const items = checkedPackages();
     void ask({
-      title: `Группа для ${items.length} ${plural(items.length, "пакета", "пакетов", "пакетов")}`,
-      ok: "Переместить",
-      input: { label: "Группа", value: "", placeholder: "Пусто: без группы", list: groupNames, maxlength: 64 },
+      title: $t(plural(items.length, $t("Группа для {n} пакета"), $t("Группа для {n} пакетов"), $t("Группа для {n} пакетов")), { n: items.length }),
+      ok: $t("Переместить"),
+      input: { label: $t("Группа"), value: "", placeholder: $t("Пусто: без группы"), list: groupNames, maxlength: 64 },
       run: async (value) => {
         for (const item of items) await setNspPackageGroup(item.container_id, value.trim() || null);
         await reloadPackages();
@@ -615,9 +626,9 @@
   function deleteChecked() {
     const items = checkedPackages();
     void ask({
-      title: `Удалить ${items.length} ${plural(items.length, "пакет", "пакета", "пакетов")}?`,
-      text: "Файлы пакетов сотрутся с этого устройства. На узле они останутся.",
-      ok: "Удалить",
+      title: $t(plural(items.length, $t("Удалить {n} пакет?"), $t("Удалить {n} пакета?"), $t("Удалить {n} пакетов?")), { n: items.length }),
+      text: $t("Файлы пакетов сотрутся с этого устройства. На узле они останутся."),
+      ok: $t("Удалить"),
       danger: true,
       run: async () => {
         for (const item of items) await deleteNspPackage(item.container_id);
@@ -634,10 +645,10 @@
     try {
       if (mobile) {
         for (const item of items) await exportNspToDevice(item.container_id, exportFileName(item), false);
-        showToast(`Экспортировано: ${items.length}`);
+        showToast($t("Экспортировано: {what}", { what: items.length }));
         return;
       }
-      const folder = await pickFile({ directory: true, multiple: false, title: "Папка для экспорта" });
+      const folder = await pickFile({ directory: true, multiple: false, title: $t("Папка для экспорта") });
       if (typeof folder !== "string") return;
       const separator = folder.includes("\\") && !folder.includes("/") ? "\\" : "/";
       const used = new Set<string>();
@@ -647,7 +658,7 @@
         used.add(name);
         await exportNspPackage(item.container_id, `${folder.replace(/[\\/]+$/, "")}${separator}${name}`, false);
       }
-      showToast(`Экспортировано в ${folder}: ${items.length}`);
+      showToast($t("Экспортировано в {folder}: {n}", { folder, n: items.length }));
     } catch (cause) {
       error = describeError(cause);
     } finally {
@@ -682,7 +693,7 @@
     try {
       await lockNspSession(item.container_id);
       await reloadPackages();
-      showToast("Ключ пакета забыт");
+      showToast($t("Ключ пакета забыт"));
     } catch (cause) {
       error = describeError(cause);
     }
@@ -690,8 +701,8 @@
 
   function importNotice(result: ImportNspResult): string {
     return result.status === "already_present"
-      ? `«${packageTitle(result.package)}» уже есть в библиотеке.`
-      : `Добавлено: «${packageTitle(result.package)}».`;
+      ? $t("«{title}» уже есть в библиотеке.", { title: packageTitle(result.package) })
+      : $t("Добавлено: «{title}».", { title: packageTitle(result.package) });
   }
 
   // Android hands an "open with" .nsp to the native side, which keeps a private
@@ -722,7 +733,7 @@
         const picked = await pickFile({
           multiple: false,
           directory: false,
-          title: "Импортировать офлайн-пакет",
+          title: $t("Импортировать офлайн-пакет"),
           filters: [{ name: "NetSanctum package", extensions: ["nsp"] }],
         });
         result = typeof picked === "string" ? await importNsp(picked) : null;
@@ -751,16 +762,16 @@
     try {
       if (mobile) {
         const location = await exportNspToDevice(item.container_id, exportFileName(item), seal);
-        if (location) showToast(`Экспортировано: ${location}`);
+        if (location) showToast($t("Экспортировано: {what}", { what: location }));
         return;
       }
       const destination = await pickSavePath({
-        title: seal ? "Экспортировать копию с паролем" : "Экспортировать пакет",
+        title: seal ? $t("Экспортировать копию с паролем") : $t("Экспортировать пакет"),
         defaultPath: exportFileName(item),
         filters: [{ name: "NetSanctum package", extensions: ["nsp"] }],
       });
       if (!destination) return;
-      if (await exportNspPackage(item.container_id, destination, seal)) showToast(`Экспортировано: ${destination}`);
+      if (await exportNspPackage(item.container_id, destination, seal)) showToast($t("Экспортировано: {what}", { what: destination }));
     } catch (cause) {
       error = describeError(cause);
     } finally {
@@ -770,9 +781,9 @@
 
   function removePackage(item: NspPackage) {
     void ask({
-      title: `Удалить «${packageTitle(item)}»?`,
-      text: "Файл пакета сотрётся с этого устройства. На узле он останется.",
-      ok: "Удалить",
+      title: $t("Удалить «{title}»?", { title: packageTitle(item) }),
+      text: $t("Файл пакета сотрётся с этого устройства. На узле он останется."),
+      ok: $t("Удалить"),
       danger: true,
       run: async () => {
         await deleteNspPackage(item.container_id);
@@ -790,13 +801,13 @@
     if (!item.node_origin || !item.module_id || !item.module_title || !item.root_url) return;
     const { node_origin, module_id, module_title, root_url } = item;
     void ask({
-      title: "Ярлык на рабочий стол",
-      text: "Ярлык откроет модуль на узле, а без связи предложит офлайн-версию.",
-      ok: "Создать",
-      input: { label: "Название ярлыка", value: `${module_title} · ${host(node_origin)}`, maxlength: 64 },
+      title: $t("Ярлык на рабочий стол"),
+      text: $t("Ярлык откроет модуль на узле, а без связи предложит офлайн-версию."),
+      ok: $t("Создать"),
+      input: { label: $t("Название ярлыка"), value: `${module_title} · ${host(node_origin)}`, maxlength: 64 },
       run: async (value) => {
         const name = value.trim();
-        if (!name) throw new Error("Введите название ярлыка.");
+        if (!name) throw new Error($t("Введите название ярлыка."));
         await createModuleShortcut(node_origin, module_id, module_title, root_url, name, defaultIconText(module_title));
       },
     });
@@ -817,9 +828,9 @@
   async function copyId(id: string) {
     try {
       await navigator.clipboard.writeText(id);
-      showToast("ID скопирован");
+      showToast($t("ID скопирован"));
     } catch {
-      showToast("Копирование недоступно");
+      showToast($t("Копирование недоступно"));
     }
   }
 
@@ -906,7 +917,7 @@
         const picked = await pickFile({
           multiple: false,
           directory: false,
-          title: "Установить модуль",
+          title: $t("Установить модуль"),
           filters: [{ name: "NetSanctum module", extensions: ["nsp"] }],
         });
         if (typeof picked !== "string") return;
@@ -920,26 +931,26 @@
     const update = offer.installed_version !== null;
     const wants = permissions
       .filter((about) => about.id in offer.permissions)
-      .map((about) => `• ${about.title}${about.danger ? " (опасное)" : ""}: ${offer.permissions[about.id]}`)
+      .map((about) => `• ${$t(about.title)}${about.danger ? ` (${$t("опасное")})` : ""}: ${offer.permissions[about.id]}`)
       .join("\n");
     return ask({
-      title: update ? `Обновить «${offer.title}»?` : `Установить «${offer.title}»?`,
+      title: update ? $t("Обновить «{title}»?", { title: offer.title }) : $t("Установить «{title}»?", { title: offer.title }),
       text: [
         offer.description,
-        update ? `Версия ${offer.installed_version || "неизвестна"} → ${offer.version}. Данные модуля сохранятся.` : `Версия ${offer.version}.`,
+        update ? $t("Версия {from} → {to}. Данные модуля сохранятся.", { from: offer.installed_version || "?", to: offer.version }) : $t("Версия {to}.", { to: offer.version }),
         wants
-          ? `Просит разрешения:\n${wants}\n${update ? "После обновления все снова выключены" : "Сейчас все выключены"}: включить можно в разделе «Модули».`
-          : "Разрешений не просит.",
-        "Клиент не проверяет, кто автор: ставьте только модули, которым доверяете.",
+          ? `${$t("Просит разрешения:")}\n${wants}\n${update ? $t("После обновления все снова выключены: включить можно в разделе «Модули».") : $t("Сейчас все выключены: включить можно в разделе «Модули».")}`
+          : $t("Разрешений не просит."),
+        $t("Клиент не проверяет, кто автор: ставьте только модули, которым доверяете."),
       ]
         .filter(Boolean)
         .join("\n"),
-      ok: update ? "Обновить" : "Установить",
+      ok: update ? $t("Обновить") : $t("Установить"),
       run: async () => {
         await answerModuleOffer(offer.id, true);
         openedModule = offer.id;
         await reloadModules();
-        showToast(update ? `«${offer.title}» обновлён` : `«${offer.title}» установлен`);
+        showToast(update ? $t("«{title}» обновлён", { title: offer.title }) : $t("«{title}» установлен", { title: offer.title }));
       },
       cancel: () => void answerModuleOffer(offer.id, false),
     });
@@ -947,11 +958,11 @@
 
   function removeModule(module: InstalledModule, withData: boolean) {
     void ask({
-      title: `Удалить «${module.installed.title}»?`,
+      title: $t("Удалить «{title}»?", { title: module.installed.title }),
       text: withData
-        ? "Модуль и всё, что он сохранил на этом устройстве, будут удалены безвозвратно."
-        : "Данные модуля останутся на устройстве и вернутся, если установить его снова.",
-      ok: "Удалить",
+        ? $t("Модуль и всё, что он сохранил на этом устройстве, будут удалены безвозвратно.")
+        : $t("Данные модуля останутся на устройстве и вернутся, если установить его снова."),
+      ok: $t("Удалить"),
       danger: true,
       run: async () => {
         await uninstallModule(module.id, withData);
@@ -987,9 +998,9 @@
           closeShortcut();
           return;
         }
-        shortcutError = "Сохранённая онлайн-сессия больше не действует.";
+        shortcutError = $t("Сохранённая онлайн-сессия больше не действует.");
       } catch (cause) {
-        shortcutError = `Онлайн-версия недоступна: ${describeError(cause)}`;
+        shortcutError = $t("Онлайн-версия недоступна: {error}", { error: describeError(cause) });
       }
     }
     shortcutMode = shortcutMatchesConnection(target) && connection.status === "vault_locked" ? "unlock" : "offline";
@@ -1011,7 +1022,7 @@
         closeShortcut();
       } else {
         shortcutMode = "offline";
-        shortcutError = connection.message || "Исходный узел сейчас недоступен.";
+        shortcutError = (connection.message && $tm(connection.message)) || $t("Исходный узел сейчас недоступен.");
       }
     } catch (cause) {
       shortcutError = describeError(cause);
@@ -1063,26 +1074,26 @@
 
   function commands(): Command[] {
     const list: Command[] = [...new Set([...tabOrder, "modules"])].map((key) => ({
-      label: `Перейти: ${views[key]}`,
-      hint: "раздел",
+      label: $t("Перейти: {name}", { name: $t(views[key]) }),
+      hint: $t("раздел"),
       run: () => go(key),
     }));
     for (const module of installedModules) {
       if (enabledIds.has(module.id) && !module.installed.broken) {
-        list.push({ label: `Открыть: ${module.installed.title}`, hint: "модуль", run: () => void openInstalled(module) });
+        list.push({ label: $t("Открыть: {name}", { name: module.installed.title }), hint: $t("модуль"), run: () => void openInstalled(module) });
       }
     }
-    list.push({ label: "Импорт .nsp", hint: "действие", run: () => void importPackage() });
-    if (connected) list.push({ label: "Открыть узел", hint: "действие", run: () => void showNode() });
-    else list.push({ label: vaultExists ? "Разблокировать хранилище" : "Подключиться к узлу", hint: "действие", run: () => go("node") });
-    if (connected && !mobile) list.push({ label: "Заблокировать хранилище", hint: "действие", run: () => void lock() });
+    list.push({ label: $t("Импорт .nsp"), hint: $t("действие"), run: () => void importPackage() });
+    if (connected) list.push({ label: $t("Открыть узел"), hint: $t("действие"), run: () => void showNode() });
+    else list.push({ label: vaultExists ? $t("Разблокировать хранилище") : $t("Подключиться к узлу"), hint: $t("действие"), run: () => go("node") });
+    if (connected && !mobile) list.push({ label: $t("Заблокировать хранилище"), hint: $t("действие"), run: () => void lock() });
     for (const module of activeModules) {
       for (const action of module.commands?.() ?? []) {
-        list.push({ label: action.label, hint: "действие", run: () => runModule(module, action.run) });
+        list.push({ label: $t(action.label), hint: $t("действие"), run: () => runModule(module, action.run) });
       }
     }
     for (const group of groupNames) {
-      list.push({ label: `Группа: ${group}`, hint: "фильтр", run: () => selectGroup(group) });
+      list.push({ label: $t("Группа: {name}", { name: group }), hint: $t("фильтр"), run: () => selectGroup(group) });
     }
     for (const item of packages) {
       list.push({
@@ -1184,11 +1195,11 @@
 <div class="shell" class:mobile>
   <header class="top" data-tauri-drag-region>
     {#if !mobile}
-      <button type="button" class="seg" title="Назад" aria-label="Назад" on:click={() => navigateBack()}>←</button>
+      <button type="button" class="seg" title={$t("Назад")} aria-label={$t("Назад")} on:click={() => navigateBack()}>←</button>
     {/if}
-    <button type="button" class="seg brand" title="Главная" on:click={() => (mobile ? go("packages") : showHome())}>NC</button>
+    <button type="button" class="seg brand" title={$t("Главная")} on:click={() => (mobile ? go("packages") : showHome())}>NC</button>
     <div class="seg crumb" data-tauri-drag-region>
-      {connected ? host(connection.node_url) : "офлайн"} / <b>{views[view]}</b>
+      {connected ? host(connection.node_url) : $t("офлайн")} / <b>{$t(views[view] ?? "")}</b>
     </div>
     <div class="grow" data-tauri-drag-region></div>
     {#if downloading}
@@ -1197,47 +1208,48 @@
       </button>
     {/if}
     <button type="button" class="cmd" on:click={openPalette}>
-      {@html icon("search")}<span>Пакеты, разделы, команды</span><kbd>Ctrl K</kbd>
+      {@html icon("search")}<span>{$t("Пакеты, разделы, команды")}</span><kbd>Ctrl K</kbd>
     </button>
+    <button type="button" class="seg lang" title={$t("Сменить язык")} aria-label={$t("Сменить язык")} on:click={changeLanguage}>{$lang.toUpperCase()}</button>
     {#if !mobile}
       <div class="win">
-        <button type="button" title="Свернуть" aria-label="Свернуть" on:click={() => appWindow.minimize()}>−</button>
-        <button type="button" title="Развернуть" aria-label="Развернуть" on:click={() => appWindow.toggleMaximize()}>□</button>
-        <button type="button" class="hide" title="Скрыть в трей" aria-label="Скрыть в трей" on:click={() => hideToTray()}>×</button>
+        <button type="button" title={$t("Свернуть")} aria-label={$t("Свернуть")} on:click={() => appWindow.minimize()}>−</button>
+        <button type="button" title={$t("Развернуть")} aria-label={$t("Развернуть")} on:click={() => appWindow.toggleMaximize()}>□</button>
+        <button type="button" class="hide" title={$t("Скрыть в трей")} aria-label={$t("Скрыть в трей")} on:click={() => hideToTray()}>×</button>
       </div>
     {/if}
   </header>
 
   {#if loading}
-    <div class="loading" aria-live="polite">Проверяю локальное хранилище и соединение…</div>
+    <div class="loading" aria-live="polite">{$t("Проверяю локальное хранилище и соединение…")}</div>
   {:else}
     <div class="body">
-      <aside class="rail" aria-label="Навигация">
+      <aside class="rail" aria-label={$t("Навигация")}>
         <div class="node-card">
           <div class="node-name">
             <i class="dot" class:on={connected} class:warn={connection.status === "vault_locked" || connection.status === "unreachable"}></i>
-            <span>{connection.node_url ? host(connection.node_url) : "Узел не выбран"}</span>
+            <span>{connection.node_url ? host(connection.node_url) : $t("Узел не выбран")}</span>
           </div>
-          <div class="small muted">{labels[connection.status]}</div>
+          <div class="small muted">{$t(labels[connection.status])}</div>
           {#if connected}
             <div class="node-actions">
-              <button type="button" class="btn pri sm" on:click={showNode}>{@html icon("open")} Открыть узел</button>
+              <button type="button" class="btn pri sm" on:click={showNode}>{@html icon("open")} {$t("Открыть узел")}</button>
               {#if !mobile}
-                <button type="button" class="btn sm" title="Заблокировать хранилище" aria-label="Заблокировать хранилище" on:click={lock}>
+                <button type="button" class="btn sm" title={$t("Заблокировать хранилище")} aria-label={$t("Заблокировать хранилище")} on:click={lock}>
                   {@html icon("lock")}
                 </button>
               {/if}
             </div>
           {:else}
             <button type="button" class="btn pri sm" on:click={() => go("node")}>
-              {vaultExists && connection.status !== "credentials_invalid" ? "Разблокировать" : "Подключиться"}
+              {vaultExists && connection.status !== "credentials_invalid" ? $t("Разблокировать") : $t("Подключиться")}
             </button>
           {/if}
         </div>
 
         <nav class="nav">
           <button type="button" class:on={view === "packages" && groupFilter === "*"} on:click={() => selectGroup("*")}>
-            {@html icon("packages")} Пакеты <span class="count">{packages.length}</span>
+            {@html icon("packages")} {$t("Пакеты")} <span class="count">{packages.length}</span>
           </button>
           {#each groupNames as group (group)}
             <div class="group-item">
@@ -1245,26 +1257,26 @@
                 <span class="ellipsis">{group}</span>
                 <span class="count">{packages.filter((item) => packageGroup(item) === group).length}</span>
               </button>
-              <button type="button" class="rename" title="Переименовать группу" aria-label="Переименовать группу {group}" on:click={() => renameGroup(group)}>
+              <button type="button" class="rename" title={$t("Переименовать группу")} aria-label={$t("Переименовать группу {name}", { name: group })} on:click={() => renameGroup(group)}>
                 {@html icon("edit")}
               </button>
             </div>
           {/each}
           {#if groupNames.length > 0 && ungroupedCount > 0}
             <button type="button" class="sub" class:on={view === "packages" && groupFilter === ""} on:click={() => selectGroup("")}>
-              Без группы <span class="count">{ungroupedCount}</span>
+              {$t("Без группы")} <span class="count">{ungroupedCount}</span>
             </button>
           {/if}
         </nav>
         <nav class="nav">
           <button type="button" class:on={view === "downloads"} on:click={() => go("downloads")}>
-            {@html icon("downloads")} Загрузки
+            {@html icon("downloads")} {$t("Загрузки")}
             {#if downloading}<span class="badge">{Math.round(downloading.progress * 100)}%</span>{/if}
           </button>
           {#each activeModules as module (module.id)}
             {@const badge = $moduleStatus[module.id].badge}
             <button type="button" class:on={view === module.id} on:click={() => go(module.id)}>
-              {@html icon(module.id)} {module.title}
+              {@html icon(module.id)} {$t(module.title)}
               {#if badge}<span class="badge">{badge}</span>{/if}
             </button>
           {/each}
@@ -1276,10 +1288,10 @@
             {/if}
           {/each}
           <button type="button" class:on={view === "node"} on:click={() => go("node")}>
-            {@html icon("node")} Узел
+            {@html icon("node")} {$t("Узел")}
           </button>
           <button type="button" class:on={view === "modules"} on:click={() => go("modules")}>
-            {@html icon("modules")} Модули
+            {@html icon("modules")} {$t("Модули")}
           </button>
         </nav>
       </aside>
@@ -1288,59 +1300,59 @@
         {#if error}
           <div class="alert banner" role="alert">
             <span>{error}</span>
-            <button type="button" class="close" aria-label="Скрыть ошибку" on:click={() => (error = "")}>{@html icon("close")}</button>
+            <button type="button" class="close" aria-label={$t("Скрыть ошибку")} on:click={() => (error = "")}>{@html icon("close")}</button>
           </div>
         {/if}
 
         {#if view === "packages"}
           <div class="head">
-            <h1>{groupFilter === "*" ? "Пакеты" : groupFilter === "" ? "Без группы" : groupFilter}</h1>
+            <h1>{groupFilter === "*" ? $t("Пакеты") : groupFilter === "" ? $t("Без группы") : groupFilter}</h1>
             {#if groupFilter !== "*" && groupFilter !== ""}
-              <button type="button" class="btn sm ghost" on:click={() => renameGroup(groupFilter)}>Переименовать</button>
+              <button type="button" class="btn sm ghost" on:click={() => renameGroup(groupFilter)}>{$t("Переименовать")}</button>
             {/if}
             <span class="spacer"></span>
             {#each activeModules as module (module.id)}
               {#if module.launch}
                 {@const launch = module.launch}
-                <button type="button" class="btn" on:click={() => runModule(module, launch.run)}>{@html icon(module.id)} {launch.label}</button>
+                <button type="button" class="btn" on:click={() => runModule(module, launch.run)}>{@html icon(module.id)} {$t(launch.label)}</button>
               {/if}
             {/each}
             <button type="button" class="btn pri" disabled={transferBusy !== ""} on:click={importPackage}>
-              {@html icon("plus")} {transferBusy === "import" ? "Импорт…" : "Импорт .nsp"}
+              {@html icon("plus")} {transferBusy === "import" ? $t("Импорт…") : $t("Импорт .nsp")}
             </button>
           </div>
           <div class="tools" class:hidden={packages.length === 0}>
             <div class="search">
               {@html icon("search")}
-              <input bind:this={searchInput} bind:value={query} type="search" placeholder="Поиск: название, модуль, узел, ID" aria-label="Поиск пакетов" />
+              <input bind:this={searchInput} bind:value={query} type="search" placeholder={$t("Поиск: название, модуль, узел, ID")} aria-label={$t("Поиск пакетов")} />
             </div>
-            <select bind:value={groupFilter} aria-label="Группа" on:change={() => (selectedId = "")}>
-              <option value="*">Все группы</option>
+            <select bind:value={groupFilter} aria-label={$t("Группа")} on:change={() => (selectedId = "")}>
+              <option value="*">{$t("Все группы")}</option>
               {#each groupNames as group}<option value={group}>{group}</option>{/each}
-              <option value="">Без группы</option>
+              <option value="">{$t("Без группы")}</option>
             </select>
-            <select bind:value={sortKey} aria-label="Сортировка">
-              <option value="added">Сначала новые</option>
-              <option value="name">По названию</option>
-              <option value="size">По размеру</option>
+            <select bind:value={sortKey} aria-label={$t("Сортировка")}>
+              <option value="added">{$t("Сначала новые")}</option>
+              <option value="name">{$t("По названию")}</option>
+              <option value="size">{$t("По размеру")}</option>
             </select>
           </div>
 
           {#if checked.size > 0}
             <div class="bulk">
-              <b>Выбрано: {checked.size}</b>
-              <button type="button" class="btn sm" on:click={moveChecked}>Сменить группу</button>
+              <b>{$t("Выбрано: {n}", { n: checked.size })}</b>
+              <button type="button" class="btn sm" on:click={moveChecked}>{$t("Сменить группу")}</button>
               <button type="button" class="btn sm" disabled={transferBusy !== ""} on:click={exportChecked}>
-                {transferBusy === "bulk" ? "Экспорт…" : "Экспорт"}
+                {transferBusy === "bulk" ? $t("Экспорт…") : $t("Экспорт")}
               </button>
-              <button type="button" class="btn sm bad" on:click={deleteChecked}>Удалить</button>
-              <button type="button" class="btn sm ghost" on:click={() => (checked = new Set())}>Снять выбор</button>
+              <button type="button" class="btn sm bad" on:click={deleteChecked}>{$t("Удалить")}</button>
+              <button type="button" class="btn sm ghost" on:click={() => (checked = new Set())}>{$t("Снять выбор")}</button>
             </div>
           {/if}
 
           {#if downloading}
             <div class="strip">
-              <span>{@html icon("downloads")} {downloading.message || "Загрузка пакета"}</span>
+              <span>{@html icon("downloads")} {$tm(downloading.message) || $t("Загрузка пакета")}</span>
               <span class="mono small">{Math.round(downloading.progress * 100)}%</span>
               <div class="bar"><i style:width="{downloading.progress * 100}%"></i></div>
             </div>
@@ -1348,22 +1360,22 @@
 
           {#if packages.length === 0}
             <div class="empty-state">
-              <h2>Пакетов пока нет</h2>
-              <p>Подключитесь к узлу и нажмите «Сохранить на устройство» в модуле, импортируйте файл .nsp или примите пакет по сети.</p>
+              <h2>{$t("Пакетов пока нет")}</h2>
+              <p>{$t("Подключитесь к узлу и нажмите «Сохранить на устройство» в модуле, импортируйте файл .nsp или примите пакет по сети.")}</p>
               <div class="row-actions">
-                <button type="button" class="btn pri" on:click={importPackage}>Импорт .nsp</button>
-                {#if !connected}<button type="button" class="btn" on:click={() => go("node")}>Подключиться к узлу</button>{/if}
+                <button type="button" class="btn pri" on:click={importPackage}>{$t("Импорт .nsp")}</button>
+                {#if !connected}<button type="button" class="btn" on:click={() => go("node")}>{$t("Подключиться к узлу")}</button>{/if}
               </div>
             </div>
           {:else}
-            <div class="list" aria-label="Пакеты">
+            <div class="list" aria-label={$t("Пакеты")}>
               <div class="pkg-row head-row">
-                <input type="checkbox" checked={allShownChecked} on:change={toggleAllShown} aria-label="Выбрать все" />
-                <button type="button" class:on={sortKey === "name"} on:click={() => (sortKey = "name")}>Название</button>
-                <span class="c-group">Группа</span>
-                <span class="c-seal">Защита</span>
-                <button type="button" class="num" class:on={sortKey === "size"} on:click={() => (sortKey = "size")}>Размер</button>
-                <button type="button" class="c-date" class:on={sortKey === "added"} on:click={() => (sortKey = "added")}>Сохранён</button>
+                <input type="checkbox" checked={allShownChecked} on:change={toggleAllShown} aria-label={$t("Выбрать все")} />
+                <button type="button" class:on={sortKey === "name"} on:click={() => (sortKey = "name")}>{$t("Название")}</button>
+                <span class="c-group">{$t("Группа")}</span>
+                <span class="c-seal">{$t("Защита")}</span>
+                <button type="button" class="num" class:on={sortKey === "size"} on:click={() => (sortKey = "size")}>{$t("Размер")}</button>
+                <button type="button" class="c-date" class:on={sortKey === "added"} on:click={() => (sortKey = "added")}>{$t("Сохранён")}</button>
               </div>
               {#each shown as item (item.container_id)}
                 <div
@@ -1376,20 +1388,20 @@
                     type="checkbox"
                     checked={checked.has(item.container_id)}
                     on:change={() => toggleChecked(item.container_id)}
-                    aria-label="Выбрать «{packageTitle(item)}»"
+                    aria-label={$t("Выбрать «{title}»", { title: packageTitle(item) })}
                   />
-                  <button type="button" class="name" title="Двойной щелчок или Enter: открыть" on:click={() => (selectedId = item.container_id)}>
+                  <button type="button" class="name" title={$t("Двойной щелчок или Enter: открыть")} on:click={() => (selectedId = item.container_id)}>
                     <b>{packageTitle(item)}</b>
                     <small>
-                      {item.is_sealed ? (item.is_unlocked ? "пароль, открыт · " : "с паролем · ") : ""}{packageSubtitle(item)}{item.display_alias && item.package_title ? ` · ${item.package_title}` : ""}
+                      {item.is_sealed ? (item.is_unlocked ? `${$t("пароль, открыт")} · ` : `${$t("с паролем")} · `) : ""}{packageSubtitle(item)}{item.display_alias && item.package_title ? ` · ${item.package_title}` : ""}
                     </small>
                   </button>
                   <span class="c-group">{#if packageGroup(item)}<span class="tag">{packageGroup(item)}</span>{:else}<span class="muted small">—</span>{/if}</span>
                   <span class="c-seal">
                     {#if item.is_sealed}
-                      <span class="tag" class:warn={item.is_unlocked}>{@html icon("lock")} {item.is_unlocked ? "открыт" : "пароль"}</span>
+                      <span class="tag" class:warn={item.is_unlocked}>{@html icon("lock")} {item.is_unlocked ? $t("открыт") : $t("пароль")}</span>
                     {:else}
-                      <span class="muted small">открытый</span>
+                      <span class="muted small">{$t("открытый")}</span>
                     {/if}
                   </span>
                   <span class="num">{formatSize(item.file_size)}</span>
@@ -1397,33 +1409,33 @@
                 </div>
               {:else}
                 <div class="empty">
-                  Ничего не нашлось.
-                  <button type="button" class="btn sm" on:click={() => { query = ""; groupFilter = "*"; }}>Сбросить фильтр</button>
+                  {$t("Ничего не нашлось.")}
+                  <button type="button" class="btn sm" on:click={() => { query = ""; groupFilter = "*"; }}>{$t("Сбросить фильтр")}</button>
                 </div>
               {/each}
             </div>
           {/if}
         {:else if view === "downloads"}
           <div class="head">
-            <h1>Загрузки</h1>
+            <h1>{$t("Загрузки")}</h1>
             <span class="spacer"></span>
-            {#if downloadLog.length}<button type="button" class="btn sm ghost" on:click={() => (downloadLog = [])}>Очистить журнал</button>{/if}
+            {#if downloadLog.length}<button type="button" class="btn sm ghost" on:click={() => (downloadLog = [])}>{$t("Очистить журнал")}</button>{/if}
           </div>
           <div class="section cards">
             <article class="card">
               {#if downloading}
                 <div class="card-head">
-                  <div class="card-title"><b>{downloading.message || "Загрузка пакета"}</b><small>с узла {host(connection.node_url)}</small></div>
+                  <div class="card-title"><b>{$tm(downloading.message) || $t("Загрузка пакета")}</b><small>{$t("с узла {host}", { host: host(connection.node_url) })}</small></div>
                   <span class="tag acc">{Math.round(downloading.progress * 100)}%</span>
                 </div>
                 <div class="card-body"><div class="bar"><i style:width="{downloading.progress * 100}%"></i></div></div>
               {:else}
                 <div class="card-head">
                   <div class="card-title">
-                    <b>Сейчас ничего не загружается</b>
-                    <small>Загрузка начинается на узле: «Сохранить на устройство» в модуле</small>
+                    <b>{$t("Сейчас ничего не загружается")}</b>
+                    <small>{$t("Загрузка начинается на узле: «Сохранить на устройство» в модуле")}</small>
                   </div>
-                  {#if connected}<button type="button" class="btn sm" on:click={showNode}>{@html icon("open")} Открыть узел</button>{/if}
+                  {#if connected}<button type="button" class="btn sm" on:click={showNode}>{@html icon("open")} {$t("Открыть узел")}</button>{/if}
                 </div>
               {/if}
             </article>
@@ -1431,98 +1443,98 @@
               <article class="card">
                 {#each downloadLog as entry}
                   <div class="card-row">
-                    <div class="card-title"><b>{entry.message}</b><small>{formatTime(entry.at)}</small></div>
+                    <div class="card-title"><b>{$tm(entry.message)}</b><small>{formatTime(entry.at)}</small></div>
                     <span class="tag" class:acc={entry.status === "ready"} class:bad={entry.status === "failed"}>
-                      {entry.status === "ready" ? "готово" : entry.status === "failed" ? "ошибка" : entry.status === "cancelled" ? "отменено" : entry.status}
+                      {entry.status === "ready" ? $t("готово") : entry.status === "failed" ? $t("ошибка") : entry.status === "cancelled" ? $t("отменено") : entry.status}
                     </span>
                   </div>
                 {/each}
               </article>
             {:else}
-              <p class="note">Журнал этого запуска пуст.</p>
+              <p class="note">{$t("Журнал этого запуска пуст.")}</p>
             {/if}
           </div>
         {:else if view === "node"}
           <div class="head">
-            <h1>Узел</h1>
+            <h1>{$t("Узел")}</h1>
             <span class="spacer"></span>
-            {#if mobile}<button type="button" class="btn" on:click={() => go("modules")}>{@html icon("modules")} Модули</button>{/if}
-            {#if connected}<button type="button" class="btn pri" on:click={showNode}>{@html icon("open")} Открыть узел</button>{/if}
+            {#if mobile}<button type="button" class="btn" on:click={() => go("modules")}>{@html icon("modules")} {$t("Модули")}</button>{/if}
+            {#if connected}<button type="button" class="btn pri" on:click={showNode}>{@html icon("open")} {$t("Открыть узел")}</button>{/if}
           </div>
           {#if connected}
             <div class="section cards">
               <article class="card">
                 <div class="card-head">
                   <div class="card-title"><b>{host(connection.node_url)}</b><small class="mono">{connection.node_url}</small></div>
-                  <span class="tag acc">{labels[connection.status]}</span>
+                  <span class="tag acc">{$t(labels[connection.status])}</span>
                 </div>
                 <div class="card-body">
-                  {#if connection.message}<div class="small">{connection.message}</div>{/if}
+                  {#if connection.message}<div class="small">{$tm(connection.message)}</div>{/if}
                   {#if mobile}
-                    <div class="small muted">Узел открывается в отдельном WebView без доступа к командам приложения.</div>
+                    <div class="small muted">{$t("Узел открывается в отдельном WebView без доступа к командам приложения.")}</div>
                   {/if}
                   <dl class="kv">
-                    <dt>Токен</dt><dd>в локальном зашифрованном хранилище</dd>
-                    <dt>Тема</dt><dd>{themeId || "по умолчанию"} · меняется в шапке узла и в браузере</dd>
+                    <dt>{$t("Токен")}</dt><dd>{$t("в локальном зашифрованном хранилище")}</dd>
+                    <dt>{$t("Тема")}</dt><dd>{themeId || $t("по умолчанию")} · {$t("меняется в шапке узла и в браузере")}</dd>
                   </dl>
                   <div class="row-actions">
-                    {#if !mobile}<button type="button" class="btn sm" on:click={lock}>{@html icon("lock")} Заблокировать</button>{/if}
-                    <button type="button" class="btn sm" on:click={disconnect}>Отключить узел</button>
-                    <button type="button" class="btn sm ghost bad" on:click={resetVault}>Сбросить хранилище</button>
+                    {#if !mobile}<button type="button" class="btn sm" on:click={lock}>{@html icon("lock")} {$t("Заблокировать")}</button>{/if}
+                    <button type="button" class="btn sm" on:click={disconnect}>{$t("Отключить узел")}</button>
+                    <button type="button" class="btn sm ghost bad" on:click={resetVault}>{$t("Сбросить хранилище")}</button>
                   </div>
                 </div>
               </article>
               <article class="card">
                 <div class="card-head">
-                  <div class="card-title"><b>Диагностика</b><small>Проверка соединения с узлом, токен не передаётся</small></div>
-                  <button type="button" class="btn sm" on:click={runDiagnostics}>Запустить</button>
+                  <div class="card-title"><b>{$t("Диагностика")}</b><small>{$t("Проверка соединения с узлом, токен не передаётся")}</small></div>
+                  <button type="button" class="btn sm" on:click={runDiagnostics}>{$t("Запустить")}</button>
                 </div>
-                {#if diagnosticsOpen}<div class="card-body"><pre class="log" aria-live="polite">{diagnostics.join("\n")}</pre></div>{/if}
+                {#if diagnosticsOpen}<div class="card-body"><pre class="log" aria-live="polite">{diagnostics.map((line) => $tm(line)).join("\n")}</pre></div>{/if}
               </article>
             </div>
           {:else}
             <div class="connect">
               {#if vaultExists && connection.status !== "credentials_invalid"}
                 <form class="form-card" on:submit|preventDefault={unlock} autocomplete="off">
-                  <h2>Разблокировать хранилище</h2>
-                  <div class="small muted">Сохранённый узел: <span class="mono">{connection.node_url}</span></div>
+                  <h2>{$t("Разблокировать хранилище")}</h2>
+                  <div class="small muted">{$t("Сохранённый узел:")} <span class="mono">{connection.node_url}</span></div>
                   <label class="field">
-                    Пароль локального хранилища
+                    {$t("Пароль локального хранилища")}
                     <input bind:value={vaultPassword} type="password" required disabled={submitting} autocomplete="off" />
                   </label>
-                  {#if connection.message}<div class="note-line" data-status={connection.status}>{connection.message}</div>{/if}
-                  <button class="btn pri" type="submit" disabled={submitting}>{submitting ? "Разблокировка…" : "Разблокировать"}</button>
+                  {#if connection.message}<div class="note-line" data-status={connection.status}>{$tm(connection.message)}</div>{/if}
+                  <button class="btn pri" type="submit" disabled={submitting}>{submitting ? $t("Разблокировка…") : $t("Разблокировать")}</button>
                   <div class="two">
-                    <button type="button" class="btn ghost" on:click={() => go("packages")}>Только офлайн</button>
-                    <button type="button" class="btn ghost bad" on:click={resetVault} disabled={submitting}>Забыл пароль</button>
+                    <button type="button" class="btn ghost" on:click={() => go("packages")}>{$t("Только офлайн")}</button>
+                    <button type="button" class="btn ghost bad" on:click={resetVault} disabled={submitting}>{$t("Забыл пароль")}</button>
                   </div>
                 </form>
               {:else}
                 <form class="form-card" on:submit|preventDefault={connect} autocomplete="off">
-                  <h2>Подключение к узлу</h2>
+                  <h2>{$t("Подключение к узлу")}</h2>
                   <label class="field">
-                    Адрес узла
+                    {$t("Адрес узла")}
                     <input bind:value={nodeUrl} type="url" inputmode="url" placeholder="https://sanctum.example.net" required disabled={submitting} spellcheck="false" />
                   </label>
                   <label class="field">
-                    Мастер-токен
-                    <input bind:value={masterToken} type="password" placeholder="Вставьте токен доступа" required disabled={submitting} autocomplete="off" />
+                    {$t("Мастер-токен")}
+                    <input bind:value={masterToken} type="password" placeholder={$t("Вставьте токен доступа")} required disabled={submitting} autocomplete="off" />
                   </label>
                   <div class="two">
                     <label class="field">
-                      Пароль хранилища
+                      {$t("Пароль хранилища")}
                       <input
                         bind:value={vaultPassword}
                         type="password"
                         minlength="10"
-                        placeholder="Минимум 10 символов"
+                        placeholder={$t("Минимум 10 символов")}
                         required={!rememberWithoutPassword}
                         disabled={submitting || rememberWithoutPassword}
                         autocomplete="new-password"
                       />
                     </label>
                     <label class="field">
-                      Повторите
+                      {$t("Повторите")}
                       <input
                         bind:value={vaultPasswordConfirmation}
                         type="password"
@@ -1536,43 +1548,43 @@
                   {#if mobile}
                     <label class="check">
                       <input bind:checked={rememberWithoutPassword} type="checkbox" disabled={submitting} />
-                      <span>Входить без пароля хранилища<small>Ключ хранится в защищённом Android Keystore этого устройства.</small></span>
+                      <span>{$t("Входить без пароля хранилища")}<small>{$t("Ключ хранится в защищённом Android Keystore этого устройства.")}</small></span>
                     </label>
                   {/if}
                   <label class="check">
                     <input bind:checked={allowInsecureHttp} type="checkbox" disabled={submitting} />
-                    <span>Разрешить HTTP<small>Только в доверенной локальной сети: токен идёт без защиты TLS.</small></span>
+                    <span>{$t("Разрешить HTTP")}<small>{$t("Только в доверенной локальной сети: токен идёт без защиты TLS.")}</small></span>
                   </label>
-                  {#if connection.message}<div class="note-line" data-status={connection.status}>{connection.message}</div>{/if}
-                  <button class="btn pri" type="submit" disabled={submitting}>{submitting ? connectionProgress || "Проверка…" : "Подключиться"}</button>
-                  <button class="btn ghost" type="button" on:click={runDiagnostics} disabled={submitting || !nodeUrl}>Диагностика соединения</button>
-                  {#if diagnosticsOpen}<pre class="log" aria-live="polite">{diagnostics.join("\n")}</pre>{/if}
+                  {#if connection.message}<div class="note-line" data-status={connection.status}>{$tm(connection.message)}</div>{/if}
+                  <button class="btn pri" type="submit" disabled={submitting}>{submitting ? (connectionProgress && $tm(connectionProgress)) || $t("Проверка…") : $t("Подключиться")}</button>
+                  <button class="btn ghost" type="button" on:click={runDiagnostics} disabled={submitting || !nodeUrl}>{$t("Диагностика соединения")}</button>
+                  {#if diagnosticsOpen}<pre class="log" aria-live="polite">{diagnostics.map((line) => $tm(line)).join("\n")}</pre>{/if}
                 </form>
               {/if}
               <div class="cards">
                 <article class="card">
                   <div class="card-head">
-                    <div class="card-title"><b>Без подключения доступно</b><small>офлайн-пакеты, импорт и модули</small></div>
+                    <div class="card-title"><b>{$t("Без подключения доступно")}</b><small>{$t("офлайн-пакеты, импорт и модули")}</small></div>
                   </div>
                   {#each [...packages].sort((a, b) => b.added_at - a.added_at).slice(0, 4) as item (item.container_id)}
                     <div class="card-row">
                       <div class="card-title"><b>{packageTitle(item)}</b><small>{packageModule(item)} · {formatSize(item.file_size)}</small></div>
-                      <button type="button" class="btn sm" on:click={() => openPackage(item)}>Открыть</button>
+                      <button type="button" class="btn sm" on:click={() => openPackage(item)}>{$t("Открыть")}</button>
                     </div>
                   {/each}
                   <div class="card-row actions">
-                    <button type="button" class="btn sm" on:click={() => go("packages")}>Все пакеты ({packages.length})</button>
+                    <button type="button" class="btn sm" on:click={() => go("packages")}>{$t("Все пакеты ({n})", { n: packages.length })}</button>
                     {#each activeModules as module (module.id)}
                       {#if module.launch}
                         {@const launch = module.launch}
-                        <button type="button" class="btn sm" on:click={() => runModule(module, launch.run)}>{launch.label}</button>
+                        <button type="button" class="btn sm" on:click={() => runModule(module, launch.run)}>{$t(launch.label)}</button>
                       {/if}
                     {/each}
                   </div>
                 </article>
                 <article class="card">
                   <div class="card-body small muted">
-                    Мастер-токен знает только ядро приложения: он лежит в локальном хранилище, зашифрованном Argon2id и XChaCha20-Poly1305. Пароль и ключ на диск не пишутся.
+                    {$t("Мастер-токен знает только ядро приложения: он лежит в локальном хранилище, зашифрованном Argon2id и XChaCha20-Poly1305. Пароль и ключ на диск не пишутся.")}
                   </div>
                 </article>
               </div>
@@ -1582,9 +1594,9 @@
 
         {#if view === "modules"}
           <div class="head">
-            <h1>Модули</h1>
+            <h1>{$t("Модули")}</h1>
             <span class="spacer"></span>
-            <button type="button" class="btn pri" disabled={moduleBusy !== ""} on:click={chooseModule}>{@html icon("plus")} Установить из файла</button>
+            <button type="button" class="btn pri" disabled={moduleBusy !== ""} on:click={chooseModule}>{@html icon("plus")} {$t("Установить из файла")}</button>
           </div>
           <div class="section cards">
             {#each clientModules as module (module.id)}
@@ -1593,15 +1605,15 @@
                 <div class="card-head">
                   <button type="button" class="card-open" aria-expanded={openedModule === module.id} on:click={() => toggleDetails(module.id)}>
                     {@html icon(module.id)}
-                    <span class="card-title"><b>{module.title}</b><small>{module.description}</small></span>
+                    <span class="card-title"><b>{$t(module.title)}</b><small>{$t(module.description)}</small></span>
                     {@html icon("chevron")}
                   </button>
-                  <label class="check" title={on ? "Выключить модуль" : "Включить модуль"}>
+                  <label class="check" title={on ? $t("Выключить модуль") : $t("Включить модуль")}>
                     <input
                       class="switch"
                       type="checkbox"
                       role="switch"
-                      aria-label="Модуль «{module.title}» включён"
+                      aria-label={$t("Модуль «{title}» включён", { title: $t(module.title) })}
                       checked={on}
                       disabled={moduleBusy !== ""}
                       on:change={(event) => toggleModule(module.id, event.currentTarget)}
@@ -1610,7 +1622,7 @@
                 </div>
                 {#if openedModule === module.id}
                   <div class="card-body">
-                    <div class="small muted">Это часть самого клиента, отдельных разрешений у неё нет: её можно только выключить целиком.</div>
+                    <div class="small muted">{$t("Это часть самого клиента, отдельных разрешений у неё нет: её можно только выключить целиком.")}</div>
                   </div>
                 {/if}
               </article>
@@ -1624,9 +1636,9 @@
                     {@html icon("modules")}
                     <span class="card-title">
                       <b>{info.title}</b>
-                      <small>{info.broken ? "Файл модуля повреждён: установите его заново" : info.description}</small>
+                      <small>{info.broken ? $t("Файл модуля повреждён: установите его заново") : info.description}</small>
                       {#if info.permissions.length}
-                        <small>Разрешено {info.permissions.filter((asked) => asked.granted).length} из {info.permissions.length}</small>
+                        <small>{$t("Разрешено {n} из {all}", { n: info.permissions.filter((asked) => asked.granted).length, all: info.permissions.length })}</small>
                       {/if}
                     </span>
                     {@html icon("chevron")}
@@ -1634,14 +1646,14 @@
                   {#if !info.broken}
                     {#if on}
                       <!-- A phone has no side menu to open it from. -->
-                      <button type="button" class="btn sm narrow-only" disabled={moduleBusy !== ""} on:click={() => openInstalled(module)}>Открыть</button>
+                      <button type="button" class="btn sm narrow-only" disabled={moduleBusy !== ""} on:click={() => openInstalled(module)}>{$t("Открыть")}</button>
                     {/if}
-                    <label class="check" title={on ? "Выключить модуль" : "Включить модуль"}>
+                    <label class="check" title={on ? $t("Выключить модуль") : $t("Включить модуль")}>
                       <input
                         class="switch"
                         type="checkbox"
                         role="switch"
-                        aria-label="Модуль «{info.title}» включён"
+                        aria-label={$t("Модуль «{title}» включён", { title: info.title })}
                         checked={on}
                         disabled={moduleBusy !== ""}
                         on:change={(event) => toggleModule(module.id, event.currentTarget)}
@@ -1653,7 +1665,7 @@
                   <div class="card-body">
                     {#each askedByGroup(info.permissions, permissions) as group (group.id)}
                       <section class="permissions">
-                        <h3>{group.title}</h3>
+                        <h3>{$t(group.title)}</h3>
                         {#each group.items as { about, asked } (about.id)}
                           <label class="check">
                             <input
@@ -1665,51 +1677,51 @@
                               on:change={(event) => switchPermission(module.id, about.id, event.currentTarget)}
                             />
                             <span>
-                              {about.title}
-                              {#if about.danger}<span class="tag warn">опасное</span>{/if}
-                              {#if !about.supported}<span class="tag">пока не поддерживается</span>{/if}
-                              <small>{about.detail}{about.group === "node" ? ` Разделы: ${info.node.join(", ")}` : ""}</small>
-                              <small>Зачем модулю: {asked.reason}</small>
-                              {#if asked.last_used}<small>Последний раз: {formatSavedAt(asked.last_used)}</small>{:else if asked.granted}<small>Ещё не пользовался</small>{/if}
-                              {#if about.id === "sync" && asked.granted && info.sync_error}<small role="status"><span class="tag warn">не получилось</span> {info.sync_error}</small>{/if}
+                              {$t(about.title)}
+                              {#if about.danger}<span class="tag warn">{$t("опасное")}</span>{/if}
+                              {#if !about.supported}<span class="tag">{$t("пока не поддерживается")}</span>{/if}
+                              <small>{$t(about.detail)}{about.group === "node" ? ` ${$t("Разделы: {list}", { list: info.node.join(", ") })}` : ""}</small>
+                              <small>{$t("Зачем модулю: {reason}", { reason: asked.reason })}</small>
+                              {#if asked.last_used}<small>{$t("Последний раз: {when}", { when: formatSavedAt(asked.last_used) })}</small>{:else if asked.granted}<small>{$t("Ещё не пользовался")}</small>{/if}
+                              {#if about.id === "sync" && asked.granted && info.sync_error}<small role="status"><span class="tag warn">{$t("не получилось")}</span> {$tm(info.sync_error)}</small>{/if}
                             </span>
                           </label>
                         {/each}
                       </section>
                     {:else}
-                      <div class="small muted">Модуль не просит никаких разрешений.</div>
+                      <div class="small muted">{$t("Модуль не просит никаких разрешений.")}</div>
                     {/each}
                   </div>
                 {/if}
                 {#if info.broken || openedModule === module.id}
                   <div class="card-row actions">
-                    <div class="card-title"><small>{info.version ? `версия ${info.version}` : "версия неизвестна"}</small></div>
-                    <button type="button" class="btn sm ghost" disabled={moduleBusy !== ""} on:click={() => removeModule(module, false)}>Удалить</button>
-                    <button type="button" class="btn sm ghost bad" disabled={moduleBusy !== ""} on:click={() => removeModule(module, true)}>Удалить с данными</button>
+                    <div class="card-title"><small>{info.version ? $t("версия {version}", { version: info.version }) : $t("версия неизвестна")}</small></div>
+                    <button type="button" class="btn sm ghost" disabled={moduleBusy !== ""} on:click={() => removeModule(module, false)}>{$t("Удалить")}</button>
+                    <button type="button" class="btn sm ghost bad" disabled={moduleBusy !== ""} on:click={() => removeModule(module, true)}>{$t("Удалить с данными")}</button>
                   </div>
                 {/if}
               </article>
             {/each}
             <details class="card standard">
-              <summary>Какие бывают разрешения</summary>
+              <summary>{$t("Какие бывают разрешения")}</summary>
               <div class="card-body">
-                <div class="small muted">Модуль получает только то, что заявил и что вы включили. Мастер-токен, пароли пакетов, данные других модулей и запуск программ не получает никто.</div>
+                <div class="small muted">{$t("Модуль получает только то, что заявил и что вы включили. Мастер-токен, пароли пакетов, данные других модулей и запуск программ не получает никто.")}</div>
                 {#each Object.entries(permissionGroups) as [id, title] (id)}
                   <section class="permissions">
-                    <h3>{title}</h3>
+                    <h3>{$t(title)}</h3>
                     {#each permissions.filter((about) => about.group === id) as about (about.id)}
                       <div class="small">
-                        {about.title}
-                        {#if about.danger}<span class="tag warn">опасное</span>{/if}
-                        {#if !about.supported}<span class="tag">пока не поддерживается</span>{/if}
-                        <small class="muted">{about.detail}</small>
+                        {$t(about.title)}
+                        {#if about.danger}<span class="tag warn">{$t("опасное")}</span>{/if}
+                        {#if !about.supported}<span class="tag">{$t("пока не поддерживается")}</span>{/if}
+                        <small class="muted">{$t(about.detail)}</small>
                       </div>
                     {/each}
                   </section>
                 {/each}
               </div>
             </details>
-            <div class="small muted">Нажмите на модуль, чтобы увидеть его разрешения. Переключатель справа выключает модуль целиком: он пропадает из меню, данные остаются. Выключенное разрешение перестаёт действовать сразу, а после обновления модуля все разрешения снова выключены.</div>
+            <div class="small muted">{$t("Нажмите на модуль, чтобы увидеть его разрешения. Переключатель справа выключает модуль целиком: он пропадает из меню, данные остаются. Выключенное разрешение перестаёт действовать сразу, а после обновления модуля все разрешения снова выключены.")}</div>
           </div>
         {/if}
 
@@ -1723,68 +1735,68 @@
 
       {#if selected && view === "packages"}
         {@const item = selected}
-        <aside class="inspector" aria-label="Свойства пакета">
+        <aside class="inspector" aria-label={$t("Свойства пакета")}>
           <div class="insp-head">
             <h2>{packageTitle(item)}</h2>
-            <button type="button" class="close" aria-label="Закрыть свойства" on:click={() => (selectedId = "")}>{@html icon("close")}</button>
+            <button type="button" class="close" aria-label={$t("Закрыть свойства")} on:click={() => (selectedId = "")}>{@html icon("close")}</button>
           </div>
           <div class="insp-block">
             <button type="button" class="btn pri" on:click={() => openPackage(item)}>
-              {@html icon(item.is_sealed ? "lock" : "open")} {item.is_sealed ? "Открыть с паролем" : "Открыть"}
+              {@html icon(item.is_sealed ? "lock" : "open")} {item.is_sealed ? $t("Открыть с паролем") : $t("Открыть")}
             </button>
             {#if item.is_sealed && item.is_unlocked}
-              <button type="button" class="btn" on:click={() => forgetPackageKey(item)}>{@html icon("lock")} Забыть ключ пакета</button>
+              <button type="button" class="btn" on:click={() => forgetPackageKey(item)}>{@html icon("lock")} {$t("Забыть ключ пакета")}</button>
             {/if}
           </div>
           <form class="insp-block" on:submit|preventDefault={() => saveEditing(item)}>
-            <h3>Название и группа</h3>
+            <h3>{$t("Название и группа")}</h3>
             <label class="field">
-              Название
+              {$t("Название")}
               <input bind:value={editName} maxlength="64" placeholder={item.package_title?.trim() || item.container_id.slice(0, 8)} />
             </label>
             <label class="field">
-              Группа
-              <input bind:value={editGroup} maxlength="64" list="package-groups" placeholder="Без группы" />
+              {$t("Группа")}
+              <input bind:value={editGroup} maxlength="64" list="package-groups" placeholder={$t("Без группы")} />
             </label>
-            <button type="submit" class="btn sm" disabled={editBusy}>{editBusy ? "Сохранение…" : "Сохранить"}</button>
+            <button type="submit" class="btn sm" disabled={editBusy}>{editBusy ? $t("Сохранение…") : $t("Сохранить")}</button>
           </form>
           <div class="insp-block">
-            <h3>Файл</h3>
+            <h3>{$t("Файл")}</h3>
             <button type="button" class="btn sm left" disabled={transferBusy !== ""} on:click={() => exportPackage(item, false)}>
-              {@html icon("downloads")} {transferBusy === `copy:${item.container_id}` ? "Экспорт…" : mobile ? "Экспорт в Загрузки" : "Экспорт .nsp"}
+              {@html icon("downloads")} {transferBusy === `copy:${item.container_id}` ? $t("Экспорт…") : mobile ? $t("Экспорт в Загрузки") : $t("Экспорт .nsp")}
             </button>
             {#if !item.is_sealed}
               <button type="button" class="btn sm left" disabled={transferBusy !== ""} on:click={() => exportPackage(item, true)}>
-                {@html icon("lock")} {transferBusy === `seal:${item.container_id}` ? "Экспорт…" : "Экспорт с паролем"}
+                {@html icon("lock")} {transferBusy === `seal:${item.container_id}` ? $t("Экспорт…") : $t("Экспорт с паролем")}
               </button>
             {/if}
             {#each activeModules as module (module.id)}
               {#if module.packageAction}
                 {@const action = module.packageAction}
                 <button type="button" class="btn sm left" on:click={() => runModule(module, () => showToast(action.run(packageTitle(item))))}>
-                  {@html icon(module.id)} {action.label}
+                  {@html icon(module.id)} {$t(action.label)}
                 </button>
               {/if}
             {/each}
             {#if canShortcut(item)}
-              <button type="button" class="btn sm left" on:click={() => addModuleShortcut(item)}>Ярлык на рабочий стол</button>
+              <button type="button" class="btn sm left" on:click={() => addModuleShortcut(item)}>{$t("Ярлык на рабочий стол")}</button>
             {/if}
-            <button type="button" class="btn sm left bad" on:click={() => removePackage(item)}>Удалить с устройства</button>
+            <button type="button" class="btn sm left bad" on:click={() => removePackage(item)}>{$t("Удалить с устройства")}</button>
           </div>
           <div class="insp-block">
-            <h3>Сведения</h3>
+            <h3>{$t("Сведения")}</h3>
             <dl class="kv">
-              <dt>Модуль</dt><dd>{packageModule(item)}</dd>
-              {#if item.node_origin}<dt>Узел</dt><dd>{host(item.node_origin)}</dd>{/if}
-              {#if item.package_title}<dt>Исходное имя</dt><dd>{item.package_title}</dd>{/if}
-              <dt>Защита</dt><dd>{item.is_sealed ? (item.is_unlocked ? "пароль, ключ сейчас в памяти" : "пароль") : "без пароля"}</dd>
-              <dt>Размер</dt><dd>{formatSize(item.file_size)}</dd>
-              <dt>Сохранён</dt><dd>{formatSavedAt(item.added_at)}</dd>
-              {#if item.package_id}<dt>Пакет</dt><dd>{item.package_id}{item.package_revision != null ? ` · rev ${item.package_revision}` : ""}</dd>{/if}
-              {#if item.root_url}<dt>Корень</dt><dd>{item.root_url}</dd>{/if}
-              <dt>Контейнер</dt>
-              <dd>{item.container_id} <button type="button" class="link" on:click={() => copyId(item.container_id)}>копировать</button></dd>
-              <dt>Файл</dt><dd>{item.file_path}</dd>
+              <dt>{$t("Модуль")}</dt><dd>{packageModule(item)}</dd>
+              {#if item.node_origin}<dt>{$t("Узел")}</dt><dd>{host(item.node_origin)}</dd>{/if}
+              {#if item.package_title}<dt>{$t("Исходное имя")}</dt><dd>{item.package_title}</dd>{/if}
+              <dt>{$t("Защита")}</dt><dd>{item.is_sealed ? (item.is_unlocked ? $t("пароль, ключ сейчас в памяти") : $t("пароль")) : $t("без пароля")}</dd>
+              <dt>{$t("Размер")}</dt><dd>{formatSize(item.file_size)}</dd>
+              <dt>{$t("Сохранён")}</dt><dd>{formatSavedAt(item.added_at)}</dd>
+              {#if item.package_id}<dt>{$t("Пакет")}</dt><dd>{item.package_id}{item.package_revision != null ? ` · rev ${item.package_revision}` : ""}</dd>{/if}
+              {#if item.root_url}<dt>{$t("Корень")}</dt><dd>{item.root_url}</dd>{/if}
+              <dt>{$t("Контейнер")}</dt>
+              <dd>{item.container_id} <button type="button" class="link" on:click={() => copyId(item.container_id)}>{$t("копировать")}</button></dd>
+              <dt>{$t("Файл")}</dt><dd>{item.file_path}</dd>
             </dl>
           </div>
         </aside>
@@ -1793,20 +1805,20 @@
   {/if}
 
   <footer class="status">
-    <span><i class="dot" class:on={connected} class:warn={connection.status === "vault_locked"}></i>{labels[connection.status]}{connection.node_url ? ` · ${host(connection.node_url)}` : ""}</span>
-    <span>пакетов {packages.length} · {formatSize(totalSize)}</span>
+    <span><i class="dot" class:on={connected} class:warn={connection.status === "vault_locked"}></i>{$t(labels[connection.status])}{connection.node_url ? ` · ${host(connection.node_url)}` : ""}</span>
+    <span>{$t("пакетов {n}", { n: packages.length })} · {formatSize(totalSize)}</span>
     {#each activeModules as module (module.id)}
       {@const line = $moduleStatus[module.id].line}
       {#if line}<span>{line}</span>{/if}
     {/each}
-    <span class="right">тема узла {themeId || "по умолчанию"}</span>
+    <span class="right">{$t("тема узла {name}", { name: themeId || $t("по умолчанию") })}</span>
   </footer>
 
-  <nav class="tabs" aria-label="Разделы" style:--tabs={tabOrder.length}>
+  <nav class="tabs" aria-label={$t("Разделы")} style:--tabs={tabOrder.length}>
     {#each tabOrder as key}
       <button type="button" class:on={view === key} on:click={() => go(key)}>
         {@html icon(key)}
-        {clientModules.find((module) => module.id === key)?.shortTitle ?? views[key]}
+        {$t(clientModules.find((module) => module.id === key)?.shortTitle ?? views[key] ?? "")}
         {#if key === "downloads" && downloading}<span class="badge">{Math.round(downloading.progress * 100)}</span>
         {:else if $moduleStatus[key]?.tabBadge}<span class="badge">{$moduleStatus[key].tabBadge}</span>
         {:else if key === "node" && !connected}<span class="badge">!</span>{/if}
@@ -1825,8 +1837,8 @@
 
 {#if paletteOpen}
   <div class="scrim top-aligned" role="presentation" on:click={(event) => event.target === event.currentTarget && (paletteOpen = false)}>
-    <div class="dialog palette" role="dialog" aria-modal="true" aria-label="Команды">
-      <input bind:this={paletteInput} bind:value={paletteQuery} on:input={() => (paletteIndex = 0)} placeholder="Пакет, раздел, группа или команда" aria-label="Поиск команд" />
+    <div class="dialog palette" role="dialog" aria-modal="true" aria-label={$t("Команды")}>
+      <input bind:this={paletteInput} bind:value={paletteQuery} on:input={() => (paletteIndex = 0)} placeholder={$t("Пакет, раздел, группа или команда")} aria-label={$t("Поиск команд")} />
       <ul>
         {#each paletteMatches as command, index}
           <li>
@@ -1835,7 +1847,7 @@
             </button>
           </li>
         {:else}
-          <li class="empty">Ничего не нашлось</li>
+          <li class="empty">{$t("Ничего не нашлось")}</li>
         {/each}
       </ul>
     </div>
@@ -1862,8 +1874,8 @@
         </div>
       {/if}
       <footer>
-        <button type="button" class="btn ghost" disabled={dialogBusy} on:click={closeDialog}>Отмена</button>
-        <button type="submit" class="btn" class:pri={!dialog.danger} class:bad={dialog.danger} disabled={dialogBusy}>{dialogBusy ? "Секунду…" : dialog.ok}</button>
+        <button type="button" class="btn ghost" disabled={dialogBusy} on:click={closeDialog}>{$t("Отмена")}</button>
+        <button type="submit" class="btn" class:pri={!dialog.danger} class:bad={dialog.danger} disabled={dialogBusy}>{dialogBusy ? $t("Секунду…") : dialog.ok}</button>
       </footer>
     </form>
     </div>
@@ -1877,24 +1889,24 @@
       <header>
         <div>
           <h2 id="shortcut-title">{shortcutTarget.moduleTitle || shortcutTarget.moduleId}</h2>
-          <p>Ярлык · {host(shortcutTarget.nodeOrigin)}</p>
+          <p>{$t("Ярлык")} · {host(shortcutTarget.nodeOrigin)}</p>
         </div>
-        <button type="button" class="close" aria-label="Закрыть" on:click={closeShortcut}>{@html icon("close")}</button>
+        <button type="button" class="close" aria-label={$t("Закрыть")} on:click={closeShortcut}>{@html icon("close")}</button>
       </header>
       {#if shortcutMode === "unlock"}
         <form class="dialog-body" on:submit|preventDefault={unlockShortcutTarget} autocomplete="off">
-          <p class="small">Для онлайн-входа в исходный узел разблокируйте сохранённый мастер-токен.</p>
+          <p class="small">{$t("Для онлайн-входа в исходный узел разблокируйте сохранённый мастер-токен.")}</p>
           <label class="field">
-            Пароль локального хранилища
+            {$t("Пароль локального хранилища")}
             <input bind:value={shortcutPassword} type="password" required disabled={shortcutBusy} autocomplete="off" />
           </label>
           {#if shortcutError}<div class="alert" role="alert">{shortcutError}</div>{/if}
-          <button class="btn pri" type="submit" disabled={shortcutBusy}>{shortcutBusy ? "Проверка узла…" : "Открыть онлайн"}</button>
-          <button class="btn ghost" type="button" on:click={() => (shortcutMode = "offline")}>Выбрать офлайн-версию</button>
+          <button class="btn pri" type="submit" disabled={shortcutBusy}>{shortcutBusy ? $t("Проверка узла…") : $t("Открыть онлайн")}</button>
+          <button class="btn ghost" type="button" on:click={() => (shortcutMode = "offline")}>{$t("Выбрать офлайн-версию")}</button>
         </form>
       {:else}
         <div class="dialog-body">
-          <p class="small">Онлайн-сессии для исходного узла нет. Выберите сохранённую версию этого модуля.</p>
+          <p class="small">{$t("Онлайн-сессии для исходного узла нет. Выберите сохранённую версию этого модуля.")}</p>
           {#if shortcutError}<div class="alert" role="alert">{shortcutError}</div>{/if}
           {#each shortcutPackages as candidate (candidate.container_id)}
             <button type="button" class="option" disabled={shortcutBusy} on:click={() => openShortcutOffline(candidate)}>
@@ -1902,10 +1914,10 @@
               <span class="right"><b>{formatSize(candidate.file_size)}</b><small>{formatSavedAt(candidate.added_at)}</small></span>
             </button>
           {:else}
-            <div class="note-line">На устройстве нет готовых офлайн-версий этого модуля.</div>
+            <div class="note-line">{$t("На устройстве нет готовых офлайн-версий этого модуля.")}</div>
           {/each}
           {#if shortcutMatchesConnection(shortcutTarget) && connection.status === "vault_locked"}
-            <button class="btn ghost" type="button" on:click={() => (shortcutMode = "unlock")}>Попробовать онлайн</button>
+            <button class="btn ghost" type="button" on:click={() => (shortcutMode = "unlock")}>{$t("Попробовать онлайн")}</button>
           {/if}
         </div>
       {/if}

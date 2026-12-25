@@ -158,9 +158,9 @@ pub async fn open_access(
             element.addEventListener("click", callback);
             return element;
           };
-          chrome.append(button("←", "Назад", () => action("back")));
+          chrome.append(button("←", "__TIP_BACK__", () => action("back")));
           chrome.append(button("NC", "Client Home", () => action("home")));
-          if (__LOCKABLE__) chrome.append(button("LOCK", "Забыть ключи sealed-пакетов", () => action("lock-sealed")));
+          if (__LOCKABLE__) chrome.append(button("LOCK", "__TIP_FORGET__", () => action("lock-sealed")));
           const label = document.createElement("div");
           label.className = "nsd-label";
           label.textContent = __LABEL__;
@@ -172,9 +172,9 @@ pub async fn open_access(
           chrome.append(drag);
           const controls = document.createElement("div");
           controls.className = "nsd-controls";
-          controls.append(button("−", "Свернуть", () => action("minimize")));
-          controls.append(button("□", "Развернуть", () => action("maximize")));
-          controls.append(button("×", "Скрыть в tray", () => action("hide"), "nsd-close"));
+          controls.append(button("−", "__TIP_MINIMIZE__", () => action("minimize")));
+          controls.append(button("□", "__TIP_MAXIMIZE__", () => action("maximize")));
+          controls.append(button("×", "__TIP_HIDE__", () => action("hide"), "nsd-close"));
           chrome.append(controls);
           document.body.prepend(chrome);
         }, { once: true });
@@ -182,6 +182,11 @@ pub async fn open_access(
     "#
     .replace("__LOCKABLE__", if restricted { "false" } else { "true" })
     .replace("__THEME__", &theme_json)
+    .replace("__TIP_BACK__", crate::i18n::tr("Назад", "Back"))
+    .replace("__TIP_MINIMIZE__", crate::i18n::tr("Свернуть", "Minimize"))
+    .replace("__TIP_MAXIMIZE__", crate::i18n::tr("Развернуть", "Maximize"))
+    .replace("__TIP_HIDE__", crate::i18n::tr("Скрыть в tray", "Hide to tray"))
+    .replace("__TIP_FORGET__", crate::i18n::tr("Забыть ключи sealed-пакетов", "Forget the keys of sealed packages"))
     // Last: the label is the only text that came from a package.
     .replace("__LABEL__", &label_json);
     let builder = WebviewBuilder::new(

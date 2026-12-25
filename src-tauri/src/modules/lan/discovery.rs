@@ -81,7 +81,7 @@ pub fn clean_name(name: &str) -> String {
         .collect();
     let cleaned = cleaned.trim();
     if cleaned.is_empty() {
-        "Устройство".into()
+        crate::i18n::tr("Устройство", "Device").into()
     } else {
         cleaned.into()
     }

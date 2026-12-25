@@ -5,6 +5,7 @@ mod config;
 mod credentials;
 mod downloads;
 mod error;
+mod i18n;
 mod library;
 #[cfg(target_os = "android")]
 mod mobile_node;
@@ -358,6 +359,8 @@ pub fn run() {
         modules::installed::permissions::module_permissions,
         bootstrap,
         get_theme,
+        i18n::get_language,
+        i18n::set_language,
         report_theme,
         diagnose_node,
         shortcut_online_available,
@@ -403,6 +406,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
+            i18n::setup(&data_dir);
             modules::prepare(&data_dir);
             let state = AppState::new(&data_dir).map_err(|error| error.to_string())?;
             app.manage(state);

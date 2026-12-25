@@ -24,6 +24,11 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
     let allowed_origin = node_url.origin().ascii_serialization();
     let script_origin = serde_json::to_string(&allowed_origin)
         .map_err(|error| AppError::Internal(error.to_string()))?;
+    let tip_back = crate::i18n::tr("Назад", "Back");
+    let tip_minimize = crate::i18n::tr("Свернуть", "Minimize");
+    let tip_maximize = crate::i18n::tr("Развернуть", "Maximize");
+    let tip_hide = crate::i18n::tr("Скрыть в tray", "Hide to tray");
+    let tip_language = crate::i18n::tr("Сменить язык", "Change the node's language");
     let initialization_script = format!(
         r#"
         (() => {{
@@ -116,7 +121,7 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
                 parent.appendChild(button);
                 return button;
               }};
-              addButton(chrome, "←", "Назад", () => action("back"));
+              addButton(chrome, "←", "{tip_back}", () => action("back"));
               addButton(chrome, "NC", "Client Home", () => action("home"));
               const brand = document.createElement("div");
               brand.className = "nsd-brand";
@@ -144,7 +149,7 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
               controls.className = "nsd-controls";
               if (languageSelect) {{
                 const language = languageSelect.selectedOptions[0]?.textContent.trim().toUpperCase() || "EN";
-                addButton(controls, language, "Сменить язык", () => {{
+                addButton(controls, language, "{tip_language}", () => {{
                   languageSelect.value = language === "RU" ? "en" : "ru";
                   languageSelect.form?.requestSubmit();
                 }});
@@ -163,9 +168,9 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
                 }});
                 controls.appendChild(picker);
               }}
-              addButton(controls, "−", "Свернуть", () => action("minimize"));
-              addButton(controls, "□", "Развернуть", () => action("maximize"));
-              addButton(controls, "×", "Скрыть в tray", () => action("hide"), "nsd-close");
+              addButton(controls, "−", "{tip_minimize}", () => action("minimize"));
+              addButton(controls, "□", "{tip_maximize}", () => action("maximize"));
+              addButton(controls, "×", "{tip_hide}", () => action("hide"), "nsd-close");
               chrome.appendChild(controls);
               document.body.prepend(chrome);
             }}

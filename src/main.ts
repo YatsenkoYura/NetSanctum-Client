@@ -3,15 +3,18 @@ import { listen } from "@tauri-apps/api/event";
 import { mount } from "svelte";
 import App from "./App.svelte";
 import PassphraseWindow from "./PassphraseWindow.svelte";
+import { loadLanguage } from "./lib/i18n";
 import "./styles.css";
 
 // The passphrase dialog is a separate native window that loads this same
 // bundle; the query string picks which root to mount.
 const view = new URLSearchParams(window.location.search).get("view");
 
-mount(view === "passphrase" ? PassphraseWindow : App, {
-  target: document.getElementById("app")!,
-});
+void loadLanguage(view !== "passphrase").then(() =>
+  mount(view === "passphrase" ? PassphraseWindow : App, {
+    target: document.getElementById("app")!,
+  }),
+);
 
 // The window around the node wears the theme the last connected node reported.
 // Only the colour variables the stylesheet reads are ever set; with no report,

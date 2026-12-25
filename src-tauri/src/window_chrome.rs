@@ -5,6 +5,7 @@ use tauri::{
 };
 
 use crate::error::{AppError, AppResult};
+use crate::i18n::tr;
 use crate::modules::installed::{Shown, web};
 use crate::state::{ActiveView, AppState};
 
@@ -159,8 +160,8 @@ fn lock_sealed_best_effort(app: &AppHandle) {
 }
 
 pub fn install_tray(app: &App) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "tray-show", "Открыть", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "tray-quit", "Выйти", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "tray-show", tray_show(), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "tray-quit", tray_quit(), true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &quit])?;
     let icon = app
         .default_window_icon()
@@ -187,7 +188,29 @@ pub fn install_tray(app: &App) -> tauri::Result<()> {
             }
         })
         .build(app)?;
+    app.manage(TrayItems { show, quit });
     Ok(())
+}
+
+struct TrayItems {
+    show: MenuItem<tauri::Wry>,
+    quit: MenuItem<tauri::Wry>,
+}
+
+fn tray_show() -> &'static str {
+    tr("Открыть", "Open")
+}
+
+fn tray_quit() -> &'static str {
+    tr("Выйти", "Quit")
+}
+
+/// The language was changed while the tray is there.
+pub fn translate_tray(app: &AppHandle) {
+    if let Some(items) = app.try_state::<TrayItems>() {
+        let _ = items.show.set_text(tray_show());
+        let _ = items.quit.set_text(tray_quit());
+    }
 }
 
 fn restore_window(app: &AppHandle) {

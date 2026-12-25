@@ -7,6 +7,7 @@
     passphrasePromptSubmit,
     type PassphrasePromptSpec,
   } from "./lib/api";
+  import { t, tm } from "./lib/i18n";
 
   // `standalone`: the dedicated native window (own title bar to drag). Otherwise the
   // same card is shown as an overlay, which is how mobile gets it.
@@ -89,8 +90,8 @@
 <div class="pp-shell" class:pp-window={standalone} class:pp-overlay={!standalone}>
   <div class="pp-card" role="dialog" aria-modal="true" aria-labelledby="pp-title" aria-describedby="pp-sub">
     <header class="pp-head" data-tauri-drag-region={standalone ? "" : undefined}>
-      <span class="pp-eyebrow" data-tauri-drag-region={standalone ? "" : undefined}>ПАРОЛЬНАЯ ФРАЗА</span>
-      <button type="button" class="pp-x" aria-label="Отмена" on:click={cancel}>×</button>
+      <span class="pp-eyebrow" data-tauri-drag-region={standalone ? "" : undefined}>{$t("ПАРОЛЬНАЯ ФРАЗА")}</span>
+      <button type="button" class="pp-x" aria-label={$t("Отмена")} on:click={cancel}>×</button>
     </header>
 
     {#if spec}
@@ -102,15 +103,15 @@
             <circle cx="12" cy="15.2" r="1.1" fill="currentColor" stroke="none" />
           </svg>
         </div>
-        <h1 id="pp-title">{spec.title}</h1>
-        <p id="pp-sub" class="pp-sub">{spec.subtitle}</p>
+        <h1 id="pp-title">{$tm(spec.title)}</h1>
+        <p id="pp-sub" class="pp-sub">{$tm(spec.subtitle)}</p>
 
         {#if spec.error}
-          <div class="pp-error" role="alert">{spec.error}</div>
+          <div class="pp-error" role="alert">{$tm(spec.error)}</div>
         {/if}
 
         <label class="pp-field">
-          <span>{spec.confirm ? "Новая парольная фраза" : "Парольная фраза"}</span>
+          <span>{spec.confirm ? $t("Новая парольная фраза") : $t("Парольная фраза")}</span>
           <div class="pp-input">
             {#if reveal}
               <input
@@ -137,16 +138,16 @@
               type="button"
               class="pp-eye"
               aria-pressed={reveal}
-              aria-label={reveal ? "Скрыть" : "Показать"}
+              aria-label={reveal ? $t("Скрыть") : $t("Показать")}
               on:click={() => (reveal = !reveal)}
-              tabindex="-1">{reveal ? "СКРЫТЬ" : "ПОКАЗАТЬ"}</button
+              tabindex="-1">{reveal ? $t("СКРЫТЬ") : $t("ПОКАЗАТЬ")}</button
             >
           </div>
         </label>
 
         {#if spec.confirm}
           <label class="pp-field">
-            <span>Повторите</span>
+            <span>{$t("Повторите")}</span>
             <div class="pp-input">
               <input
                 bind:value={again}
@@ -160,17 +161,17 @@
           </label>
           <p class="pp-hint" data-bad={tooShort || mismatch}>
             {#if tooShort}
-              Не короче {spec.min_len} символов.
+              {$t("Не короче {n} символов.", { n: spec.min_len ?? 0 })}
             {:else if mismatch}
-              Фразы не совпадают.
+              {$t("Фразы не совпадают.")}
             {:else if spec.min_len}
-              Не короче {spec.min_len} символов. Восстановить её нельзя.
+              {$t("Не короче {n} символов. Восстановить её нельзя.", { n: spec.min_len })}
             {/if}
           </p>
         {/if}
 
         {#if capsLock}
-          <p class="pp-hint" data-bad="true">Включён Caps Lock.</p>
+          <p class="pp-hint" data-bad="true">{$t("Включён Caps Lock.")}</p>
         {/if}
         {#if problem}
           <div class="pp-error" role="alert">{problem}</div>
@@ -178,15 +179,15 @@
       </div>
 
       <footer class="pp-actions">
-        <button type="button" class="pp-btn" on:click={cancel} disabled={busy}>ОТМЕНА</button>
+        <button type="button" class="pp-btn" on:click={cancel} disabled={busy}>{$t("ОТМЕНА")}</button>
         <button type="button" class="pp-btn pp-primary" on:click={submit} disabled={!ready}>
-          {busy ? "…" : spec.submit_label.toUpperCase()}
+          {busy ? "…" : $tm(spec.submit_label).toUpperCase()}
         </button>
       </footer>
     {:else}
-      <div class="pp-body"><p class="pp-sub">Запрос уже закрыт.</p></div>
+      <div class="pp-body"><p class="pp-sub">{$t("Запрос уже закрыт.")}</p></div>
       <footer class="pp-actions">
-        <button type="button" class="pp-btn" on:click={cancel}>ЗАКРЫТЬ</button>
+        <button type="button" class="pp-btn" on:click={cancel}>{$t("ЗАКРЫТЬ")}</button>
       </footer>
     {/if}
   </div>

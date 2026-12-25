@@ -4,8 +4,13 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+## [4.0.0-beta.1] - 2026-12-26
+
 ### Added
 
+- English. The client starts in the system's language and is switched between English
+  and Russian by the button in the header. This covers the interface, messages, the
+  tray, the bars above a page and, on Android, the menus and notifications.
 - A Modules section where optional parts of the client are switched on and off.
   LAN exchange is the first module; while it is off it does not run, answer or
   appear in the menu. Modules are described in `docs/client-modules.md`.

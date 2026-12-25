@@ -103,6 +103,18 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+// The client's language, set by the core at every start. What goes to the core
+// with `reject` stays Russian: the interface translates it (`src/lib/en.json`).
+@Volatile
+private var english = false
+
+private fun tr(russian: String, inEnglish: String): String = if (english) inEnglish else russian
+
+@InvokeArg
+class LanguageArgs {
+  lateinit var language: String
+}
+
 @InvokeArg
 class OpenNodeArgs {
   lateinit var nodeUrl: String
@@ -520,7 +532,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         }
       } catch (error: Exception) {
         activity.runOnUiThread {
-          Toast.makeText(activity, "Не удалось открыть файл: ${error.message}", Toast.LENGTH_LONG).show()
+          Toast.makeText(activity, tr("Не удалось открыть файл: ${error.message}", "Could not open the file: ${error.message}"), Toast.LENGTH_LONG).show()
         }
       }
     }
@@ -564,7 +576,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       }
     } catch (_: ActivityNotFoundException) {
       callback.onReceiveValue(null)
-      Toast.makeText(activity, "На устройстве нет приложения для выбора файлов", Toast.LENGTH_LONG).show()
+      Toast.makeText(activity, tr("На устройстве нет приложения для выбора файлов", "This device has no app for choosing files"), Toast.LENGTH_LONG).show()
     }
     return true
   }
@@ -639,14 +651,22 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   @Command
+  fun setLanguage(invoke: Invoke) {
+    english = invoke.parseArgs(LanguageArgs::class.java).language == "en"
+    // The channels are named in the system's settings: the same id, a new name.
+    createNotificationChannels()
+    invoke.resolve()
+  }
+
+  @Command
   fun notifyDownload(invoke: Invoke) {
     val args = invoke.parseArgs(DownloadNotificationArgs::class.java)
     val finished = args.status != "downloading"
     val title = when (args.status) {
-      "ready" -> "Package сохранён"
-      "failed" -> "Ошибка сохранения"
-      "cancelled" -> "Сохранение отменено"
-      else -> "Сохранение package"
+      "ready" -> tr("Package сохранён", "Package saved")
+      "failed" -> tr("Ошибка сохранения", "Saving failed")
+      "cancelled" -> tr("Сохранение отменено", "Saving cancelled")
+      else -> tr("Сохранение package", "Saving the package")
     }
     val notification = NotificationCompat.Builder(activity, DOWNLOAD_CHANNEL)
       .setSmallIcon(activity.applicationInfo.icon)
@@ -981,7 +1001,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
               d.dismiss()
               result.confirm()
             }
-            .setNegativeButton("Отмена") { d, _ ->
+            .setNegativeButton(tr("Отмена", "Cancel")) { d, _ ->
               d.dismiss()
               result.cancel()
             }
@@ -1010,7 +1030,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
               d.dismiss()
               result.confirm(input.text.toString())
             }
-            .setNegativeButton("Отмена") { d, _ ->
+            .setNegativeButton(tr("Отмена", "Cancel")) { d, _ ->
               d.dismiss()
               result.cancel()
             }
@@ -1077,7 +1097,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         ) {
           super.onReceivedError(view, request, error)
           if (request.isForMainFrame) {
-            val message = TextUtils.htmlEncode("Не удалось открыть узел: ${error.description}")
+            val message = TextUtils.htmlEncode(tr("Не удалось открыть узел: ${error.description}", "Could not open the node: ${error.description}"))
             view.loadDataWithBaseURL(
               null,
               "<html><body style='margin:0;padding:32px;background:#0a0d0b;color:#e9eee8;font-family:monospace'><h2>Netsanctum Client</h2><p>$message</p></body></html>",
@@ -1765,14 +1785,14 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     val currentScale = preferences.getInt("text_zoom", 100)
     val keepScreenOn = preferences.getBoolean("keep_screen_on", false)
     val backgroundMedia = preferences.getBoolean("background_media", true)
-    val choices = scales.map { "ТЕКСТ $it%" } +
+    val choices = scales.map { tr("ТЕКСТ $it%", "TEXT $it%") } +
       listOf(
-        "ЭКРАН: ${if (keepScreenOn) "НЕ ГАСИТЬ" else "ОБЫЧНО"}",
-        "ФОНОВОЕ МЕДИА: ${if (backgroundMedia) "ВКЛ" else "ВЫКЛ"}",
-        "ДОБАВИТЬ ЯРЛЫК",
-        "ОЧИСТИТЬ WEB-КЭШ",
+        if (keepScreenOn) tr("ЭКРАН: НЕ ГАСИТЬ", "SCREEN: STAYS ON") else tr("ЭКРАН: ОБЫЧНО", "SCREEN: NORMAL"),
+        if (backgroundMedia) tr("ФОНОВОЕ МЕДИА: ВКЛ", "BACKGROUND MEDIA: ON") else tr("ФОНОВОЕ МЕДИА: ВЫКЛ", "BACKGROUND MEDIA: OFF"),
+        tr("ДОБАВИТЬ ЯРЛЫК", "ADD A SHORTCUT"),
+        tr("ОЧИСТИТЬ WEB-КЭШ", "CLEAR THE WEB CACHE"),
       ) +
-      listOfNotNull(themeChoices.find { it.selected }?.let { "ТЕМА: ${it.label}" })
+      listOfNotNull(themeChoices.find { it.selected }?.let { tr("ТЕМА: ${it.label}", "THEME: ${it.label}") })
     showChoicePopup(anchor, choices, scales.indexOf(currentScale)) { index ->
       when {
         index < scales.size -> {
@@ -1859,13 +1879,13 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
             !validRelativeUrl(modulePath) ||
             (moduleId.isNotEmpty() && !validId(moduleId))
           ) {
-            Toast.makeText(activity, "Не удалось определить активный модуль", Toast.LENGTH_SHORT).show()
+            Toast.makeText(activity, tr("Не удалось определить активный модуль", "Could not tell which module is open"), Toast.LENGTH_SHORT).show()
             return@runOnUiThread
           }
 
           showShortcutFields(nodeUri, moduleId, moduleTitle, modulePath)
         } catch (_: Exception) {
-          Toast.makeText(activity, "Не удалось определить активный модуль", Toast.LENGTH_SHORT).show()
+          Toast.makeText(activity, tr("Не удалось определить активный модуль", "Could not tell which module is open"), Toast.LENGTH_SHORT).show()
         }
       }
     }
@@ -1882,13 +1902,13 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       setPadding(dp(20), dp(8), dp(20), 0)
     }
     val nameInput = EditText(activity).apply {
-      hint = "Название ярлыка"
+      hint = tr("Название ярлыка", "Shortcut name")
       setText("$moduleTitle · ${nodeUri.host}")
       setSelectAllOnFocus(true)
       maxLines = 1
     }
     val iconInput = EditText(activity).apply {
-      hint = "Значок (1–2 символа)"
+      hint = tr("Значок (1–2 символа)", "Icon (1–2 characters)")
       setText(defaultIconText(moduleTitle))
       setSelectAllOnFocus(true)
       maxLines = 1
@@ -1896,11 +1916,11 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     fields.addView(nameInput)
     fields.addView(iconInput)
     val dialog = AlertDialog.Builder(activity)
-      .setTitle("Умный ярлык")
-      .setMessage("Ярлык откроет «$moduleTitle» онлайн или предложит доступную офлайн-версию.")
+      .setTitle(tr("Умный ярлык", "Smart shortcut"))
+      .setMessage(tr("Ярлык откроет «$moduleTitle» онлайн или предложит доступную офлайн-версию.", "The shortcut opens “$moduleTitle” online or offers a saved offline version."))
       .setView(fields)
-      .setNegativeButton("Отмена", null)
-      .setPositiveButton("Добавить", null)
+      .setNegativeButton(tr("Отмена", "Cancel"), null)
+      .setPositiveButton(tr("Добавить", "Add"), null)
       .create()
     dialog.setOnShowListener {
       dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
@@ -1913,7 +1933,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
           iconInput.text.toString(),
         )
         if (error == null) {
-          Toast.makeText(activity, "Запрос на добавление ярлыка отправлен", Toast.LENGTH_SHORT).show()
+          Toast.makeText(activity, tr("Запрос на добавление ярлыка отправлен", "Asked the launcher to add the shortcut"), Toast.LENGTH_SHORT).show()
           dialog.dismiss()
         } else {
           Toast.makeText(activity, error, Toast.LENGTH_LONG).show()
@@ -2000,10 +2020,10 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       iconText.isEmpty() ||
       !iconText.all { it.isLetterOrDigit() }
     ) {
-      return "Некорректные параметры ярлыка"
+      return tr("Некорректные параметры ярлыка", "Invalid shortcut")
     }
     if (!ShortcutManagerCompat.isRequestPinShortcutSupported(activity)) {
-      return "Launcher не поддерживает ярлыки"
+      return tr("Launcher не поддерживает ярлыки", "The launcher does not support shortcuts")
     }
     val normalizedOrigin = nodeOrigin.trimEnd('/')
     val shortcutIntent = Intent(activity, MainActivity::class.java).apply {
@@ -2027,7 +2047,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     return if (ShortcutManagerCompat.requestPinShortcut(activity, shortcut, null)) {
       null
     } else {
-      "Не удалось добавить ярлык"
+      tr("Не удалось добавить ярлык", "Could not add the shortcut")
     }
   }
 
@@ -2375,9 +2395,9 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       .setShowWhen(false)
       .setOngoing(mediaPlaying)
       .setContentIntent(contentIntent())
-      .addAction(notificationAction(android.R.drawable.ic_media_previous, "Предыдущий", ACTION_MEDIA_PREVIOUS, 1))
-      .addAction(notificationAction(toggleIcon, if (mediaPlaying) "Пауза" else "Играть", toggleAction, 2))
-      .addAction(notificationAction(android.R.drawable.ic_media_next, "Следующий", ACTION_MEDIA_NEXT, 3))
+      .addAction(notificationAction(android.R.drawable.ic_media_previous, tr("Предыдущий", "Previous"), ACTION_MEDIA_PREVIOUS, 1))
+      .addAction(notificationAction(toggleIcon, if (mediaPlaying) tr("Пауза", "Pause") else tr("Играть", "Play"), toggleAction, 2))
+      .addAction(notificationAction(android.R.drawable.ic_media_next, tr("Следующий", "Next"), ACTION_MEDIA_NEXT, 3))
       .setStyle(
         Notification.MediaStyle()
           .setMediaSession(mediaSession?.sessionToken)
@@ -2615,7 +2635,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       manifest.authority != null ||
       manifest.fragment != null
     ) {
-      Toast.makeText(activity, "Некорректный manifest", Toast.LENGTH_SHORT).show()
+      Toast.makeText(activity, tr("Некорректный manifest", "Invalid manifest"), Toast.LENGTH_SHORT).show()
       return
     }
     requestNotificationPermission()
@@ -2626,7 +2646,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         null,
       )
     }
-    Toast.makeText(activity, "Загрузка package начата", Toast.LENGTH_SHORT).show()
+    Toast.makeText(activity, tr("Загрузка package начата", "Package download started"), Toast.LENGTH_SHORT).show()
   }
 
   private fun answerAudioRequest(granted: Boolean) {
@@ -2657,15 +2677,15 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
     val downloadChannel = NotificationChannel(
       DOWNLOAD_CHANNEL,
-      "Загрузки Netsanctum Client",
+      tr("Загрузки Netsanctum Client", "Netsanctum Client downloads"),
       NotificationManager.IMPORTANCE_LOW,
     )
     val mediaChannel = NotificationChannel(
       MEDIA_CHANNEL,
-      "Медиа Netsanctum Client",
+      tr("Медиа Netsanctum Client", "Netsanctum Client media"),
       NotificationManager.IMPORTANCE_LOW,
     ).apply {
-      description = "Управление аудио и видео из модулей Netsanctum"
+      description = tr("Управление аудио и видео из модулей Netsanctum", "Controls for audio and video from Netsanctum modules")
       setShowBadge(false)
     }
     activity.getSystemService(NotificationManager::class.java)

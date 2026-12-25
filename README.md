@@ -8,9 +8,8 @@ other content stay available without a connection.
 ![Saved packages with the details of one open](docs/screenshots/packages.webp)
 
 > [!NOTE]
-> The client needs a running NetSanctum server (a "node"); it does not contain one. Its interface is
-> in Russian for now, so the button names below are given as they appear. All screenshots use
-> invented data.
+> The client needs a running NetSanctum server (a "node"); it does not contain one. All
+> screenshots use invented data.
 
 [What it can do](#what-it-can-do) · [Download](#download) · [First start](#first-start) · [Security](#security) · [Documentation](#documentation)
 
@@ -24,10 +23,12 @@ other content stay available without a connection.
 - **Send files between devices** on the same network, without the server or the internet.
 - **Get anywhere from the keyboard** with <kbd>Ctrl</kbd>+<kbd>K</kbd>.
 - **Stay out of the way** in the system tray (desktop).
+- **English or Russian**, switched by the button at the top. *New in the 4.0 beta; 3.5.0 is only in
+  Russian.*
 
 ### Exchange on the local network
 
-Turn on «Обмен по сети» on both devices, compare the six digits, and send packages, files or whole
+Turn on **Network exchange** on both devices, compare the six digits, and send packages, files or whole
 folders. The transfer is encrypted.
 
 ![Pairing two devices by comparing a code](docs/screenshots/lan-code.webp)
@@ -44,7 +45,7 @@ The same sections, as tabs at the bottom.
 
 ### Modules
 
-*Not in 3.5.0; coming in the next release.*
+*New in the 4.0 beta.*
 
 Extra features can be installed from a file without updating the client. A new module has no
 permissions: you see what it asks for and why, and switch each one on yourself.
@@ -53,7 +54,9 @@ permissions: you see what it asks for and why, and switch each one on yourself.
 
 ## Download
 
-Get the newest version from [**Releases**](https://github.com/YatsenkoYura/NetSanctum-Client/releases/latest):
+Get the newest stable version from [**Releases**](https://github.com/YatsenkoYura/NetSanctum-Client/releases/latest).
+The 4.0 beta is in the [full list](https://github.com/YatsenkoYura/NetSanctum-Client/releases), marked as
+a pre-release.
 
 | System | File |
 | --- | --- |
@@ -92,18 +95,18 @@ pacman checks package hashes from its database, but the packages are not signed.
 
 ![Connection form](docs/screenshots/connect.webp)
 
-1. Open «Узел» and enter the address of your server and its master token.
+1. Open **Node** and enter the address of your server and its master token.
 2. Choose a password of at least 10 characters for the local vault that will hold the token. On
    Android you can let the system keystore protect it instead.
-3. Press «Подключиться», then «Открыть узел».
-4. To keep something offline, press «Сохранить на устройство» in a module that supports it. It will
-   appear in «Пакеты».
+3. Press **Connect**, then **Open node**.
+4. To keep something offline, press **Save to device** in a module that supports it. It will
+   appear in **Packages**.
 
 The desktop app asks for the vault password after every restart. It is not stored anywhere: if you
 forget it, reset the vault and connect again with the token. Saved packages and data on the server
 are not affected.
 
-Use HTTPS. «Разрешить HTTP» sends the token unprotected and is only for a local network you trust.
+Use HTTPS. **Allow HTTP** sends the token unprotected and is only for a local network you trust.
 
 ## Security
 

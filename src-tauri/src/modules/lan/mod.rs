@@ -121,7 +121,7 @@ fn device_name() -> String {
     let fallback = if cfg!(target_os = "android") {
         "Android"
     } else {
-        "Компьютер"
+        crate::i18n::tr("Компьютер", "Computer")
     };
     match name.as_deref().map(str::trim) {
         Some(name) if !name.is_empty() && name != "localhost" => discovery::clean_name(name),
