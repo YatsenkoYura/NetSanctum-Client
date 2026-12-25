@@ -47,6 +47,8 @@ export interface ModuleState {
     permissions: AskedPermission[];
     /** Where on the node it goes with the permissions for it. */
     node: string[];
+    /** Why the last exchange of its records with the node failed. */
+    sync_error: string | null;
     broken: boolean;
   } | null;
 }

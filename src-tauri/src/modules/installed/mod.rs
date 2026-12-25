@@ -15,6 +15,7 @@ pub mod package;
 pub mod packages;
 pub mod permissions;
 pub mod records;
+pub mod sync;
 pub mod web;
 
 use std::collections::BTreeMap;
@@ -84,6 +85,15 @@ pub fn prepare(data_dir: &Path) {
     }
 }
 
+fn ids(data_dir: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(root(data_dir)).into_iter().flatten();
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|id| exists(data_dir, id))
+        .collect()
+}
+
 /// A permission a module asks for.
 #[derive(Debug, Serialize)]
 pub struct Asked {
@@ -102,19 +112,17 @@ pub struct Installed {
     pub permissions: Vec<Asked>,
     /// Where on the node it goes with permissions for it.
     pub node: Vec<String>,
+    /// Why the last exchange of its records with the node failed.
+    pub sync_error: Option<String>,
     /// The file no longer reads; it can still be removed or replaced.
     pub broken: bool,
 }
 
 /// Every installed module by id, in the order of their titles.
 pub fn list(data_dir: &Path, grants: &Grants) -> Vec<(String, Installed)> {
-    let Ok(entries) = std::fs::read_dir(root(data_dir)) else {
-        return Vec::new();
-    };
-    let mut found: Vec<_> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let id = entry.file_name().to_str()?.to_owned();
+    let mut found: Vec<_> = ids(data_dir)
+        .into_iter()
+        .filter_map(|id| {
             let path = program(data_dir, &id).ok()?;
             let read = package::read_manifest(&path)
                 .and_then(|manifest| Ok((manifest, package::fingerprint(&path)?)));
@@ -134,6 +142,7 @@ pub fn list(data_dir: &Path, grants: &Grants) -> Vec<(String, Installed)> {
                     description: manifest.description,
                     version: manifest.version,
                     node: manifest.node,
+                    sync_error: None,
                     broken: false,
                 },
                 _ => Installed {
@@ -142,6 +151,7 @@ pub fn list(data_dir: &Path, grants: &Grants) -> Vec<(String, Installed)> {
                     version: String::new(),
                     permissions: Vec::new(),
                     node: Vec::new(),
+                    sync_error: None,
                     broken: true,
                 },
             };
@@ -253,6 +263,7 @@ pub fn load(data_dir: &Path, grants: &Arc<Grants>, id: &str) -> AppResult<(PathB
         records: Mutex::new(None),
         folders: Arc::new(folders::Folders::load(&directory(data_dir, id)?, data_dir)),
         node: node::NodeAccess::new(Box::new(|| Err(AppError::SessionMissing)))?,
+        syncing: Arc::default(),
         request: None,
         app: None,
         choosing: tokio::sync::Mutex::new(()),
@@ -321,6 +332,7 @@ pub async fn answer_module_offer(
     state: State<'_, AppState>,
     installer: State<'_, Installer>,
     grants: State<'_, Arc<Grants>>,
+    syncing: State<'_, Arc<sync::Syncing>>,
     id: String,
     accept: bool,
 ) -> AppResult<()> {
@@ -333,8 +345,12 @@ pub async fn answer_module_offer(
         .ok_or_else(|| AppError::InvalidModule("выберите файл ещё раз".into()))?;
     close(&app, &state, &id).await;
     let data_dir = state.data_dir().to_owned();
-    let grants = grants.inner().clone();
-    blocking(move || install(&data_dir, &grants, pending)).await
+    let (grants, syncing) = (grants.inner().clone(), syncing.inner().clone());
+    blocking(move || {
+        let _files = syncing.files.lock().expect("module files lock");
+        install(&data_dir, &grants, pending)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -343,13 +359,19 @@ pub async fn uninstall_module(
     state: State<'_, AppState>,
     settings: State<'_, ModuleSettings>,
     grants: State<'_, Arc<Grants>>,
+    syncing: State<'_, Arc<sync::Syncing>>,
     id: String,
     with_data: bool,
 ) -> AppResult<()> {
     close(&app, &state, &id).await;
     let data_dir = state.data_dir().to_owned();
     let (removed, grants) = (id.clone(), grants.inner().clone());
-    blocking(move || uninstall(&data_dir, &grants, &removed, with_data)).await?;
+    let syncing = syncing.inner().clone();
+    blocking(move || {
+        let _files = syncing.files.lock().expect("module files lock");
+        uninstall(&data_dir, &grants, &removed, with_data)
+    })
+    .await?;
     // Android keeps what sites stored outside the module's directory.
     #[cfg(target_os = "android")]
     if with_data {
@@ -381,6 +403,9 @@ pub async fn set_module_permission(
     // already listens would go on: it starts again with the new answer.
     if permission == Permission::Microphone {
         close(&app, &state, &id).await;
+    }
+    if allowed {
+        app.state::<Arc<sync::Syncing>>().wake();
     }
     switched
 }
@@ -547,6 +572,9 @@ async fn start(
     if api.allows(Permission::Microphone) {
         api.grants.used(&api.manifest.id, &[Permission::Microphone]);
     }
+    api.syncing = app.state::<Arc<sync::Syncing>>().inner().clone();
+    // What other devices added may be on its way by the time the page looks.
+    api.syncing.wake();
     api.request = request;
     api.app = Some(app.clone());
     let microphone = api.allows(Permission::Microphone);

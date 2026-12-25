@@ -116,6 +116,9 @@ standard! {
     Storage "storage" Own plain works
         "Хранить свои данные"
         "Записи модуля на этом устройстве, до 256 МиБ. Данные других модулей ему не видны.";
+    Sync "sync" Own plain works
+        "Синхронизировать свои данные"
+        "Записи модуля хранятся и на вашем узле, без шифрования, и появляются на других ваших устройствах. Делает это сам клиент: доступа к узлу модуль не получает.";
 }
 
 impl Permission {
@@ -135,6 +138,7 @@ pub fn needed(method: &Method, parts: &[&str]) -> Option<&'static [Permission]> 
     Some(match parts {
         ["v1", "module"] => &[],
         ["v1", "records", ..] => &[P::Storage],
+        ["v1", "sync"] | ["v1", "sync", "lost"] => &[P::Storage, P::Sync],
         ["v1", "web"] => &[P::Web],
         // Choosing a folder, or forgetting it, changes no file.
         ["v1", "folders"] => &[P::FilesRead],
@@ -198,9 +202,10 @@ mod tests {
 
     #[test]
     fn what_is_not_supported_opens_nothing() {
-        let paths: [&[&str]; 9] = [
+        let paths: [&[&str]; 10] = [
             &["v1", "module"],
             &["v1", "records", "c"],
+            &["v1", "sync"],
             &["v1", "web"],
             &["v1", "folders"],
             &["v1", "folders", "id", "file"],

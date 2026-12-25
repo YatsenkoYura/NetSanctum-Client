@@ -9,6 +9,10 @@ use crate::error::{AppError, AppResult};
 use crate::node::NodeClient;
 use crate::state::DownloadSession;
 
+/// Where the client keeps the records of every module. No module goes there by
+/// itself, whatever its manifest names: it would read those of the others.
+const SYNC: &str = "/api/client-sync/";
+
 type Session = Box<dyn Fn() -> AppResult<DownloadSession> + Send + Sync>;
 
 pub struct NodeAccess {
@@ -38,7 +42,8 @@ fn resolve(node: &Url, allowed: &[String], path: &str) -> Option<Url> {
     let sent = url.path().to_ascii_lowercase();
     let hidden = ["%2f", "%5c", "%2e", "%25", "%00"];
     let plain = !hidden.iter().any(|code| sent.contains(code)) && !sent.contains("//");
-    let named = allowed.iter().any(|prefix| url.path().starts_with(prefix));
+    let named = !url.path().starts_with(SYNC)
+        && allowed.iter().any(|prefix| url.path().starts_with(prefix));
     (url.origin() == node.origin() && url.fragment().is_none() && plain && named).then_some(url)
 }
 
@@ -54,6 +59,29 @@ impl NodeAccess {
     pub fn origin(&self) -> Option<String> {
         let session = (self.session)().ok()?;
         Some(session.node_url.origin().ascii_serialization())
+    }
+
+    pub fn session(&self) -> AppResult<DownloadSession> {
+        (self.session)()
+    }
+
+    /// The client's own request, for `sync`.
+    pub async fn exchange(
+        &self,
+        session: &DownloadSession,
+        id: &str,
+        batch: &impl serde::Serialize,
+    ) -> AppResult<Response> {
+        let url = session
+            .node_url
+            .join(&format!("{SYNC}{id}"))
+            .map_err(|error| AppError::Internal(error.to_string()))?;
+        let body =
+            serde_json::to_vec(batch).map_err(|error| AppError::Internal(error.to_string()))?;
+        let body = Some(("application/json", body.into()));
+        self.client
+            .send_for_module(Method::POST, url, &session.credential, body)
+            .await
     }
 
     pub async fn send(
@@ -106,6 +134,18 @@ mod tests {
         ] {
             assert!(resolve(&node, &allowed, path).is_none(), "{path}");
         }
+    }
+
+    #[test]
+    fn no_module_reaches_the_records_of_all() {
+        let node = Url::parse("https://node.example/").unwrap();
+        for prefix in ["/api/", "/api/client-sync/", "/api/client-sync/notes/"] {
+            let allowed = [prefix.to_owned()];
+            for path in ["/api/client-sync/notes/x", "/api/x/../client-sync/notes/x"] {
+                assert!(resolve(&node, &allowed, path).is_none(), "{prefix} {path}");
+            }
+        }
+        assert!(resolve(&node, &["/api/".to_owned()], "/api/drive/x").is_some());
     }
 
     #[test]

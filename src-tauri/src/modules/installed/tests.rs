@@ -667,6 +667,7 @@ async fn each_permission_alone_gives_its_own_part_and_nothing_else() {
     let names: Vec<_> = names.iter().map(|name| name.as_str().unwrap()).collect();
     let mut module = manifest("proba", &names);
     module["node"] = json!(["/api/drive/"]);
+    module["sync"] = json!(["c"]);
     client.install(module);
     let access = client.open(&gateway, "proba").await;
     let requests = [
@@ -842,4 +843,133 @@ async fn adding_does_not_replace_a_package_without_the_right_to_delete() {
     assert_eq!(send(&second).await.0, 500);
     client.permit("proba", Permission::PackagesDelete);
     assert_eq!(send(&second).await.0, 200);
+}
+
+#[test]
+fn a_module_names_what_it_syncs_and_needs_storage_for_it() {
+    let client = Client::new();
+    let mut module = manifest("proba", &["storage", "sync"]);
+    assert!(client.offer(module.clone()).is_err());
+    module["sync"] = json!(["a/b"]);
+    assert!(client.offer(module.clone()).is_err());
+    module["sync"] = json!(["c"]);
+    assert!(client.offer(module).is_ok());
+    for permissions in [&["storage"][..], &["sync"]] {
+        let mut module = manifest("proba", permissions);
+        module["sync"] = json!(["c"]);
+        assert!(client.offer(module).is_err(), "{permissions:?}");
+    }
+}
+
+fn access(node: &url::Url) -> node::NodeAccess {
+    let node = node.clone();
+    node::NodeAccess::new(Box::new(move || {
+        Ok(crate::state::DownloadSession {
+            node_url: node.clone(),
+            credential: crate::node::SessionCredential::Bearer("secret-token".to_owned().into()),
+            data_dir: PathBuf::new(),
+            generation: 1,
+        })
+    }))
+    .unwrap()
+}
+
+/// A device with a module that syncs `c`.
+fn device() -> Client {
+    let client = Client::new();
+    let mut module = manifest("proba", &["storage", "sync"]);
+    module["sync"] = json!(["c"]);
+    client.install(module);
+    client.permit("proba", Permission::Storage);
+    client.permit("proba", Permission::Sync);
+    client
+}
+
+fn records(client: &Client) -> records::RecordStore {
+    let path = client.data.path().join("modules/proba/data.sqlite");
+    records::RecordStore::open(&path).unwrap()
+}
+
+#[tokio::test]
+async fn nothing_is_sent_without_both_permissions() {
+    let node = access(&node().await);
+    for taken in [Permission::Storage, Permission::Sync] {
+        let client = device();
+        switch(client.data.path(), &client.grants, "proba", taken, false).unwrap();
+        let outcome = sync::once(client.data.path(), &client.grants, &node, "proba").await;
+        assert!(matches!(outcome, Err(AppError::ModuleDisabled)));
+        assert!(
+            !client
+                .data
+                .path()
+                .join("modules/proba/data.sqlite")
+                .exists()
+        );
+    }
+}
+
+/// Against the real module of the node: `NETSANCTUM_SYNC_NODE` is its address,
+/// with an empty database.
+#[tokio::test]
+async fn two_devices_agree_through_a_real_node() {
+    let Ok(address) = std::env::var("NETSANCTUM_SYNC_NODE") else {
+        return;
+    };
+    let node = access(&address.parse().unwrap());
+    let (one, two) = (device(), device());
+    let sync = async |client: &Client| {
+        sync::once(client.data.path(), &client.grants, &node, "proba")
+            .await
+            .unwrap();
+    };
+    let get = |client: &Client, id: &str| {
+        records(client)
+            .get("c", id)
+            .unwrap()
+            .map(|record| record.data)
+    };
+
+    for n in 0..1203 {
+        records(&one)
+            .put("c", &format!("r{n}"), json!({"текст": n}))
+            .unwrap();
+    }
+    records(&one).put("private", "x", json!("stays")).unwrap();
+    sync(&one).await;
+    sync(&two).await;
+    assert_eq!(get(&two, "r1202"), Some(json!({"текст": 1202})));
+    assert!(
+        records(&two)
+            .list("private", "")
+            .unwrap()
+            .records
+            .is_empty()
+    );
+
+    // Both edit one record, each deletes one the other has edited or left alone.
+    records(&one).put("c", "r1", json!("first")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    records(&two).put("c", "r1", json!("second")).unwrap();
+    records(&one).delete("c", "r2").unwrap();
+    records(&two).put("c", "r2", json!("edited")).unwrap();
+    records(&two).delete("c", "r3").unwrap();
+    for client in [&one, &two, &one, &two] {
+        sync(client).await;
+    }
+    for client in [&one, &two] {
+        assert_eq!(get(client, "r1"), Some(json!("second")));
+        assert_eq!(get(client, "r2"), Some(json!("edited")));
+        assert_eq!(get(client, "r3"), None);
+        assert!(
+            records(client)
+                .outgoing(&["c".to_owned()])
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let lost = records(&two).lost().unwrap();
+    assert_eq!(
+        lost.iter().map(|one| &one.data).collect::<Vec<_>>(),
+        [&json!("first")]
+    );
 }

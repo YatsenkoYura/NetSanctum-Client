@@ -73,7 +73,8 @@ A directory with the pages and a `module.json`:
 `permissions` are names from [the standard](#permissions), each with a reason of up
 to 200 characters: the person reads it next to the switch. With `node.read` or
 `node.write` the manifest also lists where on the node the module goes, and the
-person sees that list: `"node": ["/api/drive/"]`.
+person sees that list: `"node": ["/api/drive/"]`. With `sync` it lists the
+collections of records to exchange, `"sync": ["bookmarks"]`, and asks for `storage` too.
 
 `id` is 2-32 lowercase letters, digits and hyphens, and never changes: a package
 with the same id is an update. Pack it with
@@ -116,6 +117,7 @@ requests each one covers. The interface shows what the core says.
 | `clipboard.write` | system | writing to it | not yet |
 | `background` | system | going on after the module is closed | not yet |
 | `storage` | own data | records of its own | |
+| `sync` | own data | the named collections on the node and on the person's other devices, see [Sync](#sync) | |
 
 Never given to any module: the access token, passphrases and keys of sealed
 packages, the data of other modules, starting programs, the permissions themselves.
@@ -155,6 +157,9 @@ matching status.
 | `GET /_client/v1/records/<collection>/<id>` | `storage` | a record: `id`, `data`, `updated_at` |
 | `PUT /_client/v1/records/<collection>/<id>` | `storage` | the saved record; the body is its `data`, any JSON up to 1 MiB |
 | `DELETE /_client/v1/records/<collection>/<id>` | `storage` | `{}` |
+| `GET /_client/v1/sync` | `storage` and `sync` | `last` exchange that went through (seconds since 1970, or null), `error` of the latest one, `pending`: something is not sent yet, `brought`: a number that grows when something arrives |
+| `POST /_client/v1/sync` | `storage` and `sync` | `{}`; asks for an exchange now |
+| `GET /_client/v1/sync/lost` | `storage` and `sync` | the last 20 versions that gave way to one from another device: `collection`, `id`, `data`, `updated_at` |
 | `GET /_client/v1/packages` | `packages.read` | every package: `id`, `title`, `sealed`, `size`, `added_at`, `module`, `revision` |
 | `GET /_client/v1/packages/<id>` | `packages.read` | the `.nsp` file. A sealed one stays encrypted |
 | `POST /_client/v1/packages?name=<name>` | `packages.add` | adds the `.nsp` in the body: `id`, and `added`, false if it was here already. `name` is the title of a sealed one |
@@ -186,6 +191,30 @@ A module keeps up to 256 MiB.
 `localStorage` and IndexedDB may be missing and never survive closing the page.
 Service workers, pop-ups and downloads are refused.
 
+## Sync
+
+The client exchanges the records itself: a second after a change, on
+connecting to the node, when a module opens and once a minute, also for modules that are not open. The module reads and
+writes `records` as before and needs no connection. To show what arrives, ask
+`GET /_client/v1/sync` now and then and read the records again when `brought`
+differs. Put in `sync` only what belongs on every device: open tabs do not.
+
+The node needs its module `client_sync`. The whole of a record is replaced, there is
+no merging inside `data`: make records small, one per thing. If two devices changed
+one record,
+
+- an edit outlives a deletion, and of two edits the later one stays, by the clocks
+  of the devices;
+- the other version is kept in `/sync/lost` of the device that learned of it.
+
+Connected to another node, or to one with a new database, the client sends it
+everything the module has: the collections of both sides end up joined. Deleting a
+module here with its data deletes nothing on the node; there is no way to erase it
+there yet. A node restored from a backup may miss what changed in between, until the
+record is changed again.
+
+Records on the node are plain JSON in its database.
+
 ## Boundaries
 
 - A page has no Tauri command and does not learn the node's address or token.
@@ -213,6 +242,8 @@ Service workers, pop-ups and downloads are refused.
   followed, and a folder that holds the client's own data cannot be chosen.
 - A request to the node is checked after its address is resolved, the client
   adds the token, and a redirect is not followed.
+- `/api/client-sync/` on the node holds the records of every module. The client goes
+  there itself and refuses the address to any module, whatever its manifest names.
 - Records are not encrypted on disk. The database is readable by the user alone.
 - **Packages are not signed.** A file with the id of an installed module replaces
   it, and gets its data once the person allows `storage` again.
@@ -220,9 +251,4 @@ Service workers, pop-ups and downloads are refused.
   the LAN exchange or run as an offline package.
 
 On disk a module is `modules/<id>/module.nsp`; what it keeps is in the same
-directory: `data.sqlite`, `folders.json` and `web/`. Deletions leave a mark and every change is numbered,
-which is what syncing with a node will need.
-
-# Not there yet
-
-An installed module cannot sync its records with a node.
+directory: `data.sqlite`, `folders.json` and `web/`.

@@ -37,7 +37,7 @@ struct Usage {
 /// How far behind the file may be, in seconds. A page may ask many times a second.
 const USAGE_STEP: u64 = 60;
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_secs())

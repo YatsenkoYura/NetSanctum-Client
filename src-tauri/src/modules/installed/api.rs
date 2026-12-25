@@ -20,6 +20,7 @@ use super::package::Manifest;
 use super::packages;
 use super::permissions::{self, Permission};
 use super::records::{self, RecordStore};
+use super::sync::Syncing;
 use super::web;
 use crate::error::{AppError, AppResult};
 
@@ -45,6 +46,7 @@ pub struct ModuleApi {
     pub records: Mutex<Option<Arc<RecordStore>>>,
     pub folders: Arc<Folders>,
     pub node: NodeAccess,
+    pub syncing: Arc<Syncing>,
     /// What the module was opened for, if something asked it to.
     pub request: Option<Value>,
     /// Absent in tests: without it there is no dialog and no web window.
@@ -134,6 +136,7 @@ pub async fn handle(api: &Arc<ModuleApi>, request: Request<Body>) -> Response<Bo
         ["v1", "records", collection, id] => {
             handle_records(api, request, collection, Some(id)).await
         }
+        ["v1", "sync", rest @ ..] => handle_sync(api, request.method(), rest).await,
         ["v1", "web"] => handle_web(api, request).await,
         ["v1", "folders", rest @ ..] => handle_folders(api, request, rest).await,
         ["v1", "packages", rest @ ..] => handle_packages(api, request, rest).await,
@@ -175,6 +178,7 @@ async fn handle_records(
         }
     };
     let collection = collection.to_owned();
+    let synced = api.manifest.sync.contains(&collection);
     let method = request.method().clone();
     match (method, id.map(str::to_owned)) {
         (Method::GET, None) => {
@@ -192,13 +196,51 @@ async fn handle_records(
             let Ok(data) = serde_json::from_slice::<Value>(&body) else {
                 return refuse(StatusCode::BAD_REQUEST, "the body is not JSON");
             };
-            respond(run(move || store.put(&collection, &id, data)).await)
+            let saved = run(move || store.put(&collection, &id, data)).await;
+            if synced {
+                api.syncing.wake();
+            }
+            respond(saved)
         }
         (Method::DELETE, Some(id)) => match run(move || store.delete(&collection, &id)).await {
             Ok(false) => refuse(StatusCode::NOT_FOUND, "no such record"),
-            Ok(true) => answer(StatusCode::OK, &json!({})),
+            Ok(true) => {
+                if synced {
+                    api.syncing.wake();
+                }
+                answer(StatusCode::OK, &json!({}))
+            }
             Err(error) => respond::<()>(Err(error)),
         },
+        _ => refuse(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+    }
+}
+
+/// How the exchange of its records goes. The client runs it; a page can only ask
+/// for the next round sooner.
+async fn handle_sync(api: &Arc<ModuleApi>, method: &Method, rest: &[&str]) -> Response<Body> {
+    let owner = api.clone();
+    match (method, rest) {
+        (&Method::GET, []) => respond(
+            run(move || {
+                let store = owner.store()?;
+                let status = owner.syncing.status(&owner.manifest.id);
+                Ok(json!({
+                    "last": status.last,
+                    "error": status.error,
+                    "pending": !store.outgoing(&owner.manifest.sync)?.is_empty(),
+                    "brought": store.brought()?,
+                }))
+            })
+            .await,
+        ),
+        (&Method::POST, []) => {
+            api.syncing.wake();
+            answer(StatusCode::OK, &json!({}))
+        }
+        (&Method::GET, ["lost"]) => {
+            respond(run(move || Ok(json!({ "records": owner.store()?.lost()? }))).await)
+        }
         _ => refuse(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
     }
 }

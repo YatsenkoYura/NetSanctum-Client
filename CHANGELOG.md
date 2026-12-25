@@ -17,6 +17,9 @@ All notable changes will be documented here. The project follows Semantic Versio
   the network, the device, the system, the module's own data. Reading and changing
   are separate, each has a switch of its own, and the card shows why the module
   wants it, whether it is dangerous and when it was last used.
+- A module's records can be synced through the node with the person's other devices.
+  The client does it, also after time without a connection, once the person allows it.
+  The node needs its `client_sync` module.
 - **Drive is no longer part of the client.** It is a module to install from a
   file. Folders have to be chosen again; their files and the node's are untouched.
 

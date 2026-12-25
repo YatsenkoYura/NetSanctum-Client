@@ -31,6 +31,9 @@ pub struct Manifest {
     /// Where on the node it goes with `node.read` and `node.write`: `/api/drive/`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub node: Vec<String>,
+    /// The collections of records that `sync` is about; the others stay here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync: Vec<String>,
 }
 
 fn refuse(reason: impl std::fmt::Display) -> AppError {
@@ -86,6 +89,16 @@ impl Manifest {
                 .all(|prefix| super::node::is_prefix(prefix))
         {
             return Err(refuse("доступ к узлу и список его адресов не сходятся"));
+        }
+        let asks = self.permissions.contains_key(&Permission::Sync);
+        if asks == self.sync.is_empty()
+            || (asks && !self.permissions.contains_key(&Permission::Storage))
+            || self.sync.len() > 16
+            || !self.sync.iter().all(|name| super::records::is_name(name))
+        {
+            return Err(refuse(
+                "для синхронизации нужны список коллекций и разрешение хранить данные",
+            ));
         }
         Ok(())
     }

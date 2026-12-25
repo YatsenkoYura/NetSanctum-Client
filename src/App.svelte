@@ -1671,6 +1671,7 @@
                               <small>{about.detail}{about.group === "node" ? ` Разделы: ${info.node.join(", ")}` : ""}</small>
                               <small>Зачем модулю: {asked.reason}</small>
                               {#if asked.last_used}<small>Последний раз: {formatSavedAt(asked.last_used)}</small>{:else if asked.granted}<small>Ещё не пользовался</small>{/if}
+                              {#if about.id === "sync" && asked.granted && info.sync_error}<small role="status"><span class="tag warn">не получилось</span> {info.sync_error}</small>{/if}
                             </span>
                           </label>
                         {/each}

@@ -127,6 +127,8 @@ pub fn setup(app: &AppHandle, data_dir: &Path) {
     #[cfg(not(mobile))]
     app.manage(installed::web::WebWindow::default());
     app.manage(Arc::new(installed::grants::Grants::load(data_dir)));
+    app.manage(Arc::new(installed::sync::Syncing::default()));
+    tauri::async_runtime::spawn(installed::sync::run(app.clone()));
     for module in MODULES {
         module.setup(app);
     }
@@ -159,6 +161,7 @@ pub fn list_modules(
     state: State<'_, AppState>,
     settings: State<'_, ModuleSettings>,
     grants: State<'_, Arc<installed::grants::Grants>>,
+    syncing: State<'_, Arc<installed::sync::Syncing>>,
 ) -> Vec<ModuleState> {
     MODULES
         .iter()
@@ -166,7 +169,10 @@ pub fn list_modules(
         .chain(
             installed::list(state.data_dir(), &grants)
                 .into_iter()
-                .map(|(id, installed)| (id, Some(installed))),
+                .map(|(id, mut installed)| {
+                    installed.sync_error = syncing.status(&id).error;
+                    (id, Some(installed))
+                }),
         )
         .map(|(id, installed)| ModuleState {
             enabled: settings.is_enabled(&id),
