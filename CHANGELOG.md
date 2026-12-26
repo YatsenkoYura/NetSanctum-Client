@@ -4,6 +4,8 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+## [4.0.0-beta.4] - 2026-12-27
+
 ### Added
 
 - «Мои устройства»: a lasting link between your own devices on one network. They
