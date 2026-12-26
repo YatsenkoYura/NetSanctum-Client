@@ -4,6 +4,8 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+## [4.0.0-beta.3] - 2026-12-26
+
 ### Added
 
 - Android: tabs. A section of the node, an offline package and an installed module
