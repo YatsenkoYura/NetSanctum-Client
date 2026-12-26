@@ -4,6 +4,8 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+## [4.0.0-beta.2] - 2026-12-26
+
 ### Added
 
 - Every permission of the standard now works: `internet` (requests to the sites in
