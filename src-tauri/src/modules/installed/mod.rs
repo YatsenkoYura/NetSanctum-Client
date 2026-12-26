@@ -388,7 +388,7 @@ pub async fn uninstall_module(
     // Android keeps what sites stored outside the module's directory.
     #[cfg(target_os = "android")]
     if with_data {
-        crate::mobile_node::web(&app, None, 0, &id).await?;
+        crate::mobile_node::web(&app, "", None, 0, &id).await?;
     }
     // Installed again later, it starts switched on like any other.
     settings.set_enabled(&id, true)
@@ -520,7 +520,13 @@ impl Shown {
             && crate::window_chrome::show_content(app, crate::state::ActiveView::Offline).is_ok()
     }
 
-    #[cfg(mobile)]
+    /// Its tab, if it has one: a module open in a tab is not started again.
+    #[cfg(target_os = "android")]
+    fn show_again(&self, app: &AppHandle, id: &str) -> bool {
+        crate::mobile_node::focus_tab(app, &crate::mobile_node::module_tab(id), 0)
+    }
+
+    #[cfg(all(mobile, not(target_os = "android")))]
     fn show_again(&self, _app: &AppHandle, _id: &str) -> bool {
         false
     }
@@ -532,6 +538,9 @@ impl Shown {
     }
 
     fn forget(&self, app: &AppHandle, id: &str) {
+        // On a phone every module has a tab of its own, shown or not.
+        #[cfg(target_os = "android")]
+        crate::mobile_node::close_tabs(app, &crate::mobile_node::module_tab(id), "");
         if self.is(id) {
             self.clear(app);
             end_page(app);

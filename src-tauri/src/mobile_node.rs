@@ -33,6 +33,8 @@ struct OpenNodePayload<'a> {
     microphone: bool,
     camera: bool,
     location: bool,
+    /// A tab of its own even if one with the same page is open.
+    new_tab: bool,
 }
 
 #[derive(Serialize)]
@@ -98,13 +100,14 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
 }
 
 pub fn open<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> AppResult<()> {
-    open_path(app, state, None)
+    open_path(app, state, None, false)
 }
 
 pub fn open_path<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
     module_path: Option<&str>,
+    new_tab: bool,
 ) -> AppResult<()> {
     let session = state.node_view_session()?;
     if session.cookie_value.is_empty() {
@@ -147,6 +150,7 @@ pub fn open_path<R: Runtime>(
                 microphone: false,
                 camera: false,
                 location: false,
+                new_tab,
             },
         )
         .map_err(|error| AppError::Internal(error.to_string()))
@@ -189,6 +193,7 @@ pub fn open_offline<R: Runtime>(
                 ),
                 camera: matches!(view, View::Module { camera: true, .. }),
                 location: matches!(view, View::Module { location: true, .. }),
+                new_tab: false,
             },
         )
         .map_err(|error| AppError::Internal(error.to_string()))
@@ -197,6 +202,8 @@ pub fn open_offline<R: Runtime>(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WebPayload {
+    /// The installed module whose tabs these are.
+    module: String,
     /// `modules::installed::web::Command` in JSON; empty only asks for the tabs.
     command: String,
     max_tabs: usize,
@@ -207,6 +214,7 @@ struct WebPayload {
 /// Carry out a command of the web window and return its tabs.
 pub async fn web<R: Runtime>(
     app: &AppHandle<R>,
+    module: &str,
     command: Option<&crate::modules::installed::web::Command>,
     max_tabs: usize,
     forget: &str,
@@ -221,12 +229,88 @@ pub async fn web<R: Runtime>(
         .run_mobile_plugin_async(
             "web",
             WebPayload {
+                module: module.to_owned(),
                 command,
                 max_tabs,
                 forget: forget.to_owned(),
             },
         )
         .await
+        .map_err(|error| AppError::Internal(error.to_string()))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TabPayload<'a> {
+    key: &'a str,
+    prefix: &'a str,
+    id: u32,
+}
+
+#[derive(Deserialize)]
+struct Focused {
+    focused: bool,
+}
+
+#[derive(Deserialize)]
+struct ShownTab {
+    shown: bool,
+}
+
+/// The tab of an installed module, for `module:<id>` keys.
+pub fn module_tab(id: &str) -> String {
+    format!("module:{id}")
+}
+
+/// Bring a tab to the front, by key or by number. False if there is none.
+pub fn focus_tab<R: Runtime>(app: &AppHandle<R>, key: &str, id: u32) -> bool {
+    let Some(plugin) = app.try_state::<MobileNodePlugin<R>>() else {
+        return false;
+    };
+    plugin
+        .0
+        .run_mobile_plugin::<Focused>(
+            "focusTab",
+            TabPayload {
+                key,
+                prefix: "",
+                id,
+            },
+        )
+        .is_ok_and(|answer| answer.focused)
+}
+
+/// Close the tab with this key, or every tab whose key starts with `prefix`.
+pub fn close_tabs<R: Runtime>(app: &AppHandle<R>, key: &str, prefix: &str) {
+    if let Some(plugin) = app.try_state::<MobileNodePlugin<R>>() {
+        let _ = plugin
+            .0
+            .run_mobile_plugin::<()>("closeTabs", TabPayload { key, prefix, id: 0 });
+    }
+}
+
+/// Whether the tab is in front of the person now.
+pub fn tab_shown<R: Runtime>(app: &AppHandle<R>, key: &str) -> bool {
+    let Some(plugin) = app.try_state::<MobileNodePlugin<R>>() else {
+        return false;
+    };
+    plugin
+        .0
+        .run_mobile_plugin::<ShownTab>(
+            "isShown",
+            TabPayload {
+                key,
+                prefix: "",
+                id: 0,
+            },
+        )
+        .is_ok_and(|answer| answer.shown)
+}
+
+pub fn show_tabs<R: Runtime>(app: &AppHandle<R>) -> AppResult<()> {
+    app.state::<MobileNodePlugin<R>>()
+        .0
+        .run_mobile_plugin::<()>("showTabs", ())
         .map_err(|error| AppError::Internal(error.to_string()))
 }
 

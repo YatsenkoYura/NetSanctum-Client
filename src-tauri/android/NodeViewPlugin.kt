@@ -42,7 +42,9 @@ import android.security.keystore.KeyProperties
 import android.text.TextUtils
 import android.util.Base64
 import android.util.Rational
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -61,7 +63,10 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.GridLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.PopupWindow
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -80,6 +85,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.ProfileStore
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
+import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import app.tauri.annotation.Command
@@ -137,6 +143,8 @@ class OpenNodeArgs {
   var camera: Boolean = false
   /** It may know where the device is, the same way. */
   var location: Boolean = false
+  /** A tab of its own even if one with the same page is open. */
+  var newTab: Boolean = false
 }
 
 @InvokeArg
@@ -155,7 +163,19 @@ class CloseBackgroundArgs {
 }
 
 @InvokeArg
+class TabArgs {
+  /** One tab by its key (`module:<id>`, `package`, `node:<path>`)… */
+  var key: String = ""
+  /** …every tab whose key starts with this… */
+  var prefix: String = ""
+  /** …or one by its number, as the shell got it. */
+  var id: Int = 0
+}
+
+@InvokeArg
 class WebArgs {
+  /** The installed module whose tabs these are. */
+  var module: String = ""
   var command: String = ""
   var maxTabs: Int = 0
   var forget: String = ""
@@ -216,8 +236,10 @@ private class BackgroundMediaWebView(context: Context) : WebView(context) {
 @TauriPlugin
 class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
   private var shellWebView: WebView? = null
+  /** Sets the shell's insets again on every page load of it. */
+  private var insetScript: ScriptHandler? = null
+  private var lastInsets = ""
   private var activeNodeContainer: FrameLayout? = null
-  private var closeActiveNodeView: (() -> Unit)? = null
   private var webTabs: WebTabs? = null
   private var lastWebTab = 0
   private var handleActiveNodeBack: (() -> Boolean)? = null
@@ -225,10 +247,11 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
   private var notificationPermissionRequested = false
   private var pendingAudioRequest: PermissionRequest? = null
   private var pendingLocation: Pair<String, GeolocationPermissions.Callback>? = null
-  /** The address of the module on the screen, if it is held to it. */
-  private var foregroundProxy: String? = null
-  /** What is on the screen needs the network: the node, or a module with `web`. */
-  private var foregroundNeedsNet = false
+  /** Open tabs, in the order they were opened. */
+  private val tabs = ArrayList<NodeTab>()
+  private var shownTab: NodeTab? = null
+  private var nextTabId = 1
+  private var switcher: FrameLayout? = null
   private var pendingShortcutNode: String? = null
   private var pendingShortcutModule: String? = null
   private var pendingShortcutTitle: String? = null
@@ -287,6 +310,17 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     activePlugin = WeakReference(this)
     BackgroundModules.changed = { then -> activity.runOnUiThread { applyProxy(then) } }
     BackgroundModules.attachAll(activity)
+    // The activity is edge to edge: the shell draws under the system bars and
+    // keeps its content clear of them by these. The WebView itself reports
+    // none through `env(safe-area-inset-*)` on most versions.
+    ViewCompat.setOnApplyWindowInsetsListener(webView) { view, insets ->
+      val bars = insets.getInsets(
+        WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+      )
+      shareInsets(view as WebView, bars.top, bars.right, bars.bottom, bars.left)
+      insets
+    }
+    ViewCompat.requestApplyInsets(webView)
     createNotificationChannels()
     captureShortcut(activity.intent)
     captureIncomingNsp(activity.intent)
@@ -295,14 +329,14 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
   override fun onNewIntent(intent: Intent) {
     if (handleMediaIntent(intent.action)) return
     if (captureIncomingNsp(intent)) {
-      activity.runOnUiThread { closeActiveNodeView?.invoke() }
+      activity.runOnUiThread { goHome() }
       return
     }
     // A tap on the media or download notification arrives here as a plain
     // launcher intent: bringing the activity forward is all it should do.
     if (!captureShortcut(intent)) return
     activity.runOnUiThread {
-      closeActiveNodeView?.invoke()
+      goHome()
       dispatchPendingShortcut()
     }
   }
@@ -677,6 +711,22 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  /** The system bars, in CSS pixels, as `--ns-inset-*` of the shell's root. */
+  private fun shareInsets(webView: WebView, top: Int, right: Int, bottom: Int, left: Int) {
+    val density = activity.resources.displayMetrics.density
+    fun css(pixels: Int) = "${(pixels / density).toInt()}px"
+    val values = listOf("top" to top, "right" to right, "bottom" to bottom, "left" to left)
+      .joinToString(";") { (side, pixels) -> "s.setProperty('--ns-inset-$side','${css(pixels)}')" }
+    if (values == lastInsets) return
+    lastInsets = values
+    val script = "(()=>{const s=document.documentElement.style;$values})()"
+    webView.evaluateJavascript(script, null)
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+      insetScript?.remove()
+      insetScript = WebViewCompat.addDocumentStartJavaScript(webView, script, setOf("*"))
+    }
+  }
+
   /** A hidden copy of an installed module, see `BackgroundModules`. */
   @Command
   fun openBackground(invoke: Invoke) {
@@ -715,9 +765,11 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       then()
       return
     }
-    val origins = listOfNotNull(foregroundProxy) + BackgroundModules.origins()
+    val alive = tabs.filter { it.view != null }
+    val needsNet = alive.any { !it.isolated }
+    val origins = alive.filter { it.isolated }.mapNotNull { it.view?.origin } + BackgroundModules.origins()
     val controller = ProxyController.getInstance()
-    if (foregroundNeedsNet || origins.isEmpty()) {
+    if (needsNet || origins.isEmpty()) {
       controller.clearProxyOverride({ activity.runOnUiThread(it) }, { then() })
       return
     }
@@ -819,9 +871,23 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       invoke.reject("Invalid node session")
       return
     }
+    activity.runOnUiThread { openTab(args, args.newTab) }
+    invoke.resolve()
+  }
 
-    activity.runOnUiThread {
-      closeActiveNodeView?.invoke()
+  /**
+   * The views of one tab: what `open` used to put on the screen, kept now while
+   * the person goes elsewhere. Returns how to load its page once the proxy is
+   * in place, or null if it cannot be shown at all.
+   */
+  private fun buildTab(tab: NodeTab): TabView? {
+    val args = tab.args
+    val nodeUri = Uri.parse(args.nodeUrl)
+    val sourceNodeUri = Uri.parse(args.nodeOrigin)
+    // Cookies do not tell ports apart: each tab of the gateway has its own.
+    val cookieName =
+      if (args.cookieName == "netsanctum_offline") "netsanctum_offline_t${tab.id}" else args.cookieName
+    return run {
       palette = org.json.JSONObject()
       val activityContent = activity.findViewById<ViewGroup>(android.R.id.content)
       val container = FrameLayout(activity).apply {
@@ -854,11 +920,21 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       }
       val languageButton = toolbarButton("LANG")
       val settingsButton = toolbarButton("SET")
+      val tabsButton = tabCounterButton()
       toolbar.addView(homeButton)
       toolbar.addView(backButton)
       toolbar.addView(moduleButton, LinearLayout.LayoutParams(0, dp(44), 1f))
+      toolbar.addView(
+        tabsButton,
+        LinearLayout.LayoutParams(dp(26), dp(26)).apply {
+          gravity = Gravity.CENTER_VERTICAL
+          setMargins(dp(8), 0, dp(8), 0)
+        },
+      )
       toolbar.addView(languageButton)
       toolbar.addView(settingsButton)
+      tabsButton.setOnClickListener { showSwitcher() }
+      swipeBetweenTabs(toolbar, tab)
 
       val page = FrameLayout(activity)
       page.addView(
@@ -894,6 +970,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       var isFullscreen = false
       lateinit var nodeWebChromeClient: WebChromeClient
       var closeNode: (() -> Unit)? = null
+      val tabWeb = if (args.web) WebTabs(page, args.moduleId) else null
 
       fun hideSystemBars() {
         val window = activity.window
@@ -928,16 +1005,16 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         insets
       }
 
-      homeButton.setOnClickListener { closeNode?.invoke() }
+      homeButton.setOnClickListener { goHome() }
       backButton.setOnClickListener {
         if (customView != null) {
           nodeWebChromeClient.onHideCustomView()
-        } else if (webTabs?.goBack() == true) {
+        } else if (tabWeb?.goBack() == true) {
           // The page in the tab went back.
         } else if (webView.canGoBack()) {
           webView.goBack()
         } else {
-          closeNode?.invoke()
+          goHome()
         }
       }
       settingsButton.setOnClickListener {
@@ -1238,54 +1315,52 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       val secure = if (nodeUri.scheme == "https") "; Secure" else ""
       cookies.setCookie(
         args.nodeUrl,
-        "${args.cookieName}=${args.cookieValue}; Path=/; HttpOnly; SameSite=Lax$secure",
+        "$cookieName=${args.cookieValue}; Path=/; HttpOnly; SameSite=Lax$secure",
       )
       cookies.flush()
 
       val handleBack = {
         if (customView != null) {
           nodeWebChromeClient.onHideCustomView()
-        } else if (webTabs?.goBack() == true) {
+        } else if (tabWeb?.goBack() == true) {
           // The page in the tab went back.
         } else if (webView.canGoBack()) {
           webView.goBack()
         } else {
-          closeNode?.invoke()
+          goHome()
         }
         true
       }
+      var closed = false
       closeNode = closeNode@{
-        if (activeNodeContainer !== container) return@closeNode
-        activeNodeContainer = null
-        closeActiveNodeView = null
-        handleActiveNodeBack = null
-        setActiveNodePipMode = null
+        if (closed) return@closeNode
+        closed = true
+        if (activeNodeContainer === container) {
+          activeNodeContainer = null
+          handleActiveNodeBack = null
+          setActiveNodePipMode = null
+          webTabs = null
+        }
         if (customView != null) {
           nodeWebChromeClient.onHideCustomView()
         }
-        cookies.setCookie(args.nodeUrl, "${args.cookieName}=; Path=/; Max-Age=0$secure")
+        cookies.setCookie(args.nodeUrl, "$cookieName=; Path=/; Max-Age=0$secure")
         releaseMedia(webView)
         webView.stopLoading()
-        webTabs?.close()
-        webTabs = null
+        tabWeb?.close()
         if (args.restricted) {
           WebStorage.getInstance().deleteOrigin(mediaOrigin)
         }
-        foregroundProxy = null
-        foregroundNeedsNet = false
-        applyProxy {}
         (container.parent as? ViewGroup)?.removeView(container)
         webView.destroy()
         showSystemBars()
       }
-      activeNodeContainer = container
-      closeActiveNodeView = closeNode
-      handleActiveNodeBack = handleBack
-      setActiveNodePipMode = { inPip ->
+      val setPipMode = { inPip: Boolean ->
         toolbar.visibility = if (inPip) View.GONE else View.VISIBLE
         if (inPip || isFullscreen) hideSystemBars() else showSystemBars()
         webView.evaluateJavascript("window.__NETSANCTUM_SET_PIP_MODE__?.($inPip)", null)
       }
+      container.visibility = View.GONE
       activityContent.addView(
         container,
         ViewGroup.LayoutParams(
@@ -1294,27 +1369,538 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         ),
       )
       ViewCompat.requestApplyInsets(container)
-      if (args.web) webTabs = WebTabs(page, args.moduleId)
       // A module that may open the web gains nothing from a connection of its
-      // own page, and the override would cut off its tabs as well.
-      val isolated = args.restricted && !args.web
-      if (!isolated || WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-        // The content policy does not cover everything that opens a connection
-        // (`<link rel="preconnect">`). With the module's own address as the
-        // proxy, a page has nowhere else to connect to. The override is for the
-        // whole app: see `applyProxy`. The shell needs no network.
-        foregroundProxy = if (isolated) mediaOrigin else null
-        foregroundNeedsNet = !isolated
-        applyProxy { if (activeNodeContainer === container) webView.loadUrl(args.nodeUrl) }
-      } else {
+      // own page, and the override would cut off its tabs as well. One held to
+      // its address needs the proxy (see `applyProxy`).
+      if (tab.isolated && !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
         closeNode?.invoke()
         Toast.makeText(
           activity,
-          "Обновите Android System WebView: без этого модуль нельзя изолировать от сети",
+          tr(
+            "Обновите Android System WebView: без этого модуль нельзя изолировать от сети",
+            "Update Android System WebView: without it the module cannot be kept off the network",
+          ),
           Toast.LENGTH_LONG,
         ).show()
+        return null
+      }
+      return TabView(
+        container = container,
+        webView = webView,
+        origin = mediaOrigin,
+        moduleButton = moduleButton,
+        tabsButton = tabsButton,
+        web = tabWeb,
+        close = { closeNode?.invoke() },
+        back = handleBack,
+        pip = setPipMode,
+        load = { webView.loadUrl(args.nodeUrl) },
+        showBars = { if (isFullscreen) hideSystemBars() else showSystemBars() },
+      )
+    }
+  }
+
+  // ---------- tabs ----------
+  //
+  // Everything that opens in the node view is a tab: a section of the node, an
+  // offline package or an installed module. A tab keeps its page while the
+  // person is elsewhere, up to MAX_ALIVE of them; the others sleep, with their
+  // address, title and picture, and load again when shown. What the proxy
+  // allows (`applyProxy`) decides one more rule: a module held to its own
+  // address and a page that needs the network never live at once, so showing
+  // one puts the others to sleep. A module with the microphone, the camera or
+  // the location sleeps as soon as it is left.
+
+  private inner class TabView(
+    val container: FrameLayout,
+    val webView: WebView,
+    val origin: String,
+    val moduleButton: Button,
+    val tabsButton: TextView,
+    val web: WebTabs?,
+    val close: () -> Unit,
+    val back: () -> Boolean,
+    val pip: (Boolean) -> Unit,
+    val load: () -> Unit,
+    val showBars: () -> Unit,
+  )
+
+  private inner class NodeTab(val id: Int, val key: String, var args: OpenNodeArgs) {
+    var view: TabView? = null
+    var thumbnail: Bitmap? = null
+    var lastShown = 0L
+    var lastTitle = ""
+
+    val isolated: Boolean get() = args.restricted && !args.web
+    val devices: Boolean get() = args.restricted && (args.microphone || args.camera || args.location)
+
+    val kind: String get() = when {
+      key.startsWith("module:") -> tr("Модуль", "Module")
+      key == "package" -> tr("Пакет", "Package")
+      else -> tr("Узел", "Node")
+    }
+
+    fun title(): String {
+      val shown = view?.moduleButton?.text?.toString()?.trim().orEmpty()
+      val page = view?.webView?.title?.trim().orEmpty()
+      val title = when {
+        shown.isNotEmpty() && shown != "MODULE" && shown != "OFFLINE" -> shown
+        page.isNotEmpty() && !page.startsWith("http") -> page
+        args.moduleTitle.isNotEmpty() -> args.moduleTitle
+        lastTitle.isNotEmpty() -> lastTitle
+        else -> Uri.parse(args.nodeUrl).host ?: "—"
+      }
+      lastTitle = title
+      return title
+    }
+  }
+
+  private fun tabKey(args: OpenNodeArgs): String = when {
+    args.restricted -> "module:${args.moduleId}"
+    args.cookieName == "netsanctum_offline" -> "package"
+    else -> "node:${args.modulePath.ifEmpty { "/" }}"
+  }
+
+  /**
+   * Show what was asked for: the tab that has it already, or a new one. An
+   * installed module or a package that opens again has a new session, so its
+   * tab loads anew; only one package is open at a time.
+   */
+  private fun openTab(args: OpenNodeArgs, newTab: Boolean) {
+    val key = tabKey(args)
+    val existing = if (newTab) null else tabs.find { it.key == key }
+    if (existing != null) {
+      if (!key.startsWith("node:") || existing.args.cookieValue != args.cookieValue) {
+        sleep(existing)
+        existing.args = args
+      }
+      showTab(existing)
+      return
+    }
+    if (tabs.size >= MAX_TABS) {
+      tabs.filter { it !== shownTab }.minByOrNull { it.lastShown }?.let {
+        closeTab(it)
+        Toast.makeText(activity, tr("Закрыта самая давняя вкладка", "The oldest tab was closed"), Toast.LENGTH_SHORT).show()
       }
     }
+    val tab = NodeTab(nextTabId++, key, args)
+    tabs.add(tab)
+    showTab(tab)
+  }
+
+  private fun showTab(tab: NodeTab) {
+    closeSwitcher()
+    val previous = shownTab
+    if (previous != null && previous !== tab) leave(previous)
+    for (other in tabs.toList()) {
+      if (other !== tab && other.view != null && other.isolated != tab.isolated) sleep(other)
+    }
+    tab.lastShown = SystemClock.elapsedRealtime()
+    shownTab = tab
+    var fresh = false
+    if (tab.view == null) {
+      val built = buildTab(tab)
+      if (built == null) {
+        tabs.remove(tab)
+        shownTab = null
+        publishTabs()
+        return
+      }
+      tab.view = built
+      fresh = true
+    }
+    val view = tab.view ?: return
+    var extra = tabs.count { it.view != null } - MAX_ALIVE
+    for (other in tabs.filter { it.view != null && it !== tab }.sortedBy { it.lastShown }) {
+      if (extra <= 0) break
+      if (mediaWebView != null && mediaWebView === other.view?.webView) continue
+      sleep(other)
+      extra--
+    }
+    view.container.visibility = View.VISIBLE
+    view.container.bringToFront()
+    activeNodeContainer = view.container
+    handleActiveNodeBack = view.back
+    setActiveNodePipMode = view.pip
+    webTabs = view.web
+    view.showBars()
+    ViewCompat.requestApplyInsets(view.container)
+    refreshCounters()
+    publishTabs()
+    applyProxy { if (fresh && tab.view === view) view.load() }
+  }
+
+  /** Out of sight; it goes on unless it may use a device. */
+  private fun leave(tab: NodeTab) {
+    val view = tab.view ?: return
+    tab.thumbnail = snapshot(view.webView) ?: tab.thumbnail
+    tab.title()
+    view.container.visibility = View.GONE
+    if (activeNodeContainer === view.container) {
+      activeNodeContainer = null
+      handleActiveNodeBack = null
+      setActiveNodePipMode = null
+      webTabs = null
+    }
+    if (tab.devices) sleep(tab)
+  }
+
+  private fun sleep(tab: NodeTab) {
+    val view = tab.view ?: return
+    tab.title()
+    tab.view = null
+    view.close()
+  }
+
+  private fun closeTab(tab: NodeTab) {
+    sleep(tab)
+    tabs.remove(tab)
+    if (shownTab === tab) shownTab = null
+    refreshCounters()
+    publishTabs()
+    applyProxy {}
+  }
+
+  /** The shell, with every tab kept. */
+  private fun goHome() {
+    closeSwitcher()
+    shownTab?.let { leave(it) }
+    shownTab = null
+    showBarsAgain()
+    publishTabs()
+    applyProxy {}
+  }
+
+  internal fun closeAllTabs() {
+    closeSwitcher()
+    for (tab in tabs.toList()) sleep(tab)
+    tabs.clear()
+    shownTab = null
+    publishTabs()
+  }
+
+  private fun showBarsAgain() {
+    val window = activity.window
+    WindowCompat.getInsetsController(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
+  }
+
+  private fun refreshCounters() {
+    for (tab in tabs) tab.view?.tabsButton?.text = tabs.size.toString()
+  }
+
+  /** The shell lists them on its home screen. */
+  private fun publishTabs() {
+    val list = JSArray()
+    for (tab in tabs) {
+      list.put(
+        JSObject().apply {
+          put("id", tab.id)
+          put("title", tab.title())
+          put("kind", tab.kind)
+          put("shown", tab === shownTab)
+          put("asleep", tab.view == null)
+        },
+      )
+    }
+    val script = "(()=>{window.__NETSANCTUM_TABS__=$list;dispatchEvent(new CustomEvent('netsanctum-tabs'))})()"
+    shellWebView?.post { shellWebView?.evaluateJavascript(script, null) }
+  }
+
+  private fun snapshot(view: View?): Bitmap? {
+    if (view == null || view.width <= 0 || view.height <= 0) return null
+    val scale = 0.3f
+    return try {
+      val bitmap = Bitmap.createBitmap(
+        (view.width * scale).toInt().coerceAtLeast(1),
+        (view.height * scale).toInt().coerceAtLeast(1),
+        Bitmap.Config.RGB_565,
+      )
+      val canvas = Canvas(bitmap)
+      canvas.scale(scale, scale)
+      view.draw(canvas)
+      bitmap
+    } catch (_: Exception) {
+      null
+    } catch (_: OutOfMemoryError) {
+      null
+    }
+  }
+
+  /** A square with the number of tabs, as in a browser. */
+  private fun tabCounterButton(): TextView = TextView(activity).apply {
+    text = (tabs.size).coerceAtLeast(1).toString()
+    gravity = Gravity.CENTER
+    textSize = 11f
+    typeface = Typeface.DEFAULT_BOLD
+    setTextColor(Color.rgb(45, 212, 191))
+    background = GradientDrawable().apply {
+      setStroke(dp(2), Color.rgb(45, 212, 191))
+      cornerRadius = dp(5).toFloat()
+    }
+    setPadding(0, 0, 0, 0)
+    contentDescription = tr("Вкладки", "Tabs")
+    isClickable = true
+    isFocusable = true
+  }
+
+  /** A swipe along the toolbar goes to the tab beside. */
+  private fun swipeBetweenTabs(toolbar: LinearLayout, tab: NodeTab) {
+    val detector = GestureDetector(
+      activity,
+      object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(event: MotionEvent): Boolean = true
+
+        override fun onFling(first: MotionEvent?, last: MotionEvent, speedX: Float, speedY: Float): Boolean {
+          if (Math.abs(speedX) < dp(600) || Math.abs(speedX) < Math.abs(speedY) * 2) return false
+          val index = tabs.indexOf(tab)
+          if (index < 0 || tabs.size < 2) return false
+          val next = if (speedX < 0) index + 1 else index - 1
+          tabs.getOrNull(next)?.let { showTab(it) } ?: return false
+          return true
+        }
+      },
+    )
+    val listener = View.OnTouchListener { _, event ->
+      detector.onTouchEvent(event)
+      false
+    }
+    toolbar.setOnTouchListener { _, event -> detector.onTouchEvent(event) }
+    for (index in 0 until toolbar.childCount) toolbar.getChildAt(index).setOnTouchListener(listener)
+  }
+
+  private fun closeSwitcher() {
+    switcher?.let { (it.parent as? ViewGroup)?.removeView(it) }
+    switcher = null
+  }
+
+  /** Every tab as a card: tap to show, × or a swipe to close. */
+  private fun showSwitcher() {
+    closeSwitcher()
+    shownTab?.let { shown ->
+      shown.thumbnail = snapshot(shown.view?.webView) ?: shown.thumbnail
+    }
+    val teal = Color.rgb(45, 212, 191)
+    val muted = Color.rgb(116, 130, 127)
+    val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
+    val overlay = FrameLayout(activity).apply {
+      setBackgroundColor(Color.rgb(5, 8, 7))
+      isClickable = true
+      elevation = dp(24).toFloat()
+    }
+    val column = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+    val header = LinearLayout(activity).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+      setPadding(dp(12), 0, dp(4), 0)
+    }
+    header.addView(
+      TextView(activity).apply {
+        text = tr("ВКЛАДКИ · ${tabs.size}", "TABS · ${tabs.size}")
+        setTextColor(teal)
+        textSize = 12f
+        typeface = Typeface.DEFAULT_BOLD
+      },
+      LinearLayout.LayoutParams(0, dp(48), 1f).apply { gravity = Gravity.CENTER_VERTICAL },
+    )
+    val node = tabs.lastOrNull { it.key.startsWith("node:") }
+    if (node != null) {
+      header.addView(
+        toolbarButton(tr("+ УЗЕЛ", "+ NODE")).apply {
+          setOnClickListener { openTab(rootOf(node.args), newTab = true) }
+        },
+      )
+    }
+    header.addView(toolbarButton(tr("ДОМОЙ", "HOME")).apply { setOnClickListener { goHome() } })
+    header.addView(toolbarButton("×").apply { setOnClickListener { closeSwitcher() } })
+    column.addView(header)
+
+    val columns = 2
+    val grid = GridLayout(activity).apply {
+      columnCount = columns
+      setPadding(dp(6), 0, dp(6), dp(6))
+    }
+    val cardWidth = ((content.width - dp(12)) / columns - dp(12)).coerceAtLeast(dp(120))
+    for (tab in tabs) {
+      val card = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(6), dp(6), dp(6), dp(8))
+        background = GradientDrawable().apply {
+          setColor(Color.rgb(13, 28, 25))
+          cornerRadius = dp(8).toFloat()
+          setStroke(dp(if (tab === shownTab) 2 else 1), if (tab === shownTab) teal else Color.rgb(31, 52, 49))
+        }
+        isClickable = true
+      }
+      val picture = tab.thumbnail
+      if (picture != null) {
+        card.addView(
+          ImageView(activity).apply {
+            setImageBitmap(picture)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+          },
+          LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(150)),
+        )
+      } else {
+        card.addView(
+          TextView(activity).apply {
+            text = tab.kind.take(1)
+            gravity = Gravity.CENTER
+            textSize = 28f
+            setTextColor(muted)
+            setBackgroundColor(Color.rgb(9, 16, 15))
+          },
+          LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(150)),
+        )
+      }
+      val row = LinearLayout(activity).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+      }
+      row.addView(
+        TextView(activity).apply {
+          text = tab.title()
+          setTextColor(Color.rgb(233, 238, 232))
+          textSize = 13f
+          maxLines = 1
+          ellipsize = TextUtils.TruncateAt.END
+        },
+        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+      )
+      row.addView(
+        toolbarButton("×").apply {
+          contentDescription = tr("Закрыть вкладку", "Close the tab")
+          setOnClickListener { closeFromSwitcher(tab) }
+        },
+        LinearLayout.LayoutParams(dp(36), dp(36)),
+      )
+      card.addView(row)
+      card.addView(
+        TextView(activity).apply {
+          text = if (tab.view == null) tr("${tab.kind} · спит", "${tab.kind} · asleep") else tab.kind
+          setTextColor(muted)
+          textSize = 11f
+        },
+      )
+      card.setOnClickListener { showTab(tab) }
+      card.setOnLongClickListener {
+        AlertDialog.Builder(activity)
+          .setTitle(tab.title())
+          .setItems(arrayOf(tr("Закрыть", "Close"), tr("Закрыть остальные", "Close the others"))) { _, which ->
+            if (which == 0) {
+              closeFromSwitcher(tab)
+            } else {
+              for (other in tabs.toList()) if (other !== tab) closeTab(other)
+              showSwitcher()
+            }
+          }
+          .show()
+        true
+      }
+      swipeToClose(card, tab)
+      grid.addView(
+        card,
+        GridLayout.LayoutParams().apply {
+          width = cardWidth
+          setMargins(dp(6), dp(6), dp(6), dp(6))
+        },
+      )
+    }
+    if (tabs.isEmpty()) {
+      grid.addView(
+        TextView(activity).apply {
+          text = tr("Открытых вкладок нет", "No tabs are open")
+          setTextColor(muted)
+          setPadding(dp(12), dp(24), dp(12), dp(24))
+        },
+      )
+    }
+    val scroll = ScrollView(activity).apply { addView(grid) }
+    column.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+    val columnLayout = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+    overlay.addView(column, columnLayout)
+    ViewCompat.setOnApplyWindowInsetsListener(overlay) { _, insets ->
+      val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+      columnLayout.setMargins(bars.left, bars.top, bars.right, bars.bottom)
+      column.layoutParams = columnLayout
+      insets
+    }
+    content.addView(overlay, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    ViewCompat.requestApplyInsets(overlay)
+    switcher = overlay
+  }
+
+  private fun closeFromSwitcher(tab: NodeTab) {
+    closeTab(tab)
+    if (tabs.isEmpty()) goHome() else showSwitcher()
+  }
+
+  private fun swipeToClose(card: View, tab: NodeTab) {
+    val detector = GestureDetector(
+      activity,
+      object : GestureDetector.SimpleOnGestureListener() {
+        override fun onFling(first: MotionEvent?, last: MotionEvent, speedX: Float, speedY: Float): Boolean {
+          if (Math.abs(speedX) < dp(800) || Math.abs(speedX) < Math.abs(speedY) * 2) return false
+          card.animate().translationX(if (speedX > 0) card.width.toFloat() else -card.width.toFloat())
+            .alpha(0f).setDuration(150).withEndAction { closeFromSwitcher(tab) }.start()
+          return true
+        }
+      },
+    )
+    card.setOnTouchListener { _, event ->
+      detector.onTouchEvent(event)
+      false
+    }
+  }
+
+  /** A new tab of the node at its start page, with the same session. */
+  private fun rootOf(args: OpenNodeArgs): OpenNodeArgs = OpenNodeArgs().also {
+    it.nodeUrl = args.nodeOrigin
+    it.nodeOrigin = args.nodeOrigin
+    it.moduleId = ""
+    it.moduleTitle = ""
+    it.modulePath = ""
+    it.cookieName = args.cookieName
+    it.cookieValue = args.cookieValue
+  }
+
+  @Command
+  fun focusTab(invoke: Invoke) {
+    val args = invoke.parseArgs(TabArgs::class.java)
+    activity.runOnUiThread {
+      val tab = tabs.find { (args.id != 0 && it.id == args.id) || (args.key.isNotEmpty() && it.key == args.key) }
+      if (tab != null) showTab(tab)
+      invoke.resolve(JSObject().apply { put("focused", tab != null) })
+    }
+  }
+
+  @Command
+  fun closeTabs(invoke: Invoke) {
+    val args = invoke.parseArgs(TabArgs::class.java)
+    activity.runOnUiThread {
+      val closing = tabs.filter {
+        (args.key.isNotEmpty() && it.key == args.key) ||
+          (args.prefix.isNotEmpty() && it.key.startsWith(args.prefix))
+      }
+      val wasShown = closing.any { it === shownTab }
+      for (tab in closing) closeTab(tab)
+      if (wasShown) goHome()
+      invoke.resolve()
+    }
+  }
+
+  /** Whether the tab is the one in front of the person now. */
+  @Command
+  fun isShown(invoke: Invoke) {
+    val args = invoke.parseArgs(TabArgs::class.java)
+    activity.runOnUiThread {
+      val shown = !activityPaused && switcher == null && shownTab?.key == args.key && shownTab?.view != null
+      invoke.resolve(JSObject().apply { put("shown", shown) })
+    }
+  }
+
+  @Command
+  fun showTabs(invoke: Invoke) {
+    activity.runOnUiThread { showSwitcher() }
     invoke.resolve()
   }
 
@@ -1325,11 +1911,14 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     activity.runOnUiThread {
       try {
         if (args.forget.isNotEmpty()) forgetSites(args.forget)
+        // The module's own tab, shown or not: another's are not its business.
+        val own = if (args.module.isEmpty()) webTabs
+        else tabs.find { it.key == "module:${args.module}" }?.view?.web
         if (args.command.isNotEmpty()) {
-          val open = webTabs ?: throw IllegalStateException("Модуль закрыт")
+          val open = own ?: throw IllegalStateException("Модуль закрыт")
           open.run(org.json.JSONObject(args.command), args.maxTabs)
         }
-        invoke.resolve(webTabs?.state() ?: JSObject().apply { put("tabs", JSArray()) })
+        invoke.resolve(own?.state() ?: JSObject().apply { put("tabs", JSArray()) })
       } catch (error: Exception) {
         invoke.reject(error.message ?: "web")
       }
@@ -2735,7 +3324,13 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     mediaHandler.postDelayed(resumeBackgroundMedia, 250)
   }
 
-  private fun handleBackPressed(): Boolean = handleActiveNodeBack?.invoke() ?: false
+  private fun handleBackPressed(): Boolean {
+    if (switcher != null) {
+      closeSwitcher()
+      return true
+    }
+    return handleActiveNodeBack?.invoke() ?: false
+  }
 
   private fun dp(value: Int): Int =
     (value * activity.resources.displayMetrics.density).toInt()
@@ -2819,6 +3414,8 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   companion object {
+    private const val MAX_TABS = 8
+    private const val MAX_ALIVE = 3
     @Volatile private var activePlugin: WeakReference<NodeViewPlugin>? = null
     private const val DOWNLOAD_CHANNEL = "netsanctum_downloads"
     internal const val DOWNLOAD_NOTIFICATION_ID = 4101
@@ -2896,8 +3493,8 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       BackgroundModules.detachAll(destroyedActivity)
       val plugin = activePlugin?.get()?.takeIf { it.activity === destroyedActivity } ?: return
       BackgroundModules.changed = null
-      val closeNode = plugin.closeActiveNodeView
-      if (closeNode != null) closeNode() else plugin.releaseMedia()
+      plugin.closeAllTabs()
+      plugin.releaseMedia()
       activePlugin = null
     }
   }

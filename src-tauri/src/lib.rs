@@ -204,15 +204,43 @@ fn open_node_module(
     app: AppHandle,
     state: State<'_, AppState>,
     module_path: String,
+    new_tab: Option<bool>,
 ) -> AppResult<()> {
     #[cfg(target_os = "android")]
     {
-        mobile_node::open_path(&app, &state, Some(&module_path))
+        mobile_node::open_path(&app, &state, Some(&module_path), new_tab.unwrap_or(false))
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = module_path;
+        let _ = (module_path, new_tab);
         node_view::open(&app, &state)
+    }
+}
+
+/// Show an open tab by the number the shell got in `__NETSANCTUM_TABS__`.
+#[tauri::command]
+fn focus_tab(app: AppHandle, id: u32) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        mobile_node::focus_tab(&app, "", id)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, id);
+        false
+    }
+}
+
+#[tauri::command]
+fn show_tabs(app: AppHandle) -> AppResult<()> {
+    #[cfg(target_os = "android")]
+    {
+        mobile_node::show_tabs(&app)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(())
     }
 }
 
@@ -220,7 +248,10 @@ fn open_node_module(
 fn disconnect_node(app: AppHandle, state: State<'_, AppState>) -> AppResult<ConnectionState> {
     let result = state.disconnect();
     #[cfg(target_os = "android")]
-    mobile_node::clear_vault_password(&app);
+    {
+        mobile_node::clear_vault_password(&app);
+        mobile_node::close_tabs(&app, "", "node:");
+    }
     #[cfg(not(mobile))]
     {
         for label in ["node", "offline"] {
@@ -242,12 +273,14 @@ fn disconnect_node(app: AppHandle, state: State<'_, AppState>) -> AppResult<Conn
 #[tauri::command]
 fn lock_vault(app: AppHandle, state: State<'_, AppState>) -> ConnectionState {
     let connection = state.lock_vault();
+    #[cfg(target_os = "android")]
+    mobile_node::close_tabs(&app, "", "node:");
     #[cfg(not(mobile))]
     if let Some(webview) = app.get_webview("node") {
         let _ = webview.clear_all_browsing_data();
         let _ = webview.close();
     }
-    #[cfg(mobile)]
+    #[cfg(all(mobile, not(target_os = "android")))]
     let _ = app;
     connection
 }
@@ -256,7 +289,10 @@ fn lock_vault(app: AppHandle, state: State<'_, AppState>) -> ConnectionState {
 fn reset_connection(app: AppHandle, state: State<'_, AppState>) -> AppResult<ConnectionState> {
     let result = state.disconnect();
     #[cfg(target_os = "android")]
-    mobile_node::clear_vault_password(&app);
+    {
+        mobile_node::clear_vault_password(&app);
+        mobile_node::close_tabs(&app, "", "node:");
+    }
     #[cfg(not(target_os = "android"))]
     let _ = app;
     result
@@ -392,6 +428,8 @@ pub fn run() {
         unlock_shortcut,
         open_node,
         open_node_module,
+        focus_tab,
+        show_tabs,
         disconnect_node,
         lock_vault,
         reset_connection,

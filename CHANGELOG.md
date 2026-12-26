@@ -4,6 +4,21 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+### Added
+
+- Android: tabs. A section of the node, an offline package and an installed module
+  each open in a tab that keeps its page while you are elsewhere. The square with
+  the number in the bar above a page lists them as cards (tap to show, × or a
+  swipe to close, a long press to close the others); a swipe along the bar goes
+  to the next tab, and the home screen shows what is open. Up to 8 tabs, 3 of them
+  loaded: the others sleep and load again when shown. A module held to its own
+  address, or one that may use the microphone, the camera or the location, sleeps
+  as soon as it is left.
+
+### Fixed
+
+- Android: the client no longer runs under the status bar and the navigation bar.
+
 ## [4.0.0-beta.2] - 2026-12-26
 
 ### Added

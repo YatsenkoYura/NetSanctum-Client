@@ -90,12 +90,12 @@ impl Command {
 mod platform {
     use super::*;
 
-    pub async fn run(app: &AppHandle, _module: &str, command: Command) -> AppResult<Tabs> {
-        crate::mobile_node::web(app, Some(&command), MAX_TABS, "").await
+    pub async fn run(app: &AppHandle, module: &str, command: Command) -> AppResult<Tabs> {
+        crate::mobile_node::web(app, module, Some(&command), MAX_TABS, "").await
     }
 
-    pub async fn tabs(app: &AppHandle, _module: &str) -> AppResult<Tabs> {
-        crate::mobile_node::web(app, None, MAX_TABS, "").await
+    pub async fn tabs(app: &AppHandle, module: &str) -> AppResult<Tabs> {
+        crate::mobile_node::web(app, module, None, MAX_TABS, "").await
     }
 
     /// The view closes its tabs with itself, and it covers the settings: no

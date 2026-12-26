@@ -547,7 +547,6 @@
   "Не удалось сохранить в «Загрузки»: {error.message}": "Could not save to Downloads: {error.message}",
   "Не удалось сохранить файл: {error.message}": "Could not save the file: {error.message}",
   "На устройстве нет приложения для сохранения файлов": "This device has no app for saving files",
-  "Обновите Android System WebView: без этого модуль нельзя изолировать от сети": "Update Android System WebView: without this the module cannot be isolated from the network",
   "Модуль закрыт": "The module is closed",
   "Нет такой вкладки": "There is no such tab",
   "Неизвестная команда": "Unknown command",
@@ -578,5 +577,9 @@
   "Код не сходится: связь могли перехватить": "The code does not match: the link may have been intercepted",
   "Устройство не ответило вовремя": "The device did not answer in time",
   "Устройство закрыло связь": "The device closed the link",
-  "доступ в интернет и список его адресов не сходятся": "access to the internet and the list of its addresses do not match"
+  "доступ в интернет и список его адресов не сходятся": "access to the internet and the list of its addresses do not match",
+  "Открытые вкладки": "Open tabs",
+  "Открыто": "Open",
+  "Новая вкладка узла": "New node tab",
+  "Все · {count}": "All · {count}"
 }

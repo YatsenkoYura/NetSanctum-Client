@@ -747,6 +747,17 @@ fn apply_headers(
     }
 }
 
+/// The session cookie, the hidden copy's, or one of a tab on Android: cookies
+/// do not tell ports apart, so each tab names its own (`netsanctum_offline_t3`).
+fn is_session_cookie(name: &str) -> bool {
+    name == SESSION_COOKIE
+        || name == BACKGROUND_COOKIE
+        || name
+            .strip_prefix(SESSION_COOKIE)
+            .and_then(|rest| rest.strip_prefix("_t"))
+            .is_some_and(|tab| !tab.is_empty() && tab.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// Every capability the request carries; at most one belongs to this address.
 fn session_tokens(headers: &axum::http::HeaderMap) -> Vec<String> {
     let Some(cookie_header) = headers
@@ -759,9 +770,9 @@ fn session_tokens(headers: &axum::http::HeaderMap) -> Vec<String> {
         .split(';')
         .filter_map(|part| {
             let (name, value) = part.trim().split_once('=')?;
-            (name == SESSION_COOKIE || name == BACKGROUND_COOKIE).then(|| value.to_owned())
+            is_session_cookie(name).then(|| value.to_owned())
         })
-        .take(4)
+        .take(16)
         .collect()
 }
 
@@ -842,8 +853,21 @@ fn offline_csp() -> &'static str {
 mod tests {
     use crate::nsp2::NspReader;
 
-    use super::{NO_STORE, OfflineAccess, OfflineGateway, SESSION_COOKIE, parse_range};
+    use super::{
+        NO_STORE, OfflineAccess, OfflineGateway, SESSION_COOKIE, is_session_cookie, parse_range,
+    };
     use crate::error::AppError;
+
+    #[test]
+    fn knows_the_cookies_of_tabs() {
+        assert!(is_session_cookie("netsanctum_offline"));
+        assert!(is_session_cookie("netsanctum_background"));
+        assert!(is_session_cookie("netsanctum_offline_t12"));
+        assert!(!is_session_cookie("netsanctum_offline_t"));
+        assert!(!is_session_cookie("netsanctum_offline_tx"));
+        assert!(!is_session_cookie("netsanctum_offline12"));
+        assert!(!is_session_cookie("access_token"));
+    }
 
     #[test]
     fn parses_media_ranges() {

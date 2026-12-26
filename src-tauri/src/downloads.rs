@@ -1518,7 +1518,16 @@ pub async fn open_sealed_nsp_prompted(
 }
 
 #[tauri::command]
-pub async fn lock_nsp_session(state: State<'_, AppState>, container_id: String) -> AppResult<()> {
+pub async fn lock_nsp_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    container_id: String,
+) -> AppResult<()> {
+    // Its tab would only show that nothing is there any more.
+    #[cfg(target_os = "android")]
+    crate::mobile_node::close_tabs(&app, "package", "");
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
     state
         .offline_gateway()
         .await?

@@ -5,6 +5,12 @@
  * the short names here; with no report the Brutal palette stands.
  */
 :root {
+  /* The system bars and cutouts. Android's WebView reports none through env(),
+     so the app sets these itself (NodeViewPlugin.kt, shareInsets). */
+  --ns-inset-top: env(safe-area-inset-top, 0px);
+  --ns-inset-right: env(safe-area-inset-right, 0px);
+  --ns-inset-bottom: env(safe-area-inset-bottom, 0px);
+  --ns-inset-left: env(safe-area-inset-left, 0px);
   --bg: rgb(var(--ns-zinc-950, 9 9 11));
   --tint: rgb(var(--ns-zinc-900, 24 24 27) / 0.5);
   --surface: linear-gradient(var(--tint), var(--tint)), var(--bg);
@@ -398,6 +404,46 @@ input[type="radio"] {
   flex: 1;
 }
 
+/* Android: the tabs of the node view, to come back to from home. */
+.open-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 12px 16px 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.open-tabs .label {
+  flex: none;
+  color: var(--muted);
+  font: 11px var(--mono);
+  text-transform: uppercase;
+}
+
+.open-tabs .chip {
+  flex: none;
+  max-width: 160px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: 12px var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.open-tabs .chip.asleep {
+  color: var(--muted);
+  border-style: dashed;
+}
+
+.open-tabs .chip.all {
+  margin-left: auto;
+}
+
 .note {
   color: var(--muted);
   font-size: 12px;
@@ -439,6 +485,13 @@ input[type="radio"] {
   overflow: hidden;
   display: grid;
   grid-template-rows: 40px minmax(0, 1fr) 26px;
+}
+
+/* A phone or tablet: the content keeps clear of the system bars, and its
+   background goes on under them. */
+.shell.mobile {
+  box-sizing: border-box;
+  padding: var(--ns-inset-top) var(--ns-inset-right) var(--ns-inset-bottom) var(--ns-inset-left);
 }
 
 .top {
@@ -1392,8 +1445,9 @@ input[type="radio"] {
     grid-template-rows: auto minmax(0, 1fr) auto;
   }
 
+  /* The bottom tabs keep clear of the navigation bar themselves. */
   .shell.mobile {
-    padding-top: env(safe-area-inset-top);
+    padding-bottom: 0;
   }
 
   .top {
@@ -1429,7 +1483,7 @@ input[type="radio"] {
   .tabs {
     display: grid;
     grid-template-columns: repeat(var(--tabs, 5), minmax(0, 1fr));
-    padding-bottom: env(safe-area-inset-bottom);
+    padding-bottom: var(--ns-inset-bottom);
     border-top: 1px solid var(--line);
     background: var(--surface);
   }
@@ -1501,7 +1555,7 @@ input[type="radio"] {
   .inspector {
     top: auto;
     left: 0;
-    bottom: calc(59px + env(safe-area-inset-bottom));
+    bottom: calc(59px + var(--ns-inset-bottom));
     width: 100%;
     max-height: 82vh;
     border-top: 1px solid var(--line-strong);
@@ -1519,12 +1573,12 @@ input[type="radio"] {
 
   .scrim {
     align-items: end;
-    padding: 0;
+    padding: 0 0 var(--ns-inset-bottom);
   }
 
   .scrim.top-aligned {
     align-items: start;
-    padding-top: env(safe-area-inset-top);
+    padding-top: var(--ns-inset-top);
   }
 
   .dialog,
@@ -1534,7 +1588,7 @@ input[type="radio"] {
   }
 
   .toast {
-    bottom: calc(72px + env(safe-area-inset-bottom));
+    bottom: calc(72px + var(--ns-inset-bottom));
   }
 }
 

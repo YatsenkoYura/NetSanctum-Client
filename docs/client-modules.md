@@ -303,6 +303,14 @@ Records on the node are plain JSON in its database.
   title only. But **a module with `web` can send out what it knows**, in an
   address. On Android the proxy above covers the whole app, so a module with
   `web` is not behind it.
+- On Android a module opens in a tab, which stays loaded while the person looks
+  at something else. Because the proxy is one for the app, a module held to its
+  own address and a page that needs the network (the node, a module with `web`)
+  are never loaded at once: showing one puts the others to sleep, and they load
+  again when shown. A module held to its address that is loaded next to another
+  one is behind the same proxy, which lets it reach that one's address too; the
+  content policy still holds it to its own. A tab that sleeps loses what its page
+  kept, as a new opening would.
 - A page never learns where a chosen folder is. Links in it are not listed or
   followed, and a folder that holds the client's own data cannot be chosen.
 - A request to the node is checked after its address is resolved, the client

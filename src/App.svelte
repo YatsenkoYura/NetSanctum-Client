@@ -46,6 +46,10 @@
     navigateBack,
     openNode,
     openNodeModule,
+    openTabs as readOpenTabs,
+    focusTab,
+    showTabs,
+    type OpenTab,
     openNspOffline,
     openSealedNspPrompted,
     resetConnection,
@@ -97,6 +101,8 @@
   let rememberWithoutPassword = false;
   let loading = true;
   let mobile = false;
+  /** Android: what is open in the node view, to come back to. */
+  let tabs: OpenTab[] = [];
   let passphraseOverlay = false;
   let transferBusy = "";
   let submitting = false;
@@ -261,6 +267,10 @@
       void openIncomingPackage();
     };
     window.addEventListener("netsanctum-incoming-nsp", handleIncomingNsp);
+    const handleTabs = () => {
+      tabs = readOpenTabs();
+    };
+    window.addEventListener("netsanctum-tabs", handleTabs);
     void initialize();
     return () => {
       for (const stop of [
@@ -278,6 +288,7 @@
       window.removeEventListener("netsanctum-download-request", handleDownloadRequest);
       window.removeEventListener("netsanctum-open-shortcut", handleShortcut);
       window.removeEventListener("netsanctum-incoming-nsp", handleIncomingNsp);
+      window.removeEventListener("netsanctum-tabs", handleTabs);
     };
   });
 
@@ -1301,6 +1312,17 @@
           <div class="alert banner" role="alert">
             <span>{error}</span>
             <button type="button" class="close" aria-label={$t("Скрыть ошибку")} on:click={() => (error = "")}>{@html icon("close")}</button>
+          </div>
+        {/if}
+
+        {#if mobile && tabs.length > 0}
+          <div class="open-tabs" aria-label={$t("Открытые вкладки")}>
+            <span class="label">{$t("Открыто")}</span>
+            {#each tabs as tab (tab.id)}
+              <button type="button" class="chip" class:asleep={tab.asleep} title={tab.kind} on:click={() => void focusTab(tab.id)}>{tab.title}</button>
+            {/each}
+            {#if connected}<button type="button" class="chip" title={$t("Новая вкладка узла")} on:click={() => void openNodeModule("/", true).catch((cause) => (error = describeError(cause)))}>+</button>{/if}
+            <button type="button" class="chip all" on:click={() => void showTabs()}>{$t("Все · {count}", { count: tabs.length })}</button>
           </div>
         {/if}
 

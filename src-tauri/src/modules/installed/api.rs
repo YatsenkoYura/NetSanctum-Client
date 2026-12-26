@@ -112,12 +112,19 @@ impl ModuleApi {
         let Some(app) = &self.app else {
             return false;
         };
-        if self.background || !app.state::<super::Shown>().is(&self.manifest.id) {
+        if self.background {
             return false;
         }
-        // On a phone the view ends when it leaves the screen.
+        // On Android each module has a tab; the plugin knows which is in front.
+        #[cfg(target_os = "android")]
+        {
+            crate::mobile_node::tab_shown(app, &crate::mobile_node::module_tab(&self.manifest.id))
+        }
         #[cfg(not(mobile))]
         {
+            if !app.state::<super::Shown>().is(&self.manifest.id) {
+                return false;
+            }
             let shown = app.state::<crate::state::AppState>().active_view()
                 == crate::state::ActiveView::Offline;
             let window = app.get_window("main");
@@ -126,9 +133,9 @@ impl ModuleApi {
             });
             shown && visible
         }
-        #[cfg(mobile)]
+        #[cfg(all(mobile, not(target_os = "android")))]
         {
-            true
+            app.state::<super::Shown>().is(&self.manifest.id)
         }
     }
 

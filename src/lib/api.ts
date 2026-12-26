@@ -102,8 +102,30 @@ export function openNode(): Promise<void> {
   return invoke("open_node");
 }
 
-export function openNodeModule(modulePath: string): Promise<void> {
-  return invoke("open_node_module", { modulePath });
+export function openNodeModule(modulePath: string, newTab = false): Promise<void> {
+  return invoke("open_node_module", { modulePath, newTab });
+}
+
+/** A tab of the node view on Android, as the plugin lists them. */
+export interface OpenTab {
+  id: number;
+  title: string;
+  kind: string;
+  shown: boolean;
+  asleep: boolean;
+}
+
+export function openTabs(): OpenTab[] {
+  const tabs = (window as unknown as { __NETSANCTUM_TABS__?: OpenTab[] }).__NETSANCTUM_TABS__;
+  return Array.isArray(tabs) ? tabs : [];
+}
+
+export function focusTab(id: number): Promise<boolean> {
+  return invoke("focus_tab", { id });
+}
+
+export function showTabs(): Promise<void> {
+  return invoke("show_tabs");
 }
 
 export function isMobile(): Promise<boolean> {
