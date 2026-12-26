@@ -143,6 +143,8 @@ pub fn needed(method: &Method, parts: &[&str]) -> Option<&'static [Permission]> 
         ["v1", "records", ..] => &[P::Storage],
         ["v1", "sync"] | ["v1", "sync", "lost"] => &[P::Storage, P::Sync],
         ["v1", "web"] => &[P::Web],
+        // Its own packages only, which it made of what the sites gave.
+        ["v1", "web", "downloads"] => &[P::Web, P::PackagesAdd],
         // Choosing a folder, or forgetting it, changes no file.
         ["v1", "folders"] => &[P::FilesRead],
         ["v1", "folders", _] if reads || *method == Method::DELETE => &[P::FilesRead],
@@ -211,11 +213,12 @@ mod tests {
 
     #[test]
     fn what_is_not_supported_opens_nothing() {
-        let paths: [&[&str]; 15] = [
+        let paths: [&[&str]; 16] = [
             &["v1", "module"],
             &["v1", "records", "c"],
             &["v1", "sync"],
             &["v1", "web"],
+            &["v1", "web", "downloads"],
             &["v1", "folders"],
             &["v1", "folders", "id", "file"],
             &["v1", "packages"],

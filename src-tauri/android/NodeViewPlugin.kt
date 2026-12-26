@@ -179,6 +179,8 @@ class WebArgs {
   var command: String = ""
   var maxTabs: Int = 0
   var forget: String = ""
+  /** Where files from the sites go, see WebDownloads; empty refuses them. */
+  var downloads: String = ""
 }
 
 @InvokeArg
@@ -1914,6 +1916,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         // The module's own tab, shown or not: another's are not its business.
         val own = if (args.module.isEmpty()) webTabs
         else tabs.find { it.key == "module:${args.module}" }?.view?.web
+        own?.downloads?.directory = args.downloads.takeIf { it.isNotEmpty() }?.let(::File)
         if (args.command.isNotEmpty()) {
           val open = own ?: throw IllegalStateException("Модуль закрыт")
           open.run(org.json.JSONObject(args.command), args.maxTabs)
@@ -1949,6 +1952,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     private val tabs = ArrayList<Tab>()
     private var active: Int? = null
     private var top = 0
+    val downloads = WebDownloads()
 
     private fun isWeb(uri: Uri): Boolean {
       val host = uri.host ?: return false
@@ -1975,6 +1979,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
           forgetSites(moduleId)
           tabs.forEach { it.view.clearCache(true) }
         }
+        "dismiss" -> downloads.dismiss(command.getString("download"))
         else -> throw IllegalArgumentException("Неизвестная команда")
       }
       arrange()
@@ -2005,6 +2010,11 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         javaScriptCanOpenWindowsAutomatically = false
         setSupportMultipleWindows(false)
         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        BrowserAgent.apply(this)
+      }
+      val cookies = WebViewCompat.getProfile(view).cookieManager
+      view.setDownloadListener { address, agent, disposition, type, _ ->
+        downloads.start(address, agent, disposition, type, cookies.getCookie(address), tab.url)
       }
       view.webViewClient = object : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
@@ -2080,6 +2090,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         )
       }
       return JSObject().apply {
+        put("downloads", downloads.state())
         active?.let { put("active", it) }
         put("tabs", list)
       }

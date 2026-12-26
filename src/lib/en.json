@@ -581,5 +581,13 @@
   "Открытые вкладки": "Open tabs",
   "Открыто": "Open",
   "Новая вкладка узла": "New node tab",
-  "Все · {count}": "All · {count}"
+  "Все · {count}": "All · {count}",
+  "модуль не на экране": "the module is not on the screen",
+  "окно выбора уже открыто": "the dialog is already open",
+  "нет такого пакета загрузок": "there is no such package of downloads",
+  "нет такого файла": "there is no such file",
+  "неверное место файла": "wrong place for the file",
+  "Чтобы сохранять файлы, включите «Добавлять пакеты NSP»": "To save files, switch on “Add NSP packages”",
+  "Слишком много загрузок сразу": "Too many downloads at once",
+  "Связь с сайтом прервалась": "The connection to the site was lost"
 }

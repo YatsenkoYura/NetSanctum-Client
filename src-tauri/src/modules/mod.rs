@@ -126,6 +126,7 @@ pub fn setup(app: &AppHandle, data_dir: &Path) {
     app.manage(installed::Shown::default());
     #[cfg(not(mobile))]
     app.manage(installed::web::WebWindow::default());
+    app.manage(installed::saved::Arriving::default());
     app.manage(Arc::new(installed::grants::Grants::load(data_dir)));
     app.manage(Arc::new(installed::sync::Syncing::default()));
     tauri::async_runtime::spawn(installed::sync::run(app.clone()));

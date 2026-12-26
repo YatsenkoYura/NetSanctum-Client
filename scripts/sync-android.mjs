@@ -24,6 +24,11 @@ const backgroundTarget = resolve(
   androidProject,
   "src/main/java/dev/netsanctum/desktop/BackgroundModules.kt",
 );
+const webDownloadsSource = resolve(root, "src-tauri/android/WebDownloads.kt");
+const webDownloadsTarget = resolve(
+  androidProject,
+  "src/main/java/dev/netsanctum/desktop/WebDownloads.kt",
+);
 const networkSecuritySource = resolve(root, "src-tauri/android/network_security_config.xml");
 const networkSecurityTarget = resolve(androidProject, "src/main/res/xml/network_security_config.xml");
 const manifestPath = resolve(androidProject, "src/main/AndroidManifest.xml");
@@ -38,6 +43,7 @@ await copyFile(source, target);
 await copyFile(activitySource, activityTarget);
 await copyFile(deviceFilesSource, deviceFilesTarget);
 await copyFile(backgroundSource, backgroundTarget);
+await copyFile(webDownloadsSource, webDownloadsTarget);
 await mkdir(dirname(networkSecurityTarget), { recursive: true });
 await copyFile(networkSecuritySource, networkSecurityTarget);
 

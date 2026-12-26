@@ -104,7 +104,7 @@ requests each one covers. The interface shows what the core says.
 | `node.read` | node | `GET` to the paths in the manifest | |
 | `node.write` | node | every other method to the same paths | dangerous |
 | `packages.read` | NSP packages | the list and the files | |
-| `packages.add` | NSP packages | adding; a new revision in place of an old one also takes `packages.delete` | |
+| `packages.add` | NSP packages | adding; a new revision in place of an old one also takes `packages.delete`. With `web`, saving files from sites, see [Downloads](#downloads) | |
 | `packages.delete` | NSP packages | deleting any of them | dangerous |
 | `files.read` | files | choosing folders, reading what is in them | |
 | `files.write` | files | changing and deleting in the chosen folders | dangerous |
@@ -167,8 +167,10 @@ matching status.
 | `GET /_client/v1/packages/<id>` | `packages.read` | the `.nsp` file. A sealed one stays encrypted |
 | `POST /_client/v1/packages?name=<name>` | `packages.add` | adds the `.nsp` in the body: `id`, and `added`, false if it was here already. `name` is the title of a sealed one |
 | `DELETE /_client/v1/packages/<id>` | `packages.delete` | `{}` |
-| `GET /_client/v1/web` | `web` | `tabs` (`id`, `url`, `title`, `loading`) and the `active` one |
+| `GET /_client/v1/web` | `web` | `tabs` (`id`, `url`, `title`, `loading`), the `active` one, `downloads` and `saved`, see [Downloads](#downloads) |
 | `POST /_client/v1/web` | `web` | the same, after a command, see below |
+| `GET /_client/v1/web/downloads` | `web` and `packages.add` | `packages` made of what the sites gave: `id`, `title`, `size`, `added_at`, `main`, `files` (`id`, `name`, `site`, `size`, `mime`, `at`) |
+| `POST /_client/v1/web/downloads` | `web` and `packages.add` | the same, after a command |
 | `GET /_client/v1/folders` | `files.read` | the chosen folders: `id`, `name`, `available` |
 | `POST /_client/v1/folders` | `files.read` | opens the system dialog; the chosen folder, or null. On a phone there is no dialog: `{"name"}` makes a folder in the app's documents |
 | `DELETE /_client/v1/folders/<id>` | `files.read` | forgets the choice, the files stay |
@@ -189,8 +191,8 @@ matching status.
 | `GET /_client/v1/lan/messages?after=<n>` | `lan` | `messages` (`n`, `link`, `data`) after `n`, and `last` |
 
 Commands of the web window: `{"do":"open","url"}`, `{"do":"go","tab","url"}`,
-`back`, `forward`, `reload` and `close` with a `tab`, `{"do":"show","tab","top"}`
-and `{"do":"clear"}`. The sites are drawn over the module's page from `top` CSS
+`back`, `forward`, `reload` and `close` with a `tab`, `{"do":"show","tab","top"}`,
+`{"do":"clear"}` and `{"do":"dismiss","download"}`. The sites are drawn over the module's page from `top` CSS
 pixels down; `"tab": null` gives the module the whole window. Titles, addresses
 and new windows change on their own, so ask for the tabs now and then.
 
@@ -199,7 +201,38 @@ Names of collections and ids are 1-64 letters, digits, `-` and `_`. Make ids wit
 A module keeps up to 256 MiB.
 
 `localStorage` and IndexedDB may be missing and never survive closing the page.
-Service workers, pop-ups and downloads are refused.
+Service workers, pop-ups and downloads of the module's own page are refused.
+
+## Downloads
+
+A file a site gives in the web window goes into an NSP package of the library, one
+for all of them, and never lies on the disk as a file the system would open. It
+takes `web` and `packages.add`; without the second the file is refused.
+
+`downloads` in the answer of `/web` is what is on its way: `id`, `name`, `site`,
+`received` and `total` bytes (`total` is 0 when unknown; on Windows and macOS both
+are), `error`, and `packing` once it is whole. `dismiss` stops one or takes a failed
+one off the list; on Windows and macOS a stopped one still arrives, and is thrown
+away. `saved` grows when the packages have changed by themselves.
+
+Commands to `POST /_client/v1/web/downloads`, with ids of packages and files:
+
+| Command | Does |
+| --- | --- |
+| `{"do":"move","package","files","to"}` | moves files into another of these packages |
+| `{"do":"move","package","files","to":null,"title"}` | splits them off into a new one |
+| `{"do":"remove","package","files"}` | deletes them for good; a package goes with its last file |
+| `{"do":"export","package","file"}` | asks the person where to save the file; on Android it goes to Download/NetSanctum |
+
+A package is written anew with every change, so its `id` changes, and for that time
+it takes its size on the disk twice: very large files are better split off. The
+name and the group given in the library stay. A module sees only the packages made
+of its own downloads. They hold the host a file came from, not its address, which
+may contain a key.
+
+What a site is told about the browser is the engine's own, with two exceptions:
+Android's WebView calls itself the Chrome it is made of, and macOS names Safari,
+since many sites refuse an unknown embedded view.
 
 ## Internet
 
@@ -299,7 +332,7 @@ Records on the node are plain JSON in its database.
 - The session decides whose records are read, so one module cannot name another.
 - A site in the web window has no command of the client either, and cookies
   apart from the node's: `modules/<id>/web`, or a profile of its own on Android.
-  It gets no camera, microphone or download. The module learns its address and
+  It gets no camera or microphone, and its files go only into a package. The module learns its address and
   title only. But **a module with `web` can send out what it knows**, in an
   address. On Android the proxy above covers the whole app, so a module with
   `web` is not behind it.

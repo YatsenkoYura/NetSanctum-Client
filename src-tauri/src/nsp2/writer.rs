@@ -253,6 +253,55 @@ impl NspWriter {
         });
         Ok(())
     }
+    /// Write one resource straight into an unsealed container, uncompressed:
+    /// `feed` hands over the contents piece by piece. Unlike `add_stream` it
+    /// needs no second copy of a large file on the disk or in memory.
+    pub fn add_unsealed(
+        &mut self,
+        url: &str,
+        mime: &str,
+        feed: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        if self.dek.is_some() || url.is_empty() {
+            return Err(NspError::InvalidContainer(
+                "a direct write needs an unsealed container and a resource URL".into(),
+            ));
+        }
+        let offset = self.file.stream_position()?;
+        let mut hasher = Sha256::new();
+        let mut raw_len = 0u64;
+        let file = &mut self.file;
+        feed(&mut |chunk| {
+            file.write_all(chunk)?;
+            hasher.update(chunk);
+            raw_len += chunk.len() as u64;
+            Ok(())
+        })?;
+        let sha256 = format!("{:x}", hasher.finalize());
+        let blob_id = match self.dedup.get(&sha256) {
+            Some(&present) => {
+                self.file.set_len(offset)?;
+                self.file.seek(SeekFrom::Start(offset))?;
+                present
+            }
+            None => {
+                let id = self.blobs.len() as u64;
+                self.blobs.push(BlobMeta {
+                    id,
+                    offset,
+                    stored_len: raw_len,
+                    encoded_len: raw_len,
+                    raw_len,
+                    compression: "none".into(),
+                    chunk_size: 0,
+                    sha256: sha256.clone(),
+                });
+                self.dedup.insert(sha256, id);
+                id
+            }
+        };
+        self.add_entry_alias(url, blob_id, mime, "asset", "content")
+    }
     pub fn add_stream<R: Read>(
         &mut self,
         url: &str,

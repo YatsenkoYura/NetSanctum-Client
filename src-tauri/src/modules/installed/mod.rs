@@ -18,6 +18,7 @@ pub mod package;
 pub mod packages;
 pub mod permissions;
 pub mod records;
+pub mod saved;
 pub mod sync;
 pub mod web;
 
@@ -388,7 +389,7 @@ pub async fn uninstall_module(
     // Android keeps what sites stored outside the module's directory.
     #[cfg(target_os = "android")]
     if with_data {
-        crate::mobile_node::web(&app, "", None, 0, &id).await?;
+        crate::mobile_node::web(&app, "", None, 0, &id, String::new()).await?;
     }
     // Installed again later, it starts switched on like any other.
     settings.set_enabled(&id, true)
