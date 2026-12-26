@@ -66,12 +66,38 @@ internal object BackgroundModules {
    */
   @Volatile var changed: ((then: () -> Unit) -> Unit)? = null
 
+  /**
+   * Set while the compiled-in module `devices` is on: it needs the service but
+   * has no view here. Called when the person presses the notification's button.
+   */
+  private var devicesStopped: (() -> Unit)? = null
+
+  fun holdDevices(context: Context, stopped: (() -> Unit)?) {
+    main.post {
+      devicesStopped = stopped
+      DeviceControl.keepWifi(context, stopped != null)
+      ModuleBackgroundService.update(context)
+    }
+  }
+
+  /** The button of the notification. */
+  fun stopAll(context: Context) {
+    val stopped = devicesStopped
+    devicesStopped = null
+    DeviceControl.keepWifi(context, false)
+    close(null)
+    ModuleBackgroundService.update(context)
+    stopped?.invoke()
+  }
+
   /** `http://127.0.0.1:port` of every copy. */
   fun origins(): List<String> = copies.values.map { it.origin }
 
-  fun titles(): List<String> = copies.values.map { it.title }
+  fun titles(): List<String> =
+    copies.values.map { it.title } +
+      listOfNotNull(devicesStopped?.let { tr("Мои устройства", "My devices") })
 
-  fun isEmpty(): Boolean = copies.isEmpty()
+  fun isEmpty(): Boolean = copies.isEmpty() && devicesStopped == null
 
   fun open(context: Context, id: String, title: String, url: String, origin: String, token: String) {
     main.post {
@@ -232,7 +258,7 @@ class ModuleBackgroundService : Service() {
       startForeground(NOTIFICATION_ID, notification)
     }
     if (intent?.action == ACTION_STOP) {
-      Handler(Looper.getMainLooper()).post { BackgroundModules.close(null) }
+      Handler(Looper.getMainLooper()).post { BackgroundModules.stopAll(this) }
     } else if (BackgroundModules.isEmpty()) {
       finish()
     }

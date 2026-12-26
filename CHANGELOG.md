@@ -4,6 +4,16 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+### Added
+
+- «Мои устройства»: a lasting link between your own devices on one network. They
+  meet once, by a code on both screens, and then find each other by themselves.
+  Each can see the other's battery and free space and control what plays there
+  (pause, tracks, position, volume), as far as the other one allows; everything is
+  off at first. On Android it goes on with the screen off and reaches the players
+  of other apps too; on Linux any player with MPRIS. Players on Windows and macOS
+  cannot be controlled yet.
+
 ## [4.0.0-beta.3] - 2026-12-26
 
 ### Added

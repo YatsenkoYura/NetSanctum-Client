@@ -39,13 +39,38 @@ start with a module's id and an underscore: the router would send it there.
 - **Off means off.** The router refuses every command of a module that is
   switched off, and `stop` ends what it was doing. A command that takes time to
   start something checks `modules::is_enabled` once more when it is done.
-- **Nothing starts by itself.** `setup` only registers state. `prepare` runs at
+- **Nothing starts by itself.** `setup` only registers state. `resume` may go on with
+  what the person switched on and left running (`devices`), and nothing else. `prepare` runs at
   every start, even when the module is off, and only clears leftovers.
 - **Data stays.** Switching a module off does not delete what it saved.
 - **The section stays mounted** while the module is on, so its work goes on when
   another section is on screen.
 - **Trust does not change.** Modules are part of the client and belong to the
   trusted shell. Pages of a node and of offline packages still get no commands.
+
+## `devices`
+
+A lasting link between the person's own devices, in `src-tauri/src/modules/devices/`:
+
+| File | Holds |
+| --- | --- |
+| `store.rs` | `devices.json`: this device's key, the trusted ones and what each may do |
+| `link.rs` | the handshake, the code at the first meeting, questions and answers |
+| `control.rs` | the state of this device and its player, for each platform |
+| `mod.rs` | finding the devices, keeping the links, the commands |
+
+- A device is its key (Noise XX, X25519); its id is the hash of the public half. Two
+  devices trust each other after both people confirm one code while both are adding a
+  device. The code covers the keys. A stranger is hung up on before it is told a name.
+- A right is given on the device it is about, to one other device, and is checked
+  there at every question (`answer` in `link.rs`), so taking it away works at once.
+  To add one: a variant of `Right`, an `Action`, its check in `answer`.
+- The private key is not in the vault: a device has to answer while that is locked.
+  Whoever can read the files of the client can pose as the device.
+- The announcement on the network has the id, so a device can be recognised there.
+- On Android `ModuleBackgroundService` keeps the process, with its notification. For
+  the titles of other apps' players the person gives access to notifications;
+  `MediaTitlesListener` reads none. Without it commands go out as the keys of a headset.
 
 Only modules that are off are stored, in `modules.json` in the data directory,
 so a module that arrives with an update is on.

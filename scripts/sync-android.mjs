@@ -24,6 +24,11 @@ const backgroundTarget = resolve(
   androidProject,
   "src/main/java/dev/netsanctum/desktop/BackgroundModules.kt",
 );
+const deviceControlSource = resolve(root, "src-tauri/android/DeviceControl.kt");
+const deviceControlTarget = resolve(
+  androidProject,
+  "src/main/java/dev/netsanctum/desktop/DeviceControl.kt",
+);
 const networkSecuritySource = resolve(root, "src-tauri/android/network_security_config.xml");
 const networkSecurityTarget = resolve(androidProject, "src/main/res/xml/network_security_config.xml");
 const manifestPath = resolve(androidProject, "src/main/AndroidManifest.xml");
@@ -38,6 +43,7 @@ await copyFile(source, target);
 await copyFile(activitySource, activityTarget);
 await copyFile(deviceFilesSource, deviceFilesTarget);
 await copyFile(backgroundSource, backgroundTarget);
+await copyFile(deviceControlSource, deviceControlTarget);
 await mkdir(dirname(networkSecurityTarget), { recursive: true });
 await copyFile(networkSecuritySource, networkSecurityTarget);
 
@@ -99,6 +105,14 @@ if (!manifest.includes('android:name=".ModuleBackgroundService"')) {
   manifest = manifest.replace(
     "        <provider",
     '        <service\n            android:name=".ModuleBackgroundService"\n            android:exported="false"\n            android:foregroundServiceType="specialUse">\n            <property\n                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"\n                android:value="Runs client modules the user allowed to work in the background" />\n        </service>\n\n        <provider',
+  );
+}
+// The module `devices`: titles of what other apps play. Off until the person
+// allows it in the system settings; it reads no notification.
+if (!manifest.includes('android:name=".MediaTitlesListener"')) {
+  manifest = manifest.replace(
+    "        <provider",
+    '        <service\n            android:name=".MediaTitlesListener"\n            android:exported="false"\n            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">\n            <intent-filter>\n                <action android:name="android.service.notification.NotificationListenerService" />\n            </intent-filter>\n        </service>\n\n        <provider',
   );
 }
 if (!manifest.includes('android:name=".DownloadService"')) {

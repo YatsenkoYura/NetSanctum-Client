@@ -627,3 +627,75 @@ pub fn publish_received_file<R: Runtime>(
         .map_err(|error| AppError::Storage(error.to_string()))?;
     Ok(saved.location)
 }
+
+#[derive(Serialize)]
+struct HoldDevicesPayload {
+    held: bool,
+    stopped: Option<tauri::ipc::Channel<serde_json::Value>>,
+}
+
+/// The service that keeps the process and the Wi-Fi awake for `devices`.
+/// `stopped` runs when the person ends it from the notification.
+pub fn hold_devices<R: Runtime>(
+    app: &AppHandle<R>,
+    held: bool,
+    stopped: impl Fn() + Clone + Send + Sync + 'static,
+) {
+    let Some(plugin) = app.try_state::<MobileNodePlugin<R>>() else {
+        return;
+    };
+    let stopped = held.then(|| {
+        tauri::ipc::Channel::new(move |_| {
+            // Called on Android's main thread, which the work itself waits for.
+            let stopped = stopped.clone();
+            std::thread::spawn(move || stopped());
+            Ok(())
+        })
+    });
+    if let Err(error) = plugin
+        .0
+        .run_mobile_plugin::<()>("holdDevices", HoldDevicesPayload { held, stopped })
+    {
+        eprintln!("devices service: {error}");
+    }
+}
+
+fn ask_device<R: Runtime, T: serde::de::DeserializeOwned>(
+    app: &AppHandle<R>,
+    command: &str,
+    payload: impl Serialize,
+) -> AppResult<T> {
+    app.state::<MobileNodePlugin<R>>()
+        .0
+        .run_mobile_plugin(command, payload)
+        .map_err(|error| AppError::Internal(error.to_string()))
+}
+
+pub fn device_info<R: Runtime>(app: &AppHandle<R>) -> AppResult<crate::modules::devices::Info> {
+    ask_device(app, "deviceInfo", ())
+}
+
+pub fn device_media<R: Runtime>(
+    app: &AppHandle<R>,
+) -> AppResult<Option<crate::modules::devices::Media>> {
+    ask_device(app, "deviceMedia", ()).map(Some)
+}
+
+pub fn device_media_command<R: Runtime>(
+    app: &AppHandle<R>,
+    command: crate::modules::devices::MediaCommand,
+) -> AppResult<()> {
+    ask_device::<_, serde_json::Value>(app, "deviceMediaCommand", command).map(drop)
+}
+
+#[derive(Serialize)]
+struct DeviceSettingsPayload<'a> {
+    open: Option<&'a str>,
+}
+
+pub fn device_settings<R: Runtime>(
+    app: &AppHandle<R>,
+    open: Option<&str>,
+) -> AppResult<crate::modules::devices::Needs> {
+    ask_device(app, "deviceSettings", DeviceSettingsPayload { open })
+}

@@ -48,18 +48,40 @@ pub async fn read_raw<R: AsyncRead + Unpin>(reader: &mut R) -> AppResult<Vec<u8>
     Ok(bytes)
 }
 
-/// Run the handshake. Returns the transport keys and the transcript hash.
+/// A key pair for [`handshake_as`]: the private half, then the public one.
+pub fn generate_keys() -> AppResult<(Vec<u8>, Vec<u8>)> {
+    let params = NOISE_PATTERN.parse().map_err(network)?;
+    let keys = Builder::new(params).generate_keypair().map_err(network)?;
+    Ok((keys.private, keys.public))
+}
+
+/// Run the handshake with keys made for this link alone. Returns the transport
+/// keys and the transcript hash.
 pub async fn handshake<S>(stream: &mut S, initiator: bool) -> AppResult<(TransportState, Vec<u8>)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let (private, _) = generate_keys()?;
+    let (transport, transcript, _) = handshake_as(stream, initiator, &private, PROLOGUE).await?;
+    Ok((transport, transcript))
+}
+
+/// The same with a lasting key of this device. The third value is the public
+/// key of the other side, which it has proved to hold.
+pub async fn handshake_as<S>(
+    stream: &mut S,
+    initiator: bool,
+    private: &[u8],
+    prologue: &[u8],
+) -> AppResult<(TransportState, Vec<u8>, Vec<u8>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let params = NOISE_PATTERN.parse().map_err(network)?;
-    let builder = Builder::new(params);
-    let keys = builder.generate_keypair().map_err(network)?;
-    let builder = builder
-        .local_private_key(&keys.private)
+    let builder = Builder::new(params)
+        .local_private_key(private)
         .map_err(network)?
-        .prologue(PROLOGUE)
+        .prologue(prologue)
         .map_err(network)?;
     let mut state = if initiator {
         builder.build_initiator()
@@ -78,8 +100,12 @@ where
         }
     }
     let transcript = state.get_handshake_hash().to_vec();
+    let theirs = state
+        .get_remote_static()
+        .ok_or_else(|| network("нет ключа устройства"))?
+        .to_vec();
     let transport = state.into_transport_mode().map_err(network)?;
-    Ok((transport, transcript))
+    Ok((transport, transcript, theirs))
 }
 
 fn seal(transport: &mut TransportState, kind: u8, payload: &[u8]) -> AppResult<Vec<u8>> {

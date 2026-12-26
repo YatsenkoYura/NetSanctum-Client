@@ -91,6 +91,7 @@ import androidx.webkit.WebViewFeature
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
@@ -116,6 +117,23 @@ import javax.crypto.spec.GCMParameterSpec
 private var english = false
 
 internal fun tr(russian: String, inEnglish: String): String = if (english) inEnglish else russian
+
+@InvokeArg
+class HoldDevicesArgs {
+  var held: Boolean = false
+  var stopped: Channel? = null
+}
+
+@InvokeArg
+class DeviceMediaArgs {
+  lateinit var act: String
+  var value: Double? = null
+}
+
+@InvokeArg
+class DeviceSettingsArgs {
+  var open: String? = null
+}
 
 @InvokeArg
 class LanguageArgs {
@@ -708,6 +726,54 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       invoke.resolve()
     } catch (error: Exception) {
       invoke.reject("Could not change the multicast lock: ${error.message}")
+    }
+  }
+
+  /** The module `devices` is on or off, see `BackgroundModules.holdDevices`. */
+  @Command
+  fun holdDevices(invoke: Invoke) {
+    val args = invoke.parseArgs(HoldDevicesArgs::class.java)
+    val stopped = args.stopped
+    BackgroundModules.holdDevices(
+      activity.applicationContext,
+      if (args.held) ({ stopped?.send(JSObject()) }) else null,
+    )
+    invoke.resolve()
+  }
+
+  @Command
+  fun deviceInfo(invoke: Invoke) = onDevice(invoke) { DeviceControl.info(activity) }
+
+  @Command
+  fun deviceMedia(invoke: Invoke) =
+    onDevice(invoke) { DeviceControl.media(activity, mediaSession?.controller) }
+
+  @Command
+  fun deviceMediaCommand(invoke: Invoke) {
+    val args = invoke.parseArgs(DeviceMediaArgs::class.java)
+    onDevice(invoke) {
+      DeviceControl.command(activity, mediaSession?.controller, args.act, args.value)
+      JSObject()
+    }
+  }
+
+  @Command
+  fun deviceSettings(invoke: Invoke) {
+    val page = invoke.parseArgs(DeviceSettingsArgs::class.java).open
+    onDevice(invoke) {
+      if (page != null) DeviceControl.openSettings(activity, page)
+      DeviceControl.needs(activity)
+    }
+  }
+
+  /** On the main thread, where the player's state is kept. */
+  private fun onDevice(invoke: Invoke, work: () -> JSObject) {
+    activity.runOnUiThread {
+      try {
+        invoke.resolve(work())
+      } catch (error: Exception) {
+        invoke.reject("${error.message}")
+      }
     }
   }
 

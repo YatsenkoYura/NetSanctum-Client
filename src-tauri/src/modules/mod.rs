@@ -18,12 +18,13 @@ use tauri::{AppHandle, Manager, State, Wry};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
+pub mod devices;
 pub mod installed;
 pub mod lan;
 
 /// Every module of this build. The order is not shown anywhere: the interface
 /// has its own list in `src/modules/index.ts`, with the same ids.
-static MODULES: &[&dyn ClientModule] = &[&lan::LanModule];
+static MODULES: &[&dyn ClientModule] = &[&lan::LanModule, &devices::DevicesModule];
 
 pub trait ClientModule: Sync {
     /// Lowercase letters and digits; also the prefix of the module's commands.
@@ -36,6 +37,10 @@ pub trait ClientModule: Sync {
     /// Put the module's state into the app. Nothing may start working here: a
     /// module begins when the person asks it to.
     fn setup(&self, app: &AppHandle);
+
+    /// The client started with the module on, or it was switched on again: go on
+    /// with what the person left running, if the module has such a thing.
+    fn resume(&self, _app: &AppHandle) {}
 
     /// Run one of the module's commands; `false` if there is no such command.
     fn handle(&self, invoke: Invoke<Wry>) -> bool;
@@ -132,6 +137,9 @@ pub fn setup(app: &AppHandle, data_dir: &Path) {
     tauri::async_runtime::spawn(installed::background::start_all(app.clone()));
     for module in MODULES {
         module.setup(app);
+        if is_enabled(app, module.id()) {
+            module.resume(app);
+        }
     }
 }
 
@@ -203,7 +211,7 @@ pub async fn set_module_enabled(
             installed::background::stop(&app, &id).await;
         }
         (None, true) => installed::background::start(&app, &id).await,
-        (Some(_), true) => {}
+        (Some(module), true) => module.resume(&app),
     }
     Ok(())
 }

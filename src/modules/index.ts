@@ -1,9 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
+import { devicesModule } from "./devices";
 import { lanModule } from "./lan";
 import type { ClientModule } from "./types";
 
 /** Every module compiled into this build, in the order of the menu. */
-export const clientModules: ClientModule[] = [lanModule];
+export const clientModules: ClientModule[] = [lanModule, devicesModule];
 
 /** One line of the standard. It is written in the core, `permissions.rs`. */
 export interface PermissionInfo {
