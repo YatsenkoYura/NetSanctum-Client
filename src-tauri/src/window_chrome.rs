@@ -13,7 +13,7 @@ use tauri::{
 use crate::error::{AppError, AppResult};
 use crate::i18n::tr;
 use crate::modules::installed::web;
-use crate::state::{ActiveView, AppState};
+use crate::state::AppState;
 
 /// The height of the shell's tab strip over a page, in CSS pixels.
 pub const STRIP: f64 = 40.0;
@@ -195,7 +195,6 @@ pub fn show(app: &AppHandle, label: &str) -> AppResult<()> {
     if let Some(left) = left {
         leave(app, left);
     }
-    set_view(app, label);
     layout(app);
     if let Some(webview) = app.get_webview(label) {
         let _ = webview.set_focus();
@@ -328,22 +327,6 @@ pub fn close_kind(app: &AppHandle, kind: &Kind) {
     for id in ids {
         close(app, id);
     }
-}
-
-fn set_view(app: &AppHandle, label: &str) {
-    let view = with(app, |inner| {
-        match inner
-            .tabs
-            .iter()
-            .find(|tab| tab.label == label)
-            .map(|tab| &tab.kind)
-        {
-            Some(Kind::Node) => ActiveView::Node,
-            Some(_) => ActiveView::Offline,
-            None => ActiveView::Desktop,
-        }
-    });
-    app.state::<AppState>().set_active_view(view);
 }
 
 /// Tell the shell what is open, for its strip and its home screen.
@@ -504,7 +487,6 @@ pub fn resize_content_webviews(app: &AppHandle, _size: PhysicalSize<u32>) {
 /// The home screen, with every tab kept.
 pub fn show_home(app: &AppHandle) {
     let left = with(app, |inner| inner.active.take());
-    app.state::<AppState>().set_active_view(ActiveView::Desktop);
     if let Some(left) = left {
         leave(app, left);
     }

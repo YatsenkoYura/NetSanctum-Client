@@ -33,13 +33,6 @@ pub enum ConnectionStatus {
     CredentialsInvalid,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum ActiveView {
-    Desktop,
-    Node,
-    Offline,
-}
-
 #[derive(Clone, Debug, Serialize)]
 pub struct ConnectionState {
     status: ConnectionStatus,
@@ -79,7 +72,6 @@ pub struct AppState {
     operation_sequence: AtomicU64,
     package_operations: Mutex<HashMap<(String, String), u64>>,
     offline_gateway: tokio::sync::OnceCell<crate::offline_gateway::OfflineGateway>,
-    active_view: Mutex<ActiveView>,
     session_generation: AtomicU64,
     tray_available: AtomicBool,
 }
@@ -118,7 +110,6 @@ impl AppState {
             operation_sequence: AtomicU64::new(1),
             package_operations: Mutex::new(HashMap::new()),
             offline_gateway: tokio::sync::OnceCell::new(),
-            active_view: Mutex::new(ActiveView::Desktop),
             session_generation: AtomicU64::new(1),
             tray_available: AtomicBool::new(false),
         })
@@ -486,19 +477,6 @@ impl AppState {
         self.offline_gateway
             .get_or_try_init(|| crate::offline_gateway::OfflineGateway::start(&self.data_dir))
             .await
-    }
-
-    pub fn set_active_view(&self, view: ActiveView) {
-        if let Ok(mut active) = self.active_view.lock() {
-            *active = view;
-        }
-    }
-
-    pub fn active_view(&self) -> ActiveView {
-        self.active_view
-            .lock()
-            .map(|active| *active)
-            .unwrap_or(ActiveView::Desktop)
     }
 
     async fn restore_connection(&self, master_token: &str) -> ConnectionState {
