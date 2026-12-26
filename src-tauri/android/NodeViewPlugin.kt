@@ -1878,7 +1878,8 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     val args = invoke.parseArgs(TabArgs::class.java)
     activity.runOnUiThread {
       val closing = tabs.filter {
-        (args.key.isNotEmpty() && it.key == args.key) ||
+        (args.id != 0 && it.id == args.id) ||
+          (args.key.isNotEmpty() && it.key == args.key) ||
           (args.prefix.isNotEmpty() && it.key.startsWith(args.prefix))
       }
       val wasShown = closing.any { it === shownTab }

@@ -114,6 +114,7 @@ impl Drop for Running {
 struct Inner {
     module: String,
     /// Of the multicast lock on Android: the page and its hidden copy apart.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     holder: String,
     name: String,
     allowed: Allowed,

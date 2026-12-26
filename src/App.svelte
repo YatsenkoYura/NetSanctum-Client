@@ -49,7 +49,10 @@
     openTabs as readOpenTabs,
     focusTab,
     showTabs,
+    closeTab,
+    chromeAction,
     type OpenTab,
+    type TabListing,
     openNspOffline,
     openSealedNspPrompted,
     resetConnection,
@@ -101,8 +104,13 @@
   let rememberWithoutPassword = false;
   let loading = true;
   let mobile = false;
-  /** Android: what is open in the node view, to come back to. */
+  /** What is open in tabs, to come back to. */
   let tabs: OpenTab[] = [];
+  /** Desktop: the tab in front. The shell is then only the strip over it. */
+  let activeTab: number | null = null;
+  $: frontTab = tabs.find((tab) => tab.id === activeTab);
+  const tabKinds: Record<string, string> = { node: "Узел", package: "Пакет", module: "Модуль" };
+  const kindOf = (tab: OpenTab) => $t(tabKinds[tab.kind] ?? tab.kind);
   let passphraseOverlay = false;
   let transferBusy = "";
   let submitting = false;
@@ -209,6 +217,10 @@
       vaultExists = true;
       nodeUrl = connection.node_url ?? "";
     });
+    const unlistenTabs = listen<TabListing>("tabs-changed", (event) => {
+      tabs = event.payload.tabs;
+      activeTab = event.payload.active;
+    });
     const unlistenLibrary = listen("library-updated", () => {
       void reloadPackages();
     });
@@ -276,6 +288,7 @@
       for (const stop of [
         unlisten,
         unlistenLibrary,
+        unlistenTabs,
         unlistenDownload,
         unlistenPromptOpen,
         unlistenPromptClose,
@@ -474,6 +487,10 @@
         forgetLocalNode();
       },
     });
+  }
+
+  function newNodeTab() {
+    void openNodeModule("/", true).catch((cause) => (error = describeError(cause)));
   }
 
   function resetVault() {
@@ -1148,6 +1165,22 @@
 
   function onKey(event: KeyboardEvent) {
     if (passphraseOverlay) return;
+    // The same keys as in a page (`window_chrome::TAB_KEYS_SCRIPT`).
+    if (!mobile && (event.ctrlKey || event.metaKey) && !event.altKey && tabs.length > 0) {
+      const key = event.key;
+      const action =
+        key === "Tab" ? (event.shiftKey ? "previous-tab" : "next-tab")
+        : key === "PageDown" ? "next-tab"
+        : key === "PageUp" ? "previous-tab"
+        : /^[1-9]$/.test(key) ? `tab-${key}`
+        : (key === "w" || key === "W") && activeTab !== null ? "close-tab"
+        : "";
+      if (action) {
+        event.preventDefault();
+        void chromeAction(action);
+        return;
+      }
+    }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
       event.preventDefault();
       void openPalette();
@@ -1202,6 +1235,34 @@
 </svelte:head>
 
 <svelte:window on:keydown={onKey} />
+
+{#if !mobile && frontTab}
+  <!-- Over a page the shell is only this strip: the page is below it. -->
+  <div class="tab-strip" role="tablist" aria-label={$t("Открытые вкладки")}>
+    <button type="button" class="tool" title={$t("Домой")} aria-label={$t("Домой")} on:click={() => void chromeAction("home")}>NC</button>
+    <button type="button" class="tool" title={$t("Назад")} aria-label={$t("Назад")} on:click={() => void chromeAction("back")}>←</button>
+    <div class="strip-tabs">
+      {#each tabs as tab (tab.id)}
+        <div class="strip-tab" class:on={tab.id === activeTab} role="tab" aria-selected={tab.id === activeTab} title="{kindOf(tab)}: {tab.title}">
+          <button type="button" class="name" on:click={() => void focusTab(tab.id)} on:auxclick={(event) => event.button === 1 && void closeTab(tab.id)}>
+            <i class="kind {tab.kind}"></i>{tab.title}
+          </button>
+          <button type="button" class="x" title={$t("Закрыть вкладку")} aria-label={$t("Закрыть вкладку")} on:click={() => void closeTab(tab.id)}>×</button>
+        </div>
+      {/each}
+      <button type="button" class="tool plus" title={$t("Новая вкладка")} aria-label={$t("Новая вкладка")} on:click={() => void chromeAction("new-tab")}>+</button>
+    </div>
+    <div class="grow" data-tauri-drag-region on:dblclick={() => appWindow.toggleMaximize()}></div>
+    {#if frontTab.kind === "package"}
+      <button type="button" class="tool" title={$t("Забыть ключи sealed-пакетов")} on:click={() => void chromeAction("lock-sealed")}>LOCK</button>
+    {/if}
+    <div class="win">
+      <button type="button" title={$t("Свернуть")} aria-label={$t("Свернуть")} on:click={() => appWindow.minimize()}>−</button>
+      <button type="button" title={$t("Развернуть")} aria-label={$t("Развернуть")} on:click={() => appWindow.toggleMaximize()}>□</button>
+      <button type="button" class="hide" title={$t("Скрыть в трей")} aria-label={$t("Скрыть в трей")} on:click={() => hideToTray()}>×</button>
+    </div>
+  </div>
+{/if}
 
 <div class="shell" class:mobile>
   <header class="top" data-tauri-drag-region>
@@ -1315,14 +1376,14 @@
           </div>
         {/if}
 
-        {#if mobile && tabs.length > 0}
+        {#if tabs.length > 0}
           <div class="open-tabs" aria-label={$t("Открытые вкладки")}>
             <span class="label">{$t("Открыто")}</span>
             {#each tabs as tab (tab.id)}
-              <button type="button" class="chip" class:asleep={tab.asleep} title={tab.kind} on:click={() => void focusTab(tab.id)}>{tab.title}</button>
+              <button type="button" class="chip" class:asleep={tab.asleep} title={kindOf(tab)} on:click={() => void focusTab(tab.id)}>{tab.title}</button>
             {/each}
-            {#if connected}<button type="button" class="chip" title={$t("Новая вкладка узла")} on:click={() => void openNodeModule("/", true).catch((cause) => (error = describeError(cause)))}>+</button>{/if}
-            <button type="button" class="chip all" on:click={() => void showTabs()}>{$t("Все · {count}", { count: tabs.length })}</button>
+            {#if connected}<button type="button" class="chip" title={$t("Новая вкладка узла")} on:click={newNodeTab}>+</button>{/if}
+            {#if mobile}<button type="button" class="chip all" on:click={() => void showTabs()}>{$t("Все · {count}", { count: tabs.length })}</button>{/if}
           </div>
         {/if}
 

@@ -581,5 +581,9 @@
   "Открытые вкладки": "Open tabs",
   "Открыто": "Open",
   "Новая вкладка узла": "New node tab",
-  "Все · {count}": "All · {count}"
+  "Все · {count}": "All · {count}",
+  "Домой": "Home",
+  "Закрыть вкладку": "Close the tab",
+  "Новая вкладка": "New tab",
+  "Забыть ключи sealed-пакетов": "Forget the keys of sealed packages"
 }

@@ -4,6 +4,19 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+### Added
+
+- Desktop: tabs. The node (in as many tabs as you like), an offline package and each
+  installed module open in tabs of their own, in a strip at the top of the window
+  that the client draws instead of each page's header. Ctrl+Tab, Ctrl+Shift+Tab,
+  Ctrl+PageUp/PageDown, Ctrl+1…9 and Ctrl+W work in any page, a middle click
+  closes a tab, Ctrl+T and + go home, where the open tabs are listed too. A module
+  that may use the microphone, the camera or the location closes when it is left.
+
+### Fixed
+
+- CI: a field used only on Android no longer fails the desktop lint.
+
 ## [4.0.0-beta.3] - 2026-12-26
 
 ### Added

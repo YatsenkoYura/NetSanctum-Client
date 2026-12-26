@@ -303,6 +303,9 @@ Records on the node are plain JSON in its database.
   title only. But **a module with `web` can send out what it knows**, in an
   address. On Android the proxy above covers the whole app, so a module with
   `web` is not behind it.
+- On the desktop each module has a tab, and a view, of its own; its web window
+  belongs to that tab and is shown only with it. Only one module's web pages are
+  open at a time.
 - On Android a module opens in a tab, which stays loaded while the person looks
   at something else. Because the proxy is one for the app, a module held to its
   own address and a page that needs the network (the node, a module with `web`)

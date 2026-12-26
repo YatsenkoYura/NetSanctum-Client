@@ -591,6 +591,131 @@ input[type="radio"] {
   color: var(--bad);
 }
 
+/* Desktop: over a page the shell's view is 40px high and shows only this. */
+.tab-strip {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 1000;
+  display: flex;
+  align-items: stretch;
+  height: 40px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  user-select: none;
+}
+
+.tab-strip button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.tab-strip .tool {
+  min-width: 40px;
+  padding: 0 12px;
+  border-right: 1px solid var(--line);
+  font: 700 11px var(--mono);
+}
+
+.tab-strip .tool:hover {
+  color: var(--accent);
+  background: var(--card);
+}
+
+.tab-strip .strip-tabs {
+  display: flex;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tab-strip .strip-tab {
+  display: flex;
+  align-items: stretch;
+  flex: 0 1 190px;
+  min-width: 96px;
+  border-right: 1px solid var(--line);
+}
+
+.tab-strip .strip-tab.on {
+  background: var(--card);
+  box-shadow: inset 0 -2px var(--accent);
+}
+
+.tab-strip .strip-tab .name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  padding: 0 4px 0 12px;
+  overflow: hidden;
+  font-size: 13px;
+  text-align: left;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tab-strip .strip-tab.on .name {
+  color: var(--fg);
+}
+
+.tab-strip .kind {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.tab-strip .kind.package {
+  background: var(--muted);
+}
+
+.tab-strip .kind.module {
+  border: 1px solid var(--accent);
+  background: transparent;
+}
+
+.tab-strip .strip-tab .x {
+  width: 28px;
+  opacity: 0.6;
+}
+
+.tab-strip .strip-tab .x:hover {
+  color: var(--bad);
+  opacity: 1;
+}
+
+.tab-strip .plus {
+  border-right: 0;
+}
+
+.tab-strip .grow {
+  flex: 1;
+  min-width: 24px;
+}
+
+.tab-strip .win {
+  display: flex;
+}
+
+.tab-strip .win button {
+  width: 44px;
+  border-left: 1px solid var(--line);
+}
+
+.tab-strip .win button:hover {
+  color: var(--fg);
+  background: var(--card);
+}
+
+.tab-strip .win button.hide:hover {
+  color: var(--bad);
+}
+
 .loading {
   display: grid;
   place-items: center;

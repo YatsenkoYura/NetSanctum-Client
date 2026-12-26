@@ -100,7 +100,7 @@ mod platform {
 
     /// The view closes its tabs with itself, and it covers the settings: no
     /// switch can be touched while it is open.
-    pub fn close_all(_app: &AppHandle) {}
+    pub fn close_for(_app: &AppHandle, _module: &str) {}
 }
 
 #[cfg(all(mobile, not(target_os = "android")))]
@@ -115,7 +115,7 @@ mod platform {
         Ok(Tabs::default())
     }
 
-    pub fn close_all(_: &AppHandle) {}
+    pub fn close_for(_: &AppHandle, _: &str) {}
 }
 
 #[cfg(not(mobile))]
@@ -127,7 +127,7 @@ mod platform {
     use tauri::{LogicalPosition, LogicalSize, Manager, Rect, Webview, WebviewBuilder, WebviewUrl};
 
     use super::*;
-    use crate::state::{ActiveView, AppState};
+    use crate::state::AppState;
 
     #[derive(Default)]
     struct State {
@@ -172,66 +172,20 @@ mod platform {
         });
     }
 
-    #[cfg(target_os = "linux")]
-    const PAGE: &str = "netsanctum-module";
-    #[cfg(target_os = "linux")]
-    const TAB: &str = "netsanctum-web";
-
-    /// On Linux the views of a window are packed one under another and share its
-    /// height, whatever bounds they are given. So once the box has laid them
-    /// out, the module's page and the seen tab are put where they belong. The
-    /// two are told apart by their names; the box needs this only once.
-    #[cfg(target_os = "linux")]
-    fn lay_out(app: &AppHandle) {
-        use gtk::prelude::*;
-        let Some(page) = app.get_webview("offline") else {
-            return;
-        };
-        let app = app.clone();
-        let _ = page.with_webview(move |platform| {
-            let page = platform.inner();
-            let stack = page
-                .parent()
-                .and_then(|parent| parent.downcast::<gtk::Box>().ok());
-            let Some(stack) = stack else {
-                return;
-            };
-            page.set_widget_name(PAGE);
-            if stack.widget_name() != PAGE {
-                stack.set_widget_name(PAGE);
-                stack.connect_size_allocate(move |stack, area| {
-                    let seen = |name: &str| {
-                        let mut children = stack.children().into_iter();
-                        children.find(|child| child.is_visible() && child.widget_name() == name)
-                    };
-                    let (Some(page), Some(tab)) = (seen(PAGE), seen(TAB)) else {
-                        return;
-                    };
-                    let top = with(&app, |state| state.top).round() as i32;
-                    let top = top.clamp(1, (area.height() - 1).max(1));
-                    let (x, y, width) = (area.x(), area.y(), area.width());
-                    page.size_allocate(&gtk::Allocation::new(x, y, width, area.height()));
-                    tab.size_allocate(&gtk::Allocation::new(
-                        x,
-                        y + top,
-                        width,
-                        (area.height() - top).max(1),
-                    ));
-                    // Over the page, which goes on under it.
-                    if let Some(window) = tab.window() {
-                        window.raise();
-                    }
-                });
-            }
-            stack.queue_resize();
-        });
+    /// How far below the top of the module's page the seen tab begins.
+    pub fn top(app: &AppHandle) -> f64 {
+        with(app, |state| state.top)
     }
 
-    /// Put the seen tab in its place and hide the others. Outside the module's
-    /// own view all are hidden.
+    /// Put the seen tab in its place and hide the others. Unless the module's
+    /// own tab is in front, all are hidden.
     pub fn arrange(app: &AppHandle) {
-        let open = app.state::<AppState>().active_view() == ActiveView::Offline;
-        let (top, shown) = with(app, |state| (state.top, state.shown.clone()));
+        let (owner, top, shown) = with(app, |state| {
+            (state.module.clone(), state.top, state.shown.clone())
+        });
+        let open = !owner.is_empty()
+            && crate::window_chrome::active_label(app)
+                == Some(crate::window_chrome::module_label(&owner));
         let Some(window) = app.get_window("main") else {
             return;
         };
@@ -239,26 +193,29 @@ mod platform {
             return;
         };
         let size = size.to_logical::<f64>(scale);
+        let start = crate::window_chrome::STRIP + top;
         for tab in &shown.tabs {
             let Some(webview) = app.get_webview(&label(tab.id)) else {
                 continue;
             };
-            if open && shown.active == Some(tab.id) && top < size.height {
+            if open && shown.active == Some(tab.id) && start < size.height {
                 let _ = webview.set_bounds(Rect {
-                    position: LogicalPosition::new(0.0, top).into(),
-                    size: LogicalSize::new(size.width, size.height - top).into(),
+                    position: LogicalPosition::new(0.0, start).into(),
+                    size: LogicalSize::new(size.width, size.height - start).into(),
                 });
                 let _ = webview.show();
             } else {
                 let _ = webview.hide();
             }
         }
-        #[cfg(target_os = "linux")]
-        lay_out(app);
     }
 
-    pub fn close_all(app: &AppHandle) {
+    /// The module's tab is closed: so are the pages it opened.
+    pub fn close_for(app: &AppHandle, module: &str) {
         let tabs = with(app, |state| {
+            if state.module != module {
+                return Tabs::default();
+            }
             state.module.clear();
             state.top = 0.0;
             std::mem::take(&mut state.shown)
@@ -277,11 +234,13 @@ mod platform {
             .ok_or_else(|| internal("главное окно не найдено"))?;
         let profile: PathBuf =
             super::super::directory(app.state::<AppState>().data_dir(), module)?.join("web");
+        // One module's pages at a time: another's go when this one opens some.
+        let owner = with(app, |state| state.module.clone());
+        if owner != module {
+            close_for(app, &owner);
+        }
         let id = with(app, |state| {
-            if state.module != module {
-                // Tabs of another module are closed when that one is.
-                state.module = module.to_owned();
-            }
+            state.module = module.to_owned();
             if state.shown.tabs.len() >= MAX_TABS {
                 return Err(AppError::InvalidModule("слишком много вкладок".into()));
             }
@@ -336,7 +295,10 @@ mod platform {
                 #[cfg(target_os = "linux")]
                 webview
                     .with_webview(|platform| {
-                        gtk::prelude::WidgetExt::set_widget_name(&platform.inner(), TAB);
+                        gtk::prelude::WidgetExt::set_widget_name(
+                            &platform.inner(),
+                            crate::window_chrome::WEB,
+                        );
                     })
                     .map_err(internal)?;
                 crate::offline_view::answer_devices(&webview, Default::default())
@@ -419,8 +381,8 @@ mod platform {
 }
 
 #[cfg(not(mobile))]
-pub use platform::{WebWindow, arrange};
-pub use platform::{close_all, tabs};
+pub use platform::{WebWindow, arrange, top};
+pub use platform::{close_for, tabs};
 
 pub async fn run(app: &AppHandle, module: &str, command: Command) -> AppResult<Tabs> {
     command.check()?;
