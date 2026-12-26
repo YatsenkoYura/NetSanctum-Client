@@ -46,6 +46,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.PermissionRequest
@@ -108,7 +109,7 @@ import javax.crypto.spec.GCMParameterSpec
 @Volatile
 private var english = false
 
-private fun tr(russian: String, inEnglish: String): String = if (english) inEnglish else russian
+internal fun tr(russian: String, inEnglish: String): String = if (english) inEnglish else russian
 
 @InvokeArg
 class LanguageArgs {
@@ -132,6 +133,25 @@ class OpenNodeArgs {
   var web: Boolean = false
   /** It may hear the microphone; the system still asks for the app itself. */
   var microphone: Boolean = false
+  /** It may see through the camera, the same way. */
+  var camera: Boolean = false
+  /** It may know where the device is, the same way. */
+  var location: Boolean = false
+}
+
+@InvokeArg
+class BackgroundArgs {
+  lateinit var id: String
+  lateinit var title: String
+  lateinit var url: String
+  lateinit var origin: String
+  lateinit var cookieValue: String
+}
+
+@InvokeArg
+class CloseBackgroundArgs {
+  /** Empty for every one. */
+  var id: String = ""
 }
 
 @InvokeArg
@@ -204,6 +224,11 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
   private var setActiveNodePipMode: ((Boolean) -> Unit)? = null
   private var notificationPermissionRequested = false
   private var pendingAudioRequest: PermissionRequest? = null
+  private var pendingLocation: Pair<String, GeolocationPermissions.Callback>? = null
+  /** The address of the module on the screen, if it is held to it. */
+  private var foregroundProxy: String? = null
+  /** What is on the screen needs the network: the node, or a module with `web`. */
+  private var foregroundNeedsNet = false
   private var pendingShortcutNode: String? = null
   private var pendingShortcutModule: String? = null
   private var pendingShortcutTitle: String? = null
@@ -260,6 +285,8 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
   override fun load(webView: WebView) {
     shellWebView = webView
     activePlugin = WeakReference(this)
+    BackgroundModules.changed = { then -> activity.runOnUiThread { applyProxy(then) } }
+    BackgroundModules.attachAll(activity)
     createNotificationChannels()
     captureShortcut(activity.intent)
     captureIncomingNsp(activity.intent)
@@ -650,6 +677,57 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  /** A hidden copy of an installed module, see `BackgroundModules`. */
+  @Command
+  fun openBackground(invoke: Invoke) {
+    val args = invoke.parseArgs(BackgroundArgs::class.java)
+    val url = Uri.parse(args.url)
+    val origin = Uri.parse(args.origin)
+    if (
+      url.scheme != "http" || url.host != "127.0.0.1" ||
+      origin.scheme != "http" || origin.host != "127.0.0.1" || origin.port != url.port ||
+      args.cookieValue.isEmpty() ||
+      args.cookieValue.any { it == ';' || it == '\r' || it == '\n' || it == ' ' }
+    ) {
+      invoke.reject("Invalid background module")
+      return
+    }
+    BackgroundModules.open(activity, args.id, args.title, args.url, args.origin, args.cookieValue)
+    invoke.resolve()
+  }
+
+  @Command
+  fun closeBackground(invoke: Invoke) {
+    val args = invoke.parseArgs(CloseBackgroundArgs::class.java)
+    BackgroundModules.close(args.id.ifEmpty { null })
+    invoke.resolve()
+  }
+
+  /**
+   * The app has one proxy override for all its views. It holds the module on
+   * the screen and the hidden copies to their own addresses, which connect
+   * directly while anything else goes to a gateway that refuses it. It is off
+   * while the node or a module with `web` is on the screen: they need the
+   * network, and the hidden copies then have only their content policy.
+   */
+  private fun applyProxy(then: () -> Unit) {
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+      then()
+      return
+    }
+    val origins = listOfNotNull(foregroundProxy) + BackgroundModules.origins()
+    val controller = ProxyController.getInstance()
+    if (foregroundNeedsNet || origins.isEmpty()) {
+      controller.clearProxyOverride({ activity.runOnUiThread(it) }, { then() })
+      return
+    }
+    val config = ProxyConfig.Builder().addProxyRule(origins.first())
+    for (origin in origins) {
+      Uri.parse(origin).encodedAuthority?.let { config.addBypassRule(it) }
+    }
+    controller.setProxyOverride(config.build(), { activity.runOnUiThread(it) }, { then() })
+  }
+
   @Command
   fun setLanguage(invoke: Invoke) {
     english = invoke.parseArgs(LanguageArgs::class.java).language == "en"
@@ -877,6 +955,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         javaScriptEnabled = true
         domStorageEnabled = !args.restricted
         mediaPlaybackRequiresUserGesture = false
+        setGeolocationEnabled(args.restricted && args.location)
         useWideViewPort = true
         loadWithOverviewMode = false
         textZoom = 100
@@ -954,29 +1033,73 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         ): Boolean = showNodeFileChooser(filePathCallback, fileChooserParams)
 
         override fun onPermissionRequest(request: PermissionRequest) {
-          // The microphone (Vault voice notes, a module allowed to) and nothing else.
-          val audioOnly = request.resources.isNotEmpty() &&
-            request.resources.all { it == PermissionRequest.RESOURCE_AUDIO_CAPTURE }
-          if ((args.restricted && !args.microphone) || !audioOnly) {
+          // The microphone (Vault voice notes, a module allowed to), the camera
+          // of a module allowed to, and nothing else. A request for both is
+          // refused whole unless both are allowed.
+          val resources = request.resources
+          val allowed = resources.isNotEmpty() && resources.all {
+            when (it) {
+              PermissionRequest.RESOURCE_AUDIO_CAPTURE -> !args.restricted || args.microphone
+              PermissionRequest.RESOURCE_VIDEO_CAPTURE -> args.restricted && args.camera
+              else -> false
+            }
+          }
+          if (!allowed) {
             request.deny()
             return
           }
           // A WebView grant means nothing until the app itself holds
-          // RECORD_AUDIO, which is a runtime permission: ask once, and answer
-          // the page when the user has decided.
-          if (ActivityCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-          ) {
-            request.grant(request.resources)
+          // RECORD_AUDIO or CAMERA, which are runtime permissions: ask once,
+          // and answer the page when the user has decided.
+          val missing = resources
+            .map {
+              if (it == PermissionRequest.RESOURCE_VIDEO_CAPTURE) Manifest.permission.CAMERA
+              else Manifest.permission.RECORD_AUDIO
+            }
+            .distinct()
+            .filter {
+              ActivityCompat.checkSelfPermission(activity, it) != PackageManager.PERMISSION_GRANTED
+            }
+          if (missing.isEmpty()) {
+            request.grant(resources)
             return
           }
           pendingAudioRequest?.deny()
           pendingAudioRequest = request
           ActivityCompat.requestPermissions(
             activity,
-            arrayOf(Manifest.permission.RECORD_AUDIO),
+            missing.toTypedArray(),
             AUDIO_PERMISSION_REQUEST,
           )
+        }
+
+        override fun onGeolocationPermissionsShowPrompt(
+          origin: String,
+          callback: GeolocationPermissions.Callback,
+        ) {
+          // Only a module allowed to, and only for this opening: nothing is kept.
+          if (!args.restricted || !args.location) {
+            callback.invoke(origin, false, false)
+            return
+          }
+          val wanted = arrayOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+          )
+          if (wanted.any {
+              ActivityCompat.checkSelfPermission(activity, it) == PackageManager.PERMISSION_GRANTED
+            }
+          ) {
+            callback.invoke(origin, true, false)
+            return
+          }
+          pendingLocation?.let { (previous, answer) -> answer.invoke(previous, false, false) }
+          pendingLocation = origin to callback
+          ActivityCompat.requestPermissions(activity, wanted, LOCATION_PERMISSION_REQUEST)
+        }
+
+        override fun onGeolocationPermissionsHidePrompt() {
+          pendingLocation = null
         }
 
         override fun onJsAlert(view: WebView, url: String, message: String, result: JsResult): Boolean {
@@ -1147,10 +1270,10 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         webTabs = null
         if (args.restricted) {
           WebStorage.getInstance().deleteOrigin(mediaOrigin)
-          if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-            ProxyController.getInstance().clearProxyOverride({ it.run() }, {})
-          }
         }
+        foregroundProxy = null
+        foregroundNeedsNet = false
+        applyProxy {}
         (container.parent as? ViewGroup)?.removeView(container)
         webView.destroy()
         showSystemBars()
@@ -1174,18 +1297,15 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       if (args.web) webTabs = WebTabs(page, args.moduleId)
       // A module that may open the web gains nothing from a connection of its
       // own page, and the override would cut off its tabs as well.
-      if (!args.restricted || args.web) {
-        webView.loadUrl(args.nodeUrl)
-      } else if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+      val isolated = args.restricted && !args.web
+      if (!isolated || WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
         // The content policy does not cover everything that opens a connection
         // (`<link rel="preconnect">`). With the module's own address as the
         // proxy, a page has nowhere else to connect to. The override is for the
-        // whole app, but no other view is open now, and the shell needs none.
-        ProxyController.getInstance().setProxyOverride(
-          ProxyConfig.Builder().addProxyRule(mediaOrigin).build(),
-          { activity.runOnUiThread(it) },
-          { if (activeNodeContainer === container) webView.loadUrl(args.nodeUrl) },
-        )
+        // whole app: see `applyProxy`. The shell needs no network.
+        foregroundProxy = if (isolated) mediaOrigin else null
+        foregroundNeedsNet = !isolated
+        applyProxy { if (activeNodeContainer === container) webView.loadUrl(args.nodeUrl) }
       } else {
         closeNode?.invoke()
         Toast.makeText(
@@ -2649,6 +2769,12 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     Toast.makeText(activity, tr("Загрузка package начата", "Package download started"), Toast.LENGTH_SHORT).show()
   }
 
+  private fun answerLocationRequest(granted: Boolean) {
+    val (origin, callback) = pendingLocation ?: return
+    pendingLocation = null
+    activity.runOnUiThread { callback.invoke(origin, granted, false) }
+  }
+
   private fun answerAudioRequest(granted: Boolean) {
     val request = pendingAudioRequest ?: return
     pendingAudioRequest = null
@@ -2698,6 +2824,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     internal const val DOWNLOAD_NOTIFICATION_ID = 4101
     private const val NOTIFICATION_PERMISSION_REQUEST = 4102
     internal const val AUDIO_PERMISSION_REQUEST = 4103
+    internal const val LOCATION_PERMISSION_REQUEST = 4104
     private const val MEDIA_CHANNEL = "netsanctum_media"
     internal const val MEDIA_NOTIFICATION_ID = 4201
     private const val MEDIA_BRIDGE = "NetsanctumMedia"
@@ -2750,6 +2877,10 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
       activePlugin?.get()?.answerAudioRequest(granted)
     }
 
+    internal fun locationPermissionResult(granted: Boolean) {
+      activePlugin?.get()?.answerLocationRequest(granted)
+    }
+
     internal fun handleBackPressed(): Boolean =
       activePlugin?.get()?.handleBackPressed() ?: false
 
@@ -2762,7 +2893,9 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     internal fun activityDestroyed(destroyedActivity: Activity) {
+      BackgroundModules.detachAll(destroyedActivity)
       val plugin = activePlugin?.get()?.takeIf { it.activity === destroyedActivity } ?: return
+      BackgroundModules.changed = null
       val closeNode = plugin.closeActiveNodeView
       if (closeNode != null) closeNode() else plugin.releaseMedia()
       activePlugin = null

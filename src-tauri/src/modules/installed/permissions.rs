@@ -58,6 +58,8 @@ macro_rules! standard {
     (danger) => { true };
     (plain) => { false };
     (works) => { true };
+    // Nothing behind it on iOS, which the client is not built for.
+    (not_ios) => { cfg!(not(target_os = "ios")) };
     (later) => { false };
 }
 
@@ -86,33 +88,33 @@ standard! {
     Web "web" Network plain works
         "Открывать сайты"
         "Окно с сайтами из интернета. Содержимое сайтов модуль не видит, но знает их адреса и может передать в адресе то, что ему доступно.";
-    Internet "internet" Network danger later
+    Internet "internet" Network danger works
         "Обращаться к своим адресам"
         "Запросы в интернет без окна, только к адресам, которые модуль заявил.";
-    Lan "lan" Network danger later
+    Lan "lan" Network danger works
         "Видеть локальную сеть"
-        "Искать устройства в вашей сети и связываться с ними.";
+        "Находить в вашей сети устройства с этим же модулем и обмениваться с ними сообщениями, после того как вы сверите код.";
     Microphone "microphone" Device danger works
         "Слушать микрофон"
         "Только пока модуль открыт на экране.";
-    Camera "camera" Device danger later
+    Camera "camera" Device danger works
         "Снимать камерой"
         "Только пока модуль открыт на экране.";
-    Location "location" Device danger later
+    Location "location" Device danger works
         "Знать, где вы находитесь"
         "Только пока модуль открыт на экране.";
-    Notifications "notifications" System plain later
+    Notifications "notifications" System plain works
         "Показывать уведомления"
         "От имени клиента, с названием модуля.";
-    ClipboardRead "clipboard.read" System danger later
+    ClipboardRead "clipboard.read" System danger works
         "Читать буфер обмена"
-        "Там могут оказаться пароли и чужие сообщения.";
-    ClipboardWrite "clipboard.write" System plain later
+        "Только пока модуль открыт на экране. Там могут оказаться пароли и чужие сообщения.";
+    ClipboardWrite "clipboard.write" System plain works
         "Писать в буфер обмена"
         "Заменяет то, что вы скопировали.";
-    Background "background" System plain later
+    Background "background" System plain not_ios
         "Работать в фоне"
-        "Продолжать, когда модуль закрыт.";
+        "Скрытая копия модуля работает, пока работает клиент, и когда модуль закрыт; на телефоне — с уведомлением. Камеры, микрофона, места и буфера обмена у неё нет.";
     Storage "storage" Own plain works
         "Хранить свои данные"
         "Записи модуля на этом устройстве, до 256 МиБ. Данные других модулей ему не видны.";
@@ -130,8 +132,9 @@ impl Permission {
 
 /// What a request takes, by its method and its path after `/_client/`. The one
 /// place that decides it: `api::handle` asks before it looks at anything else,
-/// and a request missing here does not exist. The microphone has no request: the
-/// view and the `Permissions-Policy` header give it.
+/// and a request missing here does not exist. The microphone, the camera and the
+/// location have no request: the view and the `Permissions-Policy` header give
+/// them. `background` has none either: the client starts the hidden copy.
 pub fn needed(method: &Method, parts: &[&str]) -> Option<&'static [Permission]> {
     use Permission as P;
     let reads = *method == Method::GET || *method == Method::HEAD;
@@ -152,6 +155,11 @@ pub fn needed(method: &Method, parts: &[&str]) -> Option<&'static [Permission]> 
         ["v1", "node", ..] => &[P::NodeWrite],
         ["v1", "transfer", "download"] => &[P::NodeRead, P::FilesWrite],
         ["v1", "transfer", "upload"] => &[P::FilesRead, P::NodeWrite],
+        ["v1", "clipboard"] if reads => &[P::ClipboardRead],
+        ["v1", "clipboard"] => &[P::ClipboardWrite],
+        ["v1", "notifications"] => &[P::Notifications],
+        ["v1", "internet"] => &[P::Internet],
+        ["v1", "lan", ..] => &[P::Lan],
         _ => return None,
     })
 }
@@ -179,13 +187,14 @@ mod tests {
     #[test]
     fn reading_never_covers_a_change() {
         use Permission as P;
-        let reading = [P::NodeRead, P::PackagesRead, P::FilesRead];
+        let reading = [P::NodeRead, P::PackagesRead, P::FilesRead, P::ClipboardRead];
         for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
             for parts in [
                 &["v1", "node", "api", "x"][..],
                 &["v1", "packages"],
                 &["v1", "packages", "id"],
                 &["v1", "folders", "id", "file"],
+                &["v1", "clipboard"],
             ] {
                 let needed = needed(&method, parts).unwrap();
                 assert!(
@@ -202,7 +211,7 @@ mod tests {
 
     #[test]
     fn what_is_not_supported_opens_nothing() {
-        let paths: [&[&str]; 10] = [
+        let paths: [&[&str]; 15] = [
             &["v1", "module"],
             &["v1", "records", "c"],
             &["v1", "sync"],
@@ -213,6 +222,11 @@ mod tests {
             &["v1", "node"],
             &["v1", "transfer", "download"],
             &["v1", "transfer", "upload"],
+            &["v1", "clipboard"],
+            &["v1", "notifications"],
+            &["v1", "internet"],
+            &["v1", "lan"],
+            &["v1", "lan", "messages"],
         ];
         for parts in paths {
             for method in [Method::GET, Method::POST] {

@@ -129,6 +129,7 @@ pub fn setup(app: &AppHandle, data_dir: &Path) {
     app.manage(Arc::new(installed::grants::Grants::load(data_dir)));
     app.manage(Arc::new(installed::sync::Syncing::default()));
     tauri::async_runtime::spawn(installed::sync::run(app.clone()));
+    tauri::async_runtime::spawn(installed::background::start_all(app.clone()));
     for module in MODULES {
         module.setup(app);
     }
@@ -195,11 +196,14 @@ pub async fn set_module_enabled(
         return Err(AppError::ModuleMissing);
     }
     settings.set_enabled(&id, enabled)?;
-    if !enabled {
-        match module {
-            Some(module) => module.stop(&app),
-            None => installed::close(&app, &state, &id).await,
+    match (module, enabled) {
+        (Some(module), false) => module.stop(&app),
+        (None, false) => {
+            installed::close(&app, &state, &id).await;
+            installed::background::stop(&app, &id).await;
         }
+        (None, true) => installed::background::start(&app, &id).await,
+        (Some(_), true) => {}
     }
     Ok(())
 }

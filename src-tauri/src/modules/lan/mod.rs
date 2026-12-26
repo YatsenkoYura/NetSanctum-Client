@@ -5,8 +5,8 @@
 //! stops when it is closed. A session needs both people to confirm the same
 //! code, and every package needs the receiver's consent.
 
-mod channel;
-mod discovery;
+pub(crate) mod channel;
+pub(crate) mod discovery;
 pub mod files;
 mod session;
 
@@ -113,7 +113,7 @@ pub struct LanService {
     running: Mutex<Option<Running>>,
 }
 
-fn device_name() -> String {
+pub(crate) fn device_name() -> String {
     let name = std::env::var("COMPUTERNAME")
         .ok()
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
@@ -339,7 +339,7 @@ impl LanService {
 /// and only while the exchange is on: it costs battery.
 fn hear_announcements(app: &AppHandle, on: bool) {
     #[cfg(target_os = "android")]
-    crate::mobile_node::set_multicast_lock(app, on);
+    crate::mobile_node::set_multicast_lock(app, "lan", on);
     #[cfg(not(target_os = "android"))]
     let _ = (app, on);
 }

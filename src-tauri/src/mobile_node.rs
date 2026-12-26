@@ -31,6 +31,8 @@ struct OpenNodePayload<'a> {
     /// address.
     web: bool,
     microphone: bool,
+    camera: bool,
+    location: bool,
 }
 
 #[derive(Serialize)]
@@ -143,6 +145,8 @@ pub fn open_path<R: Runtime>(
                 restricted: false,
                 web: false,
                 microphone: false,
+                camera: false,
+                location: false,
             },
         )
         .map_err(|error| AppError::Internal(error.to_string()))
@@ -183,6 +187,8 @@ pub fn open_offline<R: Runtime>(
                         ..
                     }
                 ),
+                camera: matches!(view, View::Module { camera: true, .. }),
+                location: matches!(view, View::Module { location: true, .. }),
             },
         )
         .map_err(|error| AppError::Internal(error.to_string()))
@@ -300,13 +306,74 @@ pub fn clear_vault_password<R: Runtime>(app: &AppHandle<R>) {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackgroundPayload<'a> {
+    id: &'a str,
+    title: &'a str,
+    url: &'a str,
+    origin: &'a str,
+    cookie_value: &'a str,
+}
+
+#[derive(Serialize)]
+struct CloseBackgroundPayload<'a> {
+    id: &'a str,
+}
+
+/// A hidden copy of an installed module (`background`), in a view of its own
+/// that outlives the activity, with the service that keeps the process.
+pub fn open_background<R: Runtime>(
+    app: &AppHandle<R>,
+    id: &str,
+    title: &str,
+    access: &crate::offline_gateway::OfflineAccess,
+) -> AppResult<()> {
+    app.state::<MobileNodePlugin<R>>()
+        .0
+        .run_mobile_plugin::<()>(
+            "openBackground",
+            BackgroundPayload {
+                id,
+                title,
+                url: &access.url,
+                origin: &access.origin,
+                cookie_value: &access.token,
+            },
+        )
+        .map_err(|error| AppError::Internal(error.to_string()))
+}
+
+pub fn close_background<R: Runtime>(app: &AppHandle<R>, id: &str) {
+    if let Some(plugin) = app.try_state::<MobileNodePlugin<R>>() {
+        let _ = plugin
+            .0
+            .run_mobile_plugin::<()>("closeBackground", CloseBackgroundPayload { id });
+    }
+}
+
+#[derive(Serialize)]
 struct MulticastLockPayload {
     held: bool,
 }
 
+/// Who needs the lock now: the exchange (`"lan"`) and installed modules with
+/// `lan`, by id. The lock itself is one for the app.
+static MULTICAST_HOLDERS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 /// Without the lock the phone's Wi-Fi drops broadcasts before any app sees
-/// them. Discovery still half-works then, so a failure is only logged.
-pub fn set_multicast_lock<R: Runtime>(app: &AppHandle<R>, held: bool) {
+/// them. Discovery still half-works then, so a failure is only logged. It is
+/// let go when the last of the holders no longer needs it.
+pub fn set_multicast_lock<R: Runtime>(app: &AppHandle<R>, holder: &str, held: bool) {
+    let held = {
+        let mut holders = MULTICAST_HOLDERS.lock().expect("multicast holders lock");
+        if held {
+            holders.insert(holder.to_owned());
+        } else {
+            holders.remove(holder);
+        }
+        !holders.is_empty()
+    };
     if let Some(plugin) = app.try_state::<MobileNodePlugin<R>>()
         && let Err(error) = plugin
             .0

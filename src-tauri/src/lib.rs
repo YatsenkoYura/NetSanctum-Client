@@ -404,6 +404,10 @@ pub fn run() {
     ];
     builder
         .plugin(tauri_plugin_dialog::init())
+        // Used by the core alone, for modules with `clipboard.*` and
+        // `notifications`: no page is given their commands.
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             i18n::setup(&data_dir);

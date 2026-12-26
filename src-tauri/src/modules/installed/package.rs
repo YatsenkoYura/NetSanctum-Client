@@ -34,6 +34,9 @@ pub struct Manifest {
     /// The collections of records that `sync` is about; the others stay here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sync: Vec<String>,
+    /// The sites `internet` reaches, each an origin: `https://api.example.com`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub internet: Vec<String>,
 }
 
 fn refuse(reason: impl std::fmt::Display) -> AppError {
@@ -99,6 +102,16 @@ impl Manifest {
             return Err(refuse(
                 "для синхронизации нужны список коллекций и разрешение хранить данные",
             ));
+        }
+        let asks = self.permissions.contains_key(&Permission::Internet);
+        if asks == self.internet.is_empty()
+            || self.internet.len() > 8
+            || !self
+                .internet
+                .iter()
+                .all(|origin| super::internet::is_origin(origin))
+        {
+            return Err(refuse("доступ в интернет и список его адресов не сходятся"));
         }
         Ok(())
     }

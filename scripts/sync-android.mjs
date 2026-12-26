@@ -19,6 +19,11 @@ const deviceFilesTarget = resolve(
   androidProject,
   "src/main/java/dev/netsanctum/desktop/DeviceFiles.kt",
 );
+const backgroundSource = resolve(root, "src-tauri/android/BackgroundModules.kt");
+const backgroundTarget = resolve(
+  androidProject,
+  "src/main/java/dev/netsanctum/desktop/BackgroundModules.kt",
+);
 const networkSecuritySource = resolve(root, "src-tauri/android/network_security_config.xml");
 const networkSecurityTarget = resolve(androidProject, "src/main/res/xml/network_security_config.xml");
 const manifestPath = resolve(androidProject, "src/main/AndroidManifest.xml");
@@ -32,6 +37,7 @@ await mkdir(dirname(target), { recursive: true });
 await copyFile(source, target);
 await copyFile(activitySource, activityTarget);
 await copyFile(deviceFilesSource, deviceFilesTarget);
+await copyFile(backgroundSource, backgroundTarget);
 await mkdir(dirname(networkSecurityTarget), { recursive: true });
 await copyFile(networkSecuritySource, networkSecurityTarget);
 
@@ -60,6 +66,14 @@ if (!manifest.includes("android.permission.RECORD_AUDIO")) {
     '<uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
   );
 }
+// The camera and the location, for installed modules allowed to. Not required
+// hardware: the app installs on devices without them.
+if (!manifest.includes("android.permission.CAMERA")) {
+  manifest = manifest.replace(
+    '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
+    '<uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n    <uses-feature android:name="android.hardware.location" android:required="false" />',
+  );
+}
 // LAN discovery: lets the app hear broadcasts over Wi-Fi.
 if (!manifest.includes("android.permission.CHANGE_WIFI_MULTICAST_STATE")) {
   manifest = manifest.replace(
@@ -71,6 +85,20 @@ if (!manifest.includes('android:name=".MediaPlaybackService"')) {
   manifest = manifest.replace(
     "        <provider",
     '        <receiver\n            android:name=".MediaActionReceiver"\n            android:exported="false" />\n\n        <service\n            android:name=".MediaPlaybackService"\n            android:exported="false"\n            android:foregroundServiceType="mediaPlayback" />\n\n        <provider',
+  );
+}
+// Installed modules with `background`: the service that keeps the process
+// while one runs. `specialUse` has no daily limit; the client is not on Play.
+if (!manifest.includes("android.permission.FOREGROUND_SERVICE_SPECIAL_USE")) {
+  manifest = manifest.replace(
+    '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+    '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />',
+  );
+}
+if (!manifest.includes('android:name=".ModuleBackgroundService"')) {
+  manifest = manifest.replace(
+    "        <provider",
+    '        <service\n            android:name=".ModuleBackgroundService"\n            android:exported="false"\n            android:foregroundServiceType="specialUse">\n            <property\n                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"\n                android:value="Runs client modules the user allowed to work in the background" />\n        </service>\n\n        <provider',
   );
 }
 if (!manifest.includes('android:name=".DownloadService"')) {

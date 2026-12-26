@@ -87,8 +87,20 @@ pub fn clean_name(name: &str) -> String {
     }
 }
 
-/// Learn a peer from one datagram; returns the answer to send back, if any.
+#[cfg(test)]
 fn receive(
+    datagram: &[u8],
+    from: SocketAddr,
+    own: &(String, String, u16),
+    peers: &Peers,
+) -> Option<Vec<u8>> {
+    receive_for(APP, datagram, from, own, peers)
+}
+
+/// Learn a peer from one datagram of the service `app`; returns the answer to
+/// send back, if any.
+fn receive_for(
+    app: &str,
     datagram: &[u8],
     from: SocketAddr,
     own: &(String, String, u16),
@@ -96,7 +108,7 @@ fn receive(
 ) -> Option<Vec<u8>> {
     let heard: Announcement = serde_json::from_slice(datagram).ok()?;
     let (id, name, port) = own;
-    if heard.app != APP
+    if heard.app != app
         || heard.v != 1
         || heard.id == *id
         || heard.id.len() > 64
@@ -111,12 +123,17 @@ fn receive(
         address: from.ip().to_string(),
         port: heard.port,
     });
-    (!heard.reply).then(|| announcement(id, name, *port, true))
+    (!heard.reply).then(|| announcement_for(app, id, name, *port, true))
 }
 
+#[cfg(test)]
 fn announcement(id: &str, name: &str, port: u16, reply: bool) -> Vec<u8> {
+    announcement_for(APP, id, name, port, reply)
+}
+
+fn announcement_for(app: &str, id: &str, name: &str, port: u16, reply: bool) -> Vec<u8> {
     serde_json::to_vec(&Announcement {
-        app: APP.into(),
+        app: app.into(),
         v: 1,
         id: id.into(),
         name: name.into(),
@@ -172,11 +189,23 @@ pub fn start(
     port: u16,
     peers: Arc<Peers>,
 ) -> AppResult<tokio::task::JoinHandle<()>> {
+    start_for(APP.into(), id, name, port, peers)
+}
+
+/// The same for another service on the same port: `app` keeps them apart, so
+/// each hears only its own kind. An installed module with `lan` is one.
+pub fn start_for(
+    app: String,
+    id: String,
+    name: String,
+    port: u16,
+    peers: Arc<Peers>,
+) -> AppResult<tokio::task::JoinHandle<()>> {
     let socket = bind()
         .map_err(|error| AppError::Internal(format!("Поиск устройств недоступен: {error}")))?;
     Ok(tokio::spawn(async move {
         let own = (id, name, port);
-        let hello = announcement(&own.0, &own.1, own.2, false);
+        let hello = announcement_for(&app, &own.0, &own.1, own.2, false);
         let mut ticker = tokio::time::interval(ANNOUNCE_EVERY);
         let mut buffer = [0_u8; 1024];
         loop {
@@ -189,7 +218,7 @@ pub fn start(
                 }
                 received = socket.recv_from(&mut buffer) => {
                     let Ok((length, from)) = received else { continue };
-                    if let Some(answer) = receive(&buffer[..length], from, &own, &peers) {
+                    if let Some(answer) = receive_for(&app, &buffer[..length], from, &own, &peers) {
                         let _ = socket.send_to(&answer, from).await;
                     }
                 }

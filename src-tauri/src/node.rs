@@ -114,7 +114,7 @@ impl NodeClient {
         })
     }
 
-    fn client_builder() -> reqwest::ClientBuilder {
+    pub(crate) fn client_builder() -> reqwest::ClientBuilder {
         let builder = Client::builder()
             .redirect(Policy::none())
             .https_only(false)

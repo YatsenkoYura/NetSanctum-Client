@@ -134,6 +134,10 @@ fn parse((id, data, updated_at): (String, String, i64)) -> AppResult<Record> {
 impl RecordStore {
     pub fn open(path: &Path) -> AppResult<Self> {
         let mut connection = Connection::open(path).map_err(storage)?;
+        // The page, its hidden copy and the exchange each have a connection.
+        connection
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(storage)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

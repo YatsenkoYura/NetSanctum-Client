@@ -308,7 +308,13 @@ fn allow_microphone(webview: &tauri::Webview) {
             settings.set_enable_media_stream(true);
         }
     });
-    let _ = crate::offline_view::answer_devices(webview, Some(Box::new(|| {})));
+    let _ = crate::offline_view::answer_devices(
+        webview,
+        crate::offline_view::Devices {
+            microphone: true,
+            ..Default::default()
+        },
+    );
 }
 
 #[cfg(not(target_os = "linux"))]

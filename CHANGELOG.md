@@ -4,6 +4,16 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+### Added
+
+- Every permission of the standard now works: `internet` (requests to the sites in
+  the manifest, public addresses only), `lan` (encrypted messages between copies of
+  a module, after both people compare a code), `camera` and `location` (like the
+  microphone, while on the screen), `notifications`, `clipboard.read` and
+  `clipboard.write` (text, read only while on the screen) and `background` (a
+  hidden copy that runs while the client does; on Android with a notification
+  that can stop it).
+
 ## [4.0.0-beta.1] - 2026-12-26
 
 ### Added

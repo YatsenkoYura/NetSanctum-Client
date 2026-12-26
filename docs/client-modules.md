@@ -75,6 +75,8 @@ to 200 characters: the person reads it next to the switch. With `node.read` or
 `node.write` the manifest also lists where on the node the module goes, and the
 person sees that list: `"node": ["/api/drive/"]`. With `sync` it lists the
 collections of records to exchange, `"sync": ["bookmarks"]`, and asks for `storage` too.
+With `internet` it lists the sites it reaches, each a plain `https` origin with a
+name, up to 8: `"internet": ["https://api.example.com"]`.
 
 `id` is 2-32 lowercase letters, digits and hyphens, and never changes: a package
 with the same id is an update. Pack it with
@@ -107,23 +109,24 @@ requests each one covers. The interface shows what the core says.
 | `files.read` | files | choosing folders, reading what is in them | |
 | `files.write` | files | changing and deleting in the chosen folders | dangerous |
 | `web` | network | web pages in a window below the module's own page | |
-| `internet` | network | requests to named addresses | dangerous, not yet |
-| `lan` | network | devices on the local network | dangerous, not yet |
+| `internet` | network | requests to the sites in the manifest, see [Internet](#internet) | dangerous |
+| `lan` | network | messages with copies of the same module on the local network, see [LAN](#lan) | dangerous |
 | `microphone` | device | `getUserMedia({ audio: true })` while on the screen | dangerous |
-| `camera` | device | the camera while on the screen | dangerous, not yet |
-| `location` | device | the location while on the screen | dangerous, not yet |
-| `notifications` | system | notifications with the module's title | not yet |
-| `clipboard.read` | system | reading the clipboard | dangerous, not yet |
-| `clipboard.write` | system | writing to it | not yet |
-| `background` | system | going on after the module is closed | not yet |
+| `camera` | device | `getUserMedia({ video: true })` while on the screen | dangerous |
+| `location` | device | `navigator.geolocation` while on the screen | dangerous |
+| `notifications` | system | notifications with the module's title | |
+| `clipboard.read` | system | reading text from the clipboard while on the screen | dangerous |
+| `clipboard.write` | system | writing text to it | |
+| `background` | system | a hidden copy that runs while the client does, see [Background](#background) | |
 | `storage` | own data | records of its own | |
 | `sync` | own data | the named collections on the node and on the person's other devices, see [Sync](#sync) | |
 
 Never given to any module: the access token, passphrases and keys of sealed
 packages, the data of other modules, starting programs, the permissions themselves.
 
-"Not yet" is part of the standard without anything behind it: a module may name it
-and the person sees that, but there is no switch to turn on.
+A permission marked "not yet" on a platform is part of the standard without
+anything behind it there: a module may name it and the person sees that, but there
+is no switch to turn on.
 
 - Reading and changing are always two permissions. One that is dangerous, because
   it loses data or shows what is private, is marked.
@@ -132,8 +135,8 @@ and the person sees that, but there is no switch to turn on.
 - To add a permission: a line in `STANDARD` and its requests in `needed`.
 - Each is switched by itself, and one never brings another.
 - The core checks each request on its own, in one place (`needed`), so switching
-  off works at once, on a page already open. The microphone is given when the page
-  opens, so changing it ends the page.
+  off works at once, on a page already open. The microphone, the camera and the
+  location are given when the page opens, so changing one of them ends the page.
 - A method missing from `needed` does not exist. A new method has to name its
   permission there.
 - A grant is for one exact file, by the hash of its index. An update, a new
@@ -177,6 +180,13 @@ matching status.
 | any `/_client/v1/node/<path>` | `node.read`, or `node.write` for anything but `GET` | the node's own answer; the body is JSON up to 16 MiB |
 | `POST /_client/v1/transfer/download` | `node.read` and `files.write` | `{"folder","path","node","sha256"}`: a file from the node, `GET`, into a folder. It appears only if it matches `sha256` |
 | `POST /_client/v1/transfer/upload` | `files.read` and `node.write` | `{"folder","path","node"}`: a file from a folder to the node, `PUT` |
+| `GET /_client/v1/clipboard` | `clipboard.read` | `{"text"}`; `409` unless the module is on the screen |
+| `PUT /_client/v1/clipboard` | `clipboard.write` | `{}`; the body is `{"text"}`, up to 1 MiB |
+| `POST /_client/v1/notifications` | `notifications` | `{}`; the body is `{"text"}`, 1-500 characters, below the module's title. At most one in 2 seconds |
+| any `/_client/v1/internet?url=<url>` | `internet` | the site's own answer, see [Internet](#internet) |
+| `GET /_client/v1/lan` | `lan` | `on`, this device's `name`, `peers` (`id`, `name`), `links`, `last`, see [LAN](#lan) |
+| `POST /_client/v1/lan` | `lan` | the same, after a command |
+| `GET /_client/v1/lan/messages?after=<n>` | `lan` | `messages` (`n`, `link`, `data`) after `n`, and `last` |
 
 Commands of the web window: `{"do":"open","url"}`, `{"do":"go","tab","url"}`,
 `back`, `forward`, `reload` and `close` with a `tab`, `{"do":"show","tab","top"}`
@@ -190,6 +200,58 @@ A module keeps up to 256 MiB.
 
 `localStorage` and IndexedDB may be missing and never survive closing the page.
 Service workers, pop-ups and downloads are refused.
+
+## Internet
+
+`/_client/v1/internet?url=https://api.example.com/v1/items` sends the request to
+that address with the page's method and body (up to 16 MiB) and only its
+`Content-Type`, `Accept` and `Authorization`. The answer comes back with its status
+and `Content-Type`, as a download, never as a page. An address outside the
+manifest's origins is `400`, and so is a site whose name leads to this device or
+the local network: the client resolves the name itself and connects only to public
+addresses. A redirect is not followed and no cookie is kept. A failure on the way
+is `502` with `{"error"}`.
+
+## LAN
+
+Copies of the same module, on devices of one network, find each other and send
+each other JSON. Commands to `POST /_client/v1/lan`:
+
+| Command | Does |
+| --- | --- |
+| `{"do":"start"}` | announce this device and listen; `peers` fill in within seconds |
+| `{"do":"stop"}` | end everything, links and messages included |
+| `{"do":"connect","peer"}` | a link to a peer, by its `id` |
+| `{"do":"confirm","link"}` | the person saw the same `code` on both screens |
+| `{"do":"send","link","data"}` | `data` is any JSON, up to 60 KiB |
+| `{"do":"close","link"}` | end one link |
+
+A link (`id`, `name`, `code`, `confirmed`, `trusted`, `open`, `error`) is encrypted
+like the client's own exchange. Show its `code` and let the person confirm it;
+nothing is carried until both sides have, `trusted`. Links the other device opens
+appear by themselves. Messages wait in `/lan/messages`, the last 200; ask with the
+`n` of the last one seen. A page learns names and ids, never addresses. Everything
+stops when the page is closed, and within seconds of the permission being taken away.
+
+## Background
+
+With `background` the client opens a hidden copy of the module when it starts, and
+when the person allows it. It runs as long as the client does, the window hidden or
+not, next to the page on the screen if that is open too: they share the records and
+nothing else. The copy finds `{"background": true}` in `request`. It has what the
+module was allowed except what only the screen may have: the microphone, the camera,
+the location, reading the clipboard, the web window and the folder dialog. Switching
+the permission or the module off, an update and removal end it.
+
+On Android a foreground service keeps the app's process while a copy runs, with a
+notification that names the modules and a button that stops them until the client
+starts again or the permission is switched anew. The copies live apart from the
+activity, in views of their own that the engine is kept from slowing down. With the
+screen off the system may still pause them, and some vendors end the process anyway;
+excluding the client from battery optimisation helps. The app has one proxy for all
+its views: the copies are held to their own addresses while the shell or an isolated
+module is on the screen, and have only their content policy while the node or a
+module with `web` is.
 
 ## Sync
 
@@ -222,10 +284,13 @@ Records on the node are plain JSON in its database.
   links to other sites are not followed.
 - Each opening has an address (port) of its own, so nothing a browser engine
   keeps by origin is shared between modules or found again.
-- Camera and location are refused, even if the client has them, and so is the
-  microphone without its permission. With it, a request for the camera and the
-  microphone together is refused whole. Leaving the module ends its page, so it
-  never listens from behind. Windows, macOS and Android ask the person as well.
+- The microphone, the camera and the location are refused, even if the client has
+  them, unless the module has the permission for each. A request for the camera
+  and the microphone together is refused whole unless both are allowed. Leaving a
+  module that has any of them ends its page, so it never listens from behind.
+  Windows, macOS and Android ask the person as well; on Linux the location needs
+  GeoClue.
+- The clipboard is never the engine's: only `/_client/v1/clipboard`, and only text.
 - It can press the buttons of the desktop header: go home, minimise, hide.
 - The content policy does not cover `<link rel="preconnect">`, which is enough to
   carry data out in a host name. So on Linux and Android the view has the

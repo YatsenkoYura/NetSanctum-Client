@@ -16,6 +16,9 @@ use crate::modules::installed::api::{self, ModuleApi};
 use crate::nsp2::{NspError, NspReader, UnlockedNsp};
 
 pub const SESSION_COOKIE: &str = "netsanctum_offline";
+/// Of the hidden copy of a module (`background`). Cookies do not tell ports
+/// apart, so where views share a jar the two must not replace each other.
+pub const BACKGROUND_COOKIE: &str = "netsanctum_background";
 const NO_STORE: &str = "no-store, no-cache, must-revalidate";
 const NSP2_RANGE_CHUNK: u64 = 64 * 1024;
 const SESSION_SWEEP: Duration = Duration::from_secs(30);
@@ -231,6 +234,12 @@ impl OfflineGateway {
             .map_err(nsp2_app_error)?;
         let unlocked = unlock_nsp2_container(reader, None).await?;
         let (id, root_url) = (module.manifest.id.clone(), module.manifest.entry.clone());
+        // The hidden copy runs next to the page on the screen, at its own address.
+        let key = if module.background {
+            crate::modules::installed::background::key(&id)
+        } else {
+            id.clone()
+        };
         let runtime = Arc::new(Runtime {
             data_dir: self.runtime.data_dir.clone(),
             container_sessions: RwLock::new(HashMap::new()),
@@ -246,11 +255,11 @@ impl OfflineGateway {
             Some(Arc::new(module)),
         )
         .await?;
-        self.close_module(&id).await;
+        self.close_module(&key).await;
         self.modules
             .write()
             .await
-            .insert(id, ModuleServer { runtime, server });
+            .insert(key, ModuleServer { runtime, server });
         Ok(access)
     }
 
@@ -465,10 +474,14 @@ async fn handle(State(runtime): State<Arc<Runtime>>, request: Request<Body>) -> 
             "Offline packages are read-only",
         );
     }
-    let Some(token) = session_token(request.headers()) else {
-        return plain(StatusCode::FORBIDDEN, "Invalid offline session");
-    };
-    let Some(session) = runtime.container_session_by_token(&token).await else {
+    let mut found = None;
+    for token in session_tokens(request.headers()) {
+        found = runtime.container_session_by_token(&token).await;
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some(session) = found else {
         return plain(StatusCode::FORBIDDEN, "Invalid offline session");
     };
     let Some(module) = session.module.clone() else {
@@ -498,10 +511,11 @@ async fn handle(State(runtime): State<Arc<Runtime>>, request: Request<Body>) -> 
         header::CONTENT_SECURITY_POLICY,
         header::HeaderValue::from_static(api::CSP),
     );
-    response.headers_mut().insert(
-        "permissions-policy",
-        header::HeaderValue::from_static(module.permissions_policy()),
-    );
+    // Plain ASCII, so it always parses; if not, everything is refused.
+    let policy = header::HeaderValue::from_str(&module.permissions_policy()).unwrap_or_else(|_| {
+        header::HeaderValue::from_static("camera=(), microphone=(), geolocation=()")
+    });
+    response.headers_mut().insert("permissions-policy", policy);
     response
 }
 
@@ -733,12 +747,22 @@ fn apply_headers(
     }
 }
 
-fn session_token(headers: &axum::http::HeaderMap) -> Option<String> {
-    let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
-    cookie_header.split(';').find_map(|part| {
-        let (name, value) = part.trim().split_once('=')?;
-        (name == SESSION_COOKIE).then(|| value.to_owned())
-    })
+/// Every capability the request carries; at most one belongs to this address.
+fn session_tokens(headers: &axum::http::HeaderMap) -> Vec<String> {
+    let Some(cookie_header) = headers
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return Vec::new();
+    };
+    cookie_header
+        .split(';')
+        .filter_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            (name == SESSION_COOKIE || name == BACKGROUND_COOKIE).then(|| value.to_owned())
+        })
+        .take(4)
+        .collect()
 }
 
 fn nsp2_app_error(error: NspError) -> AppError {

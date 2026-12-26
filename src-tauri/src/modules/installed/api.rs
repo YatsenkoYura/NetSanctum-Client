@@ -15,6 +15,8 @@ use tokio::io::AsyncWriteExt;
 
 use super::folders::{self, Folders};
 use super::grants::Grants;
+use super::internet;
+use super::lan::{self, Lan};
 use super::node::NodeAccess;
 use super::package::Manifest;
 use super::packages;
@@ -31,9 +33,24 @@ pub const PREFIX: &str = "/_client/";
 pub const CSP: &str = "sandbox allow-scripts allow-same-origin allow-forms allow-modals; default-src 'self' data: blob:; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; font-src 'self' data:; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; webrtc 'block'";
 
 /// Refused by the engine itself where it knows the header, whatever the
-/// client's own window or app has been allowed.
-const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=(), display-capture=(), clipboard-read=(), usb=(), serial=(), hid=(), bluetooth=(), midi=()";
-const WITH_MICROPHONE: &str = "camera=(), microphone=(self), geolocation=(), display-capture=(), clipboard-read=(), usb=(), serial=(), hid=(), bluetooth=(), midi=()";
+/// client's own window or app has been allowed. The clipboard is the client's
+/// to give, through `/_client/v1/clipboard`, never the engine's.
+const ALWAYS_REFUSED: &str = "display-capture=(), clipboard-read=(), clipboard-write=(), usb=(), serial=(), hid=(), bluetooth=(), midi=()";
+
+/// What only the screen in front of the person may have: a hidden copy that
+/// runs in the background never gets it.
+const ON_SCREEN: [Permission; 5] = [
+    Permission::Microphone,
+    Permission::Camera,
+    Permission::Location,
+    Permission::ClipboardRead,
+    Permission::Web,
+];
+
+/// Notifications a module may show, at most, in a row.
+const NOTIFICATIONS_APART: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_NOTIFICATION: usize = 500;
+const MAX_CLIPBOARD: usize = 1024 * 1024;
 
 pub struct ModuleApi {
     pub manifest: Manifest,
@@ -53,22 +70,65 @@ pub struct ModuleApi {
     pub app: Option<tauri::AppHandle>,
     /// One folder dialog at a time.
     pub choosing: tokio::sync::Mutex<()>,
+    /// The hidden copy of `background`, not the page on the screen.
+    pub background: bool,
+    /// Made by the first request of `lan`.
+    pub lan: std::sync::OnceLock<Lan>,
+    /// When it last showed a notification.
+    pub notified: Mutex<Option<std::time::Instant>>,
 }
 
 impl ModuleApi {
     /// Asked anew for every request: a switch in the settings works at once.
     pub fn allows(&self, permission: Permission) -> bool {
-        self.manifest.permissions.contains_key(&permission)
+        !(self.background && ON_SCREEN.contains(&permission))
+            && self.manifest.permissions.contains_key(&permission)
             && self
                 .grants
                 .allows(&self.manifest.id, &self.fingerprint, permission)
     }
 
-    pub fn permissions_policy(&self) -> &'static str {
-        if self.allows(Permission::Microphone) {
-            WITH_MICROPHONE
-        } else {
-            PERMISSIONS_POLICY
+    pub fn permissions_policy(&self) -> String {
+        let device = |permission, name| {
+            let allowed = if self.allows(permission) {
+                "(self)"
+            } else {
+                "()"
+            };
+            format!("{name}={allowed}")
+        };
+        [
+            device(Permission::Camera, "camera"),
+            device(Permission::Microphone, "microphone"),
+            device(Permission::Location, "geolocation"),
+            ALWAYS_REFUSED.to_owned(),
+        ]
+        .join(", ")
+    }
+
+    /// Whether its page is the one in front of the person right now.
+    fn on_screen(&self) -> bool {
+        use tauri::Manager;
+        let Some(app) = &self.app else {
+            return false;
+        };
+        if self.background || !app.state::<super::Shown>().is(&self.manifest.id) {
+            return false;
+        }
+        // On a phone the view ends when it leaves the screen.
+        #[cfg(not(mobile))]
+        {
+            let shown = app.state::<crate::state::AppState>().active_view()
+                == crate::state::ActiveView::Offline;
+            let window = app.get_window("main");
+            let visible = window.is_some_and(|window| {
+                window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
+            });
+            shown && visible
+        }
+        #[cfg(mobile)]
+        {
+            true
         }
     }
 
@@ -144,6 +204,15 @@ pub async fn handle(api: &Arc<ModuleApi>, request: Request<Body>) -> Response<Bo
             answer(StatusCode::OK, &json!({ "origin": api.node.origin() }))
         }
         ["v1", "node", ..] => handle_node(api, request).await,
+        ["v1", "clipboard"] => handle_clipboard(api, request).await,
+        ["v1", "notifications"] if request.method() == Method::POST => {
+            match read_json::<Notice>(request).await {
+                Ok(notice) => respond(notify(api, notice).map(|()| json!({}))),
+                Err(refused) => refused,
+            }
+        }
+        ["v1", "internet"] => handle_internet(api, request).await,
+        ["v1", "lan", rest @ ..] => handle_lan(api, request, rest).await,
         ["v1", "transfer", direction] if request.method() == Method::POST => {
             let direction = match *direction {
                 "download" => Direction::Download,
@@ -488,6 +557,11 @@ async fn choose_folder(api: &ModuleApi, choice: Choice) -> AppResult<Option<fold
         .app
         .as_ref()
         .ok_or_else(|| AppError::Internal("no window here".into()))?;
+    if api.background {
+        return Err(AppError::InvalidModule(
+            "в фоне окно выбора папки не открыть".into(),
+        ));
+    }
     let Ok(_one) = api.choosing.try_lock() else {
         return Err(AppError::Storage("окно выбора папки уже открыто".into()));
     };
@@ -582,6 +656,184 @@ async fn handle_node(api: &ModuleApi, request: Request<Body>) -> Response<Body> 
 }
 
 const MAX_NODE_REQUEST: usize = 16 * 1024 * 1024;
+
+#[derive(Deserialize, Serialize)]
+struct Clip {
+    text: String,
+}
+
+/// Plain text only, both ways. Reading is for the page on the screen alone: the
+/// person sees what asks.
+async fn handle_clipboard(api: &ModuleApi, request: Request<Body>) -> Response<Body> {
+    let Some(app) = api.app.clone() else {
+        return refuse(StatusCode::NOT_IMPLEMENTED, "no clipboard here");
+    };
+    match *request.method() {
+        Method::GET => {
+            if !api.on_screen() {
+                return refuse(
+                    StatusCode::CONFLICT,
+                    "only while the module is on the screen",
+                );
+            }
+            respond(
+                run(move || {
+                    use tauri_plugin_clipboard_manager::ClipboardExt;
+                    // An empty clipboard, or one that holds a picture, is no text.
+                    let text = app.clipboard().read_text().unwrap_or_default();
+                    Ok(Clip { text })
+                })
+                .await,
+            )
+        }
+        Method::PUT | Method::POST => {
+            let Ok(body) = to_bytes(request.into_body(), MAX_CLIPBOARD + 1024).await else {
+                return refuse(StatusCode::PAYLOAD_TOO_LARGE, "at most 1 MiB");
+            };
+            let Ok(clip) = serde_json::from_slice::<Clip>(&body) else {
+                return refuse(StatusCode::BAD_REQUEST, "the body is {\"text\": \"...\"}");
+            };
+            if clip.text.len() > MAX_CLIPBOARD {
+                return refuse(StatusCode::PAYLOAD_TOO_LARGE, "at most 1 MiB");
+            }
+            respond(
+                run(move || {
+                    use tauri_plugin_clipboard_manager::ClipboardExt;
+                    app.clipboard()
+                        .write_text(clip.text)
+                        .map_err(|error| AppError::Internal(error.to_string()))?;
+                    Ok(json!({}))
+                })
+                .await,
+            )
+        }
+        _ => refuse(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct Notice {
+    text: String,
+}
+
+/// From the client, with the module's title above the text, so the person
+/// always knows whose it is. Two in a row are some time apart.
+fn notify(api: &ModuleApi, notice: Notice) -> AppResult<()> {
+    let app = api
+        .app
+        .as_ref()
+        .ok_or_else(|| AppError::Internal("no notifications here".into()))?;
+    let text = notice.text.trim();
+    if text.is_empty() || text.chars().count() > MAX_NOTIFICATION {
+        return Err(AppError::InvalidModule(format!(
+            "текст уведомления: от 1 до {MAX_NOTIFICATION} знаков"
+        )));
+    }
+    {
+        let mut notified = api.notified.lock().expect("module notification lock");
+        if notified.is_some_and(|last| last.elapsed() < NOTIFICATIONS_APART) {
+            return Err(AppError::InvalidModule("слишком часто".into()));
+        }
+        *notified = Some(std::time::Instant::now());
+    }
+    use tauri_plugin_notification::NotificationExt;
+    let notification = app.notification();
+    // Android 13 and later ask the person once for the whole app.
+    #[cfg(mobile)]
+    if !matches!(
+        notification.permission_state(),
+        Ok(tauri_plugin_notification::PermissionState::Granted)
+    ) {
+        let _ = notification.request_permission();
+    }
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .collect();
+    notification
+        .builder()
+        .title(&api.manifest.title)
+        .body(text)
+        .show()
+        .map_err(|error| AppError::Internal(error.to_string()))
+}
+
+/// `/_client/v1/internet?url=https://api.example.com/v1/x`: the body, the
+/// method and `Content-Type`, `Accept` and `Authorization` go there, and the
+/// site's answer comes back as it is, never as a page.
+async fn handle_internet(api: &ModuleApi, request: Request<Body>) -> Response<Body> {
+    let address = query(&request, "url");
+    let (parts, body) = request.into_parts();
+    let Ok(body) = to_bytes(body, internet::MAX_REQUEST).await else {
+        return refuse(StatusCode::PAYLOAD_TOO_LARGE, "at most 16 MiB");
+    };
+    let sent = internet::send(
+        &api.manifest.internet,
+        parts.method,
+        &address,
+        &parts.headers,
+        body.to_vec(),
+    )
+    .await;
+    match sent {
+        // Not 403, which says what to switch on: the manifest has to change.
+        Err(error @ AppError::InvalidModule(_)) => {
+            refuse(StatusCode::BAD_REQUEST, &error.to_string())
+        }
+        Err(error) => refuse(StatusCode::BAD_GATEWAY, &error.to_string()),
+        Ok(reply) => passed_on(reply),
+    }
+}
+
+/// An answer from elsewhere, with only its status and type.
+fn passed_on(reply: reqwest::Response) -> Response<Body> {
+    let kind = reply.headers().get(header::CONTENT_TYPE).cloned();
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = reply.status();
+    let headers = response.headers_mut();
+    if let Some(kind) = kind {
+        headers.insert(header::CONTENT_TYPE, kind);
+    }
+    for (name, value) in [
+        (header::CACHE_CONTROL, "no-store"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CONTENT_DISPOSITION, "attachment"),
+    ] {
+        headers.insert(name, header::HeaderValue::from_static(value));
+    }
+    *response.body_mut() = Body::from_stream(reply.bytes_stream());
+    response
+}
+
+async fn handle_lan(api: &ModuleApi, request: Request<Body>, parts: &[&str]) -> Response<Body> {
+    let lan = api.lan.get_or_init(|| {
+        let (grants, id) = (api.grants.clone(), api.manifest.id.clone());
+        let fingerprint = api.fingerprint.clone();
+        let allowed: lan::Allowed =
+            Box::new(move || grants.allows(&id, &fingerprint, Permission::Lan));
+        let holder = if api.background {
+            super::background::key(&api.manifest.id)
+        } else {
+            api.manifest.id.clone()
+        };
+        Lan::new(&api.manifest.id, &holder, allowed, api.app.clone())
+    });
+    match (request.method().clone(), parts) {
+        (Method::GET, []) => answer(StatusCode::OK, &lan.status()),
+        (Method::GET, ["messages"]) => {
+            let after = query(&request, "after").parse().unwrap_or(0);
+            answer(StatusCode::OK, &lan.messages(after))
+        }
+        (Method::POST, []) => match read_json::<lan::Command>(request).await {
+            Ok(command) => match lan.run(command).await {
+                Ok(status) => answer(StatusCode::OK, &status),
+                Err(error) => refuse(StatusCode::CONFLICT, &error.to_string()),
+            },
+            Err(refused) => refused,
+        },
+        _ => refuse(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+    }
+}
 
 /// A file between a chosen folder and the node, past the page: it may be larger
 /// than a page can hold.

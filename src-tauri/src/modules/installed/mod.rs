@@ -8,8 +8,11 @@
 //! what it keeps. They are apart so that an update never touches the data.
 
 pub mod api;
+pub mod background;
 pub mod folders;
 pub mod grants;
+pub mod internet;
+pub mod lan;
 pub mod node;
 pub mod package;
 pub mod packages;
@@ -112,6 +115,8 @@ pub struct Installed {
     pub permissions: Vec<Asked>,
     /// Where on the node it goes with permissions for it.
     pub node: Vec<String>,
+    /// The sites it reaches with `internet`.
+    pub internet: Vec<String>,
     /// Why the last exchange of its records with the node failed.
     pub sync_error: Option<String>,
     /// The file no longer reads; it can still be removed or replaced.
@@ -142,6 +147,7 @@ pub fn list(data_dir: &Path, grants: &Grants) -> Vec<(String, Installed)> {
                     description: manifest.description,
                     version: manifest.version,
                     node: manifest.node,
+                    internet: manifest.internet,
                     sync_error: None,
                     broken: false,
                 },
@@ -151,6 +157,7 @@ pub fn list(data_dir: &Path, grants: &Grants) -> Vec<(String, Installed)> {
                     version: String::new(),
                     permissions: Vec::new(),
                     node: Vec::new(),
+                    internet: Vec::new(),
                     sync_error: None,
                     broken: true,
                 },
@@ -267,6 +274,9 @@ pub fn load(data_dir: &Path, grants: &Arc<Grants>, id: &str) -> AppResult<(PathB
         request: None,
         app: None,
         choosing: tokio::sync::Mutex::new(()),
+        background: false,
+        lan: std::sync::OnceLock::new(),
+        notified: Mutex::new(None),
         manifest,
     };
     Ok((path, api))
@@ -344,6 +354,8 @@ pub async fn answer_module_offer(
         .filter(|pending| pending.manifest.id == id)
         .ok_or_else(|| AppError::InvalidModule("выберите файл ещё раз".into()))?;
     close(&app, &state, &id).await;
+    // The new file starts with nothing allowed, `background` included.
+    background::stop(&app, &id).await;
     let data_dir = state.data_dir().to_owned();
     let (grants, syncing) = (grants.inner().clone(), syncing.inner().clone());
     blocking(move || {
@@ -364,6 +376,7 @@ pub async fn uninstall_module(
     with_data: bool,
 ) -> AppResult<()> {
     close(&app, &state, &id).await;
+    background::stop(&app, &id).await;
     let data_dir = state.data_dir().to_owned();
     let (removed, grants) = (id.clone(), grants.inner().clone());
     let syncing = syncing.inner().clone();
@@ -399,10 +412,20 @@ pub async fn set_module_permission(
     let grants = grants.inner().clone();
     let module = id.clone();
     let switched = blocking(move || switch(&data_dir, &grants, &module, permission, allowed)).await;
-    // The engine decides on the microphone when the page opens, and a page that
+    // The engine decides on the devices when the page opens, and a page that
     // already listens would go on: it starts again with the new answer.
-    if permission == Permission::Microphone {
+    if matches!(
+        permission,
+        Permission::Microphone | Permission::Camera | Permission::Location
+    ) {
         close(&app, &state, &id).await;
+    }
+    if permission == Permission::Background && switched.is_ok() {
+        if allowed {
+            background::start(&app, &id).await;
+        } else {
+            background::stop(&app, &id).await;
+        }
     }
     if allowed {
         app.state::<Arc<sync::Syncing>>().wake();
@@ -473,6 +496,8 @@ pub enum View {
         /// the client's address: the proxy there is one for all views.
         web: bool,
         microphone: bool,
+        camera: bool,
+        location: bool,
     },
 }
 
@@ -483,7 +508,8 @@ pub struct Shown(Mutex<Option<Opened>>);
 
 struct Opened {
     id: String,
-    microphone: bool,
+    /// It may use the microphone, the camera or the location.
+    devices: bool,
 }
 
 impl Shown {
@@ -512,17 +538,18 @@ impl Shown {
         }
     }
 
-    fn is(&self, id: &str) -> bool {
+    pub(crate) fn is(&self, id: &str) -> bool {
         let shown = self.0.lock().expect("shown module lock");
         shown.as_ref().is_some_and(|opened| opened.id == id)
     }
 
-    /// The view is about to be hidden. A page that may hear the microphone does
-    /// not stay behind: it would go on listening. True if it was ended.
+    /// The view is about to be hidden. A page that may hear the microphone, see
+    /// through the camera or know the location does not stay behind: it would go
+    /// on. True if it was ended.
     #[cfg(not(mobile))]
     pub fn leave(&self, app: &AppHandle) -> bool {
         let shown = self.0.lock().expect("shown module lock");
-        let listens = shown.as_ref().is_some_and(|opened| opened.microphone);
+        let listens = shown.as_ref().is_some_and(|opened| opened.devices);
         drop(shown);
         if listens {
             self.clear(app);
@@ -531,10 +558,10 @@ impl Shown {
         listens
     }
 
-    fn set(&self, id: &str, microphone: bool) {
+    fn set(&self, id: &str, devices: bool) {
         *self.0.lock().expect("shown module lock") = Some(Opened {
             id: id.to_owned(),
-            microphone,
+            devices,
         });
     }
 }
@@ -568,19 +595,30 @@ async fn start(
     api.node = node::NodeAccess::new(Box::new(move || {
         session.state::<AppState>().download_session()
     }))?;
+    let devices = [
+        Permission::Microphone,
+        Permission::Camera,
+        Permission::Location,
+    ];
+    let devices: Vec<Permission> = devices
+        .into_iter()
+        .filter(|device| api.allows(*device))
+        .collect();
+    // There is no telling when the page uses them: count it from the opening.
     #[cfg(mobile)]
-    if api.allows(Permission::Microphone) {
-        api.grants.used(&api.manifest.id, &[Permission::Microphone]);
+    if !devices.is_empty() {
+        api.grants.used(&api.manifest.id, &devices);
     }
     api.syncing = app.state::<Arc<sync::Syncing>>().inner().clone();
     // What other devices added may be on its way by the time the page looks.
     api.syncing.wake();
     api.request = request;
     api.app = Some(app.clone());
-    let microphone = api.allows(Permission::Microphone);
     let kind = View::Module {
         web: api.allows(Permission::Web),
-        microphone,
+        microphone: devices.contains(&Permission::Microphone),
+        camera: devices.contains(&Permission::Camera),
+        location: devices.contains(&Permission::Location),
     };
     let (id, title) = (api.manifest.id.clone(), api.manifest.title.clone());
     let access = state
@@ -589,7 +627,7 @@ async fn start(
         .activate_module(path, api)
         .await?;
     crate::downloads::show_offline(app, &id, &title, &title, kind, access).await?;
-    app.state::<Shown>().set(&id, microphone);
+    app.state::<Shown>().set(&id, !devices.is_empty());
     Ok(())
 }
 

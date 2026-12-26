@@ -339,7 +339,7 @@ mod platform {
                         gtk::prelude::WidgetExt::set_widget_name(&platform.inner(), TAB);
                     })
                     .map_err(internal)?;
-                crate::offline_view::answer_devices(&webview, None)
+                crate::offline_view::answer_devices(&webview, Default::default())
             });
         if added.is_err() {
             close(app, id);

@@ -54,8 +54,15 @@ class MainActivity : TauriActivity() {
   ) {
     super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     if (requestCode == NodeViewPlugin.AUDIO_PERMISSION_REQUEST) {
+      // The microphone, the camera, or both: every one asked for.
       NodeViewPlugin.audioPermissionResult(
-        grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED,
+        grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED },
+      )
+    }
+    if (requestCode == NodeViewPlugin.LOCATION_PERMISSION_REQUEST) {
+      // Coarse alone is enough.
+      NodeViewPlugin.locationPermissionResult(
+        grantResults.any { it == PackageManager.PERMISSION_GRANTED },
       )
     }
   }

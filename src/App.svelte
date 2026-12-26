@@ -1680,7 +1680,7 @@
                               {$t(about.title)}
                               {#if about.danger}<span class="tag warn">{$t("опасное")}</span>{/if}
                               {#if !about.supported}<span class="tag">{$t("пока не поддерживается")}</span>{/if}
-                              <small>{$t(about.detail)}{about.group === "node" ? ` ${$t("Разделы: {list}", { list: info.node.join(", ") })}` : ""}</small>
+                              <small>{$t(about.detail)}{about.group === "node" ? ` ${$t("Разделы: {list}", { list: info.node.join(", ") })}` : ""}{about.id === "internet" ? ` ${$t("Адреса: {list}", { list: info.internet.join(", ") })}` : ""}</small>
                               <small>{$t("Зачем модулю: {reason}", { reason: asked.reason })}</small>
                               {#if asked.last_used}<small>{$t("Последний раз: {when}", { when: formatSavedAt(asked.last_used) })}</small>{:else if asked.granted}<small>{$t("Ещё не пользовался")}</small>{/if}
                               {#if about.id === "sync" && asked.granted && info.sync_error}<small role="status"><span class="tag warn">{$t("не получилось")}</span> {$tm(info.sync_error)}</small>{/if}

@@ -15,8 +15,8 @@ const HOME_NAVIGATION_HOST: &str = "desktop.invalid";
 /// Turn off in the engine what an installed module must not have. Its page
 /// loads only after this.
 #[cfg(target_os = "linux")]
-fn restrict(webview: &tauri::Webview, microphone: Option<Heard>) -> AppResult<()> {
-    let media = microphone.is_some();
+pub(crate) fn restrict(webview: &tauri::Webview, devices: Devices) -> AppResult<()> {
+    let media = devices.microphone || devices.camera;
     webview
         .with_webview(move |platform| {
             use webkit2gtk::{SettingsExt, WebViewExt};
@@ -30,42 +30,86 @@ fn restrict(webview: &tauri::Webview, microphone: Option<Heard>) -> AppResult<()
             }
         })
         .map_err(|error| AppError::Internal(error.to_string()))?;
-    answer_devices(webview, microphone)
+    answer_devices(webview, devices)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn restrict(webview: &tauri::Webview, microphone: Option<Heard>) -> AppResult<()> {
-    answer_devices(webview, microphone)
+pub(crate) fn restrict(webview: &tauri::Webview, devices: Devices) -> AppResult<()> {
+    answer_devices(webview, devices)
 }
 
-/// Called when a page is given the microphone.
-pub type Heard = Box<dyn Fn() + Send>;
+/// Called with what a page was given.
+pub type Used = Box<dyn Fn(&[Permission]) + Send>;
 
-/// Answer no to the camera, the location and the like, and to the microphone
-/// unless it is allowed. A request for both the camera and the microphone is
-/// refused whole. Windows and macOS ask the person themselves.
-pub fn answer_devices(webview: &tauri::Webview, microphone: Option<Heard>) -> AppResult<()> {
+/// The devices a view may use. None by default.
+#[derive(Default)]
+pub struct Devices {
+    pub microphone: bool,
+    pub camera: bool,
+    pub location: bool,
+    pub used: Option<Used>,
+}
+
+impl Devices {
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    fn allowed(&self) -> Vec<Permission> {
+        [
+            (self.microphone, Permission::Microphone),
+            (self.camera, Permission::Camera),
+            (self.location, Permission::Location),
+        ]
+        .into_iter()
+        .filter_map(|(allowed, permission)| allowed.then_some(permission))
+        .collect()
+    }
+}
+
+/// Answer no to what is not allowed: a request for the camera and the
+/// microphone together is refused whole unless both are. Windows and macOS ask
+/// the person themselves.
+pub fn answer_devices(webview: &tauri::Webview, devices: Devices) -> AppResult<()> {
     #[cfg(target_os = "linux")]
     webview
         .with_webview(move |platform| {
             use webkit2gtk::glib::prelude::Cast;
             use webkit2gtk::{
-                PermissionRequestExt, UserMediaPermissionRequest, UserMediaPermissionRequestExt,
-                WebViewExt,
+                GeolocationPermissionRequest, PermissionRequestExt, UserMediaPermissionRequest,
+                UserMediaPermissionRequestExt, WebViewExt,
             };
             platform
                 .inner()
                 .connect_permission_request(move |_, request| {
-                    let audio_only = request
-                        .downcast_ref::<UserMediaPermissionRequest>()
-                        .is_some_and(|media| {
-                            media.is_for_audio_device() && !media.is_for_video_device()
-                        });
-                    if let Some(heard) = microphone.as_ref().filter(|_| audio_only) {
-                        heard();
-                        request.allow();
-                    } else {
-                        request.deny();
+                    let given =
+                        if let Some(media) = request.downcast_ref::<UserMediaPermissionRequest>() {
+                            let (audio, video) =
+                                (media.is_for_audio_device(), media.is_for_video_device());
+                            let allowed = (audio || video)
+                                && (!audio || devices.microphone)
+                                && (!video || devices.camera);
+                            let mut given = Vec::new();
+                            if audio {
+                                given.push(Permission::Microphone);
+                            }
+                            if video {
+                                given.push(Permission::Camera);
+                            }
+                            allowed.then_some(given)
+                        } else if request
+                            .downcast_ref::<GeolocationPermissionRequest>()
+                            .is_some()
+                        {
+                            devices.location.then(|| vec![Permission::Location])
+                        } else {
+                            None
+                        };
+                    match given {
+                        Some(given) => {
+                            if let Some(used) = &devices.used {
+                                used(&given);
+                            }
+                            request.allow();
+                        }
+                        None => request.deny(),
                     }
                     true
                 });
@@ -75,8 +119,11 @@ pub fn answer_devices(webview: &tauri::Webview, microphone: Option<Heard>) -> Ap
     {
         let _ = webview;
         // There is no telling when: count it from the opening.
-        if let Some(heard) = microphone {
-            heard();
+        let allowed = devices.allowed();
+        if let Some(used) = &devices.used
+            && !allowed.is_empty()
+        {
+            used(&allowed);
         }
     }
     Ok(())
@@ -232,21 +279,26 @@ pub async fn open_access(
         )
         .map_err(|error| AppError::Internal(error.to_string()))?;
     if restricted {
-        let microphone = matches!(
-            view,
+        let devices = match view {
             View::Module {
-                microphone: true,
+                microphone,
+                camera,
+                location,
                 ..
+            } => {
+                let (app, id) = (app.clone(), module_id.to_owned());
+                Devices {
+                    microphone,
+                    camera,
+                    location,
+                    used: Some(Box::new(move |given: &[Permission]| {
+                        app.state::<Arc<Grants>>().used(&id, given);
+                    })),
+                }
             }
-        )
-        .then(|| {
-            let (app, id) = (app.clone(), module_id.to_owned());
-            Box::new(move || {
-                app.state::<Arc<Grants>>()
-                    .used(&id, &[Permission::Microphone]);
-            }) as Heard
-        });
-        restrict(&offline_webview, microphone)?;
+            View::Package => Devices::default(),
+        };
+        restrict(&offline_webview, devices)?;
     }
     let cookie = Cookie::build((SESSION_COOKIE, access.token))
         .domain("127.0.0.1")
@@ -265,4 +317,57 @@ pub async fn open_access(
     }
     crate::window_chrome::show_content(app, crate::state::ActiveView::Offline)?;
     Ok(())
+}
+
+/// The hidden copy of a module (`background`): a view of its own that is never
+/// shown, with no device, no new window, no download and, on Linux, its own
+/// address as the proxy, like the page on the screen.
+pub fn open_background(app: &AppHandle, label: &str, access: OfflineAccess) -> AppResult<()> {
+    fn internal(error: impl std::fmt::Display) -> AppError {
+        AppError::Internal(error.to_string())
+    }
+    let root_url = access.root_url.clone();
+    if !root_url.starts_with('/') || root_url.starts_with("//") || root_url.contains('#') {
+        return Err(AppError::InvalidPackage("invalid offline root URL".into()));
+    }
+    let target = format!("{}{}", access.origin, root_url)
+        .parse::<tauri::Url>()
+        .map_err(internal)?;
+    let allowed_origin = access.origin.clone();
+    let main_window = app
+        .get_window("main")
+        .ok_or_else(|| AppError::Internal("главное окно не найдено".into()))?;
+    if let Some(existing) = app.get_webview(label) {
+        existing.close().map_err(internal)?;
+    }
+    let builder = WebviewBuilder::new(
+        label,
+        WebviewUrl::External("about:blank".parse().expect("valid static URL")),
+    )
+    .incognito(true)
+    .on_navigation(move |url| {
+        url.as_str() == "about:blank" || url.origin().ascii_serialization() == allowed_origin
+    })
+    .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+    .on_download(|_, _| false);
+    #[cfg(target_os = "linux")]
+    let builder = builder.proxy_url(access.origin.parse::<tauri::Url>().map_err(internal)?);
+    let view = main_window
+        .add_child(
+            builder,
+            tauri::LogicalPosition::new(0, 0),
+            tauri::LogicalSize::new(1, 1),
+        )
+        .map_err(internal)?;
+    view.hide().map_err(internal)?;
+    restrict(&view, Devices::default())?;
+    // Not the cookie of the page on the screen, which it would replace.
+    let cookie = Cookie::build((crate::offline_gateway::BACKGROUND_COOKIE, access.token))
+        .domain("127.0.0.1")
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Strict)
+        .build();
+    view.set_cookie(cookie).map_err(internal)?;
+    view.navigate(target).map_err(internal)
 }

@@ -620,12 +620,16 @@ fn a_permission_comes_with_a_reason() {
 
 #[test]
 fn what_is_not_supported_yet_can_be_asked_for_and_not_switched_on() {
+    // Everything works on the desktop and Android.
+    let Some(later) = permissions::STANDARD.iter().find(|about| !about.supported) else {
+        return;
+    };
+    let name = serde_json::to_value(later.id).unwrap();
     let client = Client::new();
-    client.install(manifest("proba", &["camera"]));
-    let camera = Permission::Camera;
-    assert!(switch(client.data.path(), &client.grants, "proba", camera, true).is_err());
+    client.install(manifest("proba", &[name.as_str().unwrap()]));
+    assert!(switch(client.data.path(), &client.grants, "proba", later.id, true).is_err());
     let print = package::fingerprint(&program(client.data.path(), "proba").unwrap()).unwrap();
-    client.grants.set("proba", &print, camera, true).unwrap();
+    client.grants.set("proba", &print, later.id, true).unwrap();
     assert!(granted(&client).is_empty());
 }
 
@@ -672,6 +676,7 @@ async fn each_permission_alone_gives_its_own_part_and_nothing_else() {
     let mut module = manifest("proba", &names);
     module["node"] = json!(["/api/drive/"]);
     module["sync"] = json!(["c"]);
+    module["internet"] = json!(["https://api.example.com"]);
     client.install(module);
     let access = client.open(&gateway, "proba").await;
     let requests = [
@@ -684,6 +689,11 @@ async fn each_permission_alone_gives_its_own_part_and_nothing_else() {
         (Permission::FilesWrite, Method::PUT, "folders/x/file"),
         (Permission::Web, Method::GET, "web"),
         (Permission::Storage, Method::GET, "records/c"),
+        (Permission::ClipboardRead, Method::GET, "clipboard"),
+        (Permission::ClipboardWrite, Method::PUT, "clipboard"),
+        (Permission::Notifications, Method::POST, "notifications"),
+        (Permission::Internet, Method::POST, "internet"),
+        (Permission::Lan, Method::GET, "lan"),
     ];
     for only in permissions::STANDARD.iter().filter(|about| about.supported) {
         let only = only.id;
@@ -700,11 +710,15 @@ async fn each_permission_alone_gives_its_own_part_and_nothing_else() {
             .await
             .unwrap();
         let policy = page.headers()["permissions-policy"].to_str().unwrap();
-        assert!(policy.contains("camera=()"));
-        assert_eq!(
-            policy.contains("microphone=(self)"),
-            only == Permission::Microphone
-        );
+        assert!(policy.contains("clipboard-read=()"));
+        for (device, name) in [
+            (Permission::Microphone, "microphone"),
+            (Permission::Camera, "camera"),
+            (Permission::Location, "geolocation"),
+        ] {
+            assert_eq!(policy.contains(&format!("{name}=(self)")), only == device);
+            assert_eq!(policy.contains(&format!("{name}=()")), only != device);
+        }
         switch(client.data.path(), &client.grants, "proba", only, false).unwrap();
     }
 }
@@ -976,4 +990,82 @@ async fn two_devices_agree_through_a_real_node() {
         lost.iter().map(|one| &one.data).collect::<Vec<_>>(),
         [&json!("first")]
     );
+}
+
+#[test]
+fn internet_and_its_addresses_come_together() {
+    let client = Client::new();
+    assert!(client.offer(manifest("proba", &["internet"])).is_err());
+    let mut module = manifest("proba", &[]);
+    module["internet"] = json!(["https://api.example.com"]);
+    assert!(client.offer(module).is_err());
+    for origins in [
+        json!(["http://api.example.com"]),
+        json!(["https://127.0.0.1"]),
+    ] {
+        let mut module = manifest("proba", &["internet"]);
+        module["internet"] = origins;
+        assert!(client.offer(module).is_err());
+    }
+    let mut module = manifest("proba", &["internet"]);
+    module["internet"] = json!(["https://api.example.com"]);
+    client.offer(module).unwrap();
+}
+
+#[tokio::test]
+async fn the_internet_reaches_only_named_public_sites() {
+    let client = Client::new();
+    let gateway = OfflineGateway::start(client.data.path()).await.unwrap();
+    let mut module = manifest("proba", &["internet"]);
+    module["internet"] = json!(["https://api.example.com"]);
+    client.install(module);
+    client.permit("proba", Permission::Internet);
+    let access = client.open(&gateway, "proba").await;
+    for address in [
+        "https://evil.example/x",
+        "http://api.example.com/x",
+        "https://api.example.com.evil.example/x",
+        "http://127.0.0.1:1/x",
+    ] {
+        let path = format!("/_client/v1/internet?url={}", urlencode(address));
+        let (status, body) = call(&access, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{address}: {body}");
+    }
+}
+
+fn urlencode(text: &str) -> String {
+    url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
+}
+
+#[tokio::test]
+async fn a_hidden_copy_gets_nothing_that_only_the_screen_may_have() {
+    let client = Client::new();
+    let gateway = OfflineGateway::start(client.data.path()).await.unwrap();
+    client.install(manifest(
+        "proba",
+        &["background", "microphone", "clipboard.read", "storage"],
+    ));
+    for permission in [
+        Permission::Microphone,
+        Permission::ClipboardRead,
+        Permission::Storage,
+    ] {
+        client.permit("proba", permission);
+    }
+    let (path, mut api) = load(client.data.path(), &client.grants, "proba").unwrap();
+    api.background = true;
+    assert!(!api.allows(Permission::Microphone));
+    assert!(api.allows(Permission::Storage));
+    assert!(api.permissions_policy().contains("microphone=()"));
+    let access = gateway.activate_module(path, api).await.unwrap();
+    let (status, _) = call(&access, Method::GET, "/_client/v1/clipboard", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(&access, Method::GET, "/_client/v1/records/c", None).await;
+    assert_eq!(status, StatusCode::OK);
+    // The page on the screen runs at the same time, at its own address.
+    let shown = client.open(&gateway, "proba").await;
+    let (status, _) = call(&access, Method::GET, "/_client/v1/records/c", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&shown, Method::GET, "/_client/v1/records/c", None).await;
+    assert_eq!(status, StatusCode::OK);
 }
