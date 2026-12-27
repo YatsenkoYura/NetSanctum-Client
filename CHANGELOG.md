@@ -4,6 +4,8 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+## [4.0.0-beta.5] - 2026-12-27
+
 ### Added
 
 - «Мои устройства»: the tabs open on an Android device, with its permission. They can
