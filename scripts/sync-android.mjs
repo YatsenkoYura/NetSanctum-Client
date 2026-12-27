@@ -29,6 +29,16 @@ const deviceControlTarget = resolve(
   androidProject,
   "src/main/java/dev/netsanctum/desktop/DeviceControl.kt",
 );
+const deviceSensesSource = resolve(root, "src-tauri/android/DeviceSenses.kt");
+const deviceSensesTarget = resolve(
+  androidProject,
+  "src/main/java/dev/netsanctum/desktop/DeviceSenses.kt",
+);
+const deviceVoiceSource = resolve(root, "src-tauri/android/DeviceVoice.kt");
+const deviceVoiceTarget = resolve(
+  androidProject,
+  "src/main/java/dev/netsanctum/desktop/DeviceVoice.kt",
+);
 const webDownloadsSource = resolve(root, "src-tauri/android/WebDownloads.kt");
 const webDownloadsTarget = resolve(
   androidProject,
@@ -49,6 +59,8 @@ await copyFile(activitySource, activityTarget);
 await copyFile(deviceFilesSource, deviceFilesTarget);
 await copyFile(backgroundSource, backgroundTarget);
 await copyFile(deviceControlSource, deviceControlTarget);
+await copyFile(deviceSensesSource, deviceSensesTarget);
+await copyFile(deviceVoiceSource, deviceVoiceTarget);
 await copyFile(webDownloadsSource, webDownloadsTarget);
 await mkdir(dirname(networkSecurityTarget), { recursive: true });
 await copyFile(networkSecuritySource, networkSecurityTarget);
@@ -119,6 +131,20 @@ if (!manifest.includes('android:name=".MediaTitlesListener"')) {
   manifest = manifest.replace(
     "        <provider",
     '        <service\n            android:name=".MediaTitlesListener"\n            android:exported="false"\n            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">\n            <intent-filter>\n                <action android:name="android.service.notification.NotificationListenerService" />\n            </intent-filter>\n        </service>\n\n        <provider',
+  );
+}
+// The microphone and the camera for the person's own devices, `DeviceSenses.kt`.
+for (const kind of ["MICROPHONE", "CAMERA"]) {
+  if (manifest.includes(`android.permission.FOREGROUND_SERVICE_${kind}`)) continue;
+  manifest = manifest.replace(
+    '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+    `<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_${kind}" />`,
+  );
+}
+if (!manifest.includes('android:name=".DeviceSensesService"')) {
+  manifest = manifest.replace(
+    "        <provider",
+    '        <service\n            android:name=".DeviceSensesService"\n            android:exported="false"\n            android:foregroundServiceType="microphone|camera" />\n\n        <provider',
   );
 }
 if (!manifest.includes('android:name=".DownloadService"')) {

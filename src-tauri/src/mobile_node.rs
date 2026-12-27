@@ -771,3 +771,48 @@ pub fn device_tab_run<R: Runtime>(
     let answer: ScriptValue = ask_device(app, "deviceTabRun", payload)?;
     serde_json::from_str(&answer.value).map_err(|error| AppError::Internal(error.to_string()))
 }
+
+/// Which of the two some device is allowed; the plugin keeps them ready.
+pub fn hold_senses<R: Runtime>(app: &AppHandle<R>, wanted: crate::modules::devices::Senses) {
+    let Some(plugin) = app.try_state::<MobileNodePlugin<R>>() else {
+        return;
+    };
+    if let Err(error) = plugin.0.run_mobile_plugin::<()>("holdSenses", wanted) {
+        eprintln!("device senses: {error}");
+    }
+}
+
+pub fn device_senses<R: Runtime>(app: &AppHandle<R>) -> AppResult<crate::modules::devices::Senses> {
+    ask_device(app, "deviceSenses", ())
+}
+
+#[derive(Serialize)]
+struct DeviceSensePayload<'a> {
+    #[serde(flatten)]
+    question: crate::modules::devices::Sense,
+    viewer: &'a str,
+}
+
+pub fn device_sense<R: Runtime>(
+    app: &AppHandle<R>,
+    question: crate::modules::devices::Sense,
+    viewer: &str,
+) -> AppResult<serde_json::Value> {
+    ask_device(app, "deviceSense", DeviceSensePayload { question, viewer })
+}
+
+#[derive(Serialize)]
+struct DeviceVoicePayload<'a> {
+    #[serde(flatten)]
+    voice: crate::modules::devices::Voice,
+    viewer: &'a str,
+}
+
+pub fn device_voice<R: Runtime>(
+    app: &AppHandle<R>,
+    voice: crate::modules::devices::Voice,
+    viewer: &str,
+) -> AppResult<()> {
+    ask_device::<_, serde_json::Value>(app, "deviceVoice", DeviceVoicePayload { voice, viewer })
+        .map(drop)
+}

@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { Act, Answer } from "./mirror";
 
 /** What a trusted device may do here. The core decides by it, `store.rs`. */
-export type Right = "info" | "media" | "tabs";
+export type Right = "info" | "media" | "tabs" | "microphone" | "camera" | "speaker";
 
 export interface Device {
   id: string;
@@ -59,14 +59,31 @@ export interface RemoteState {
   media: Media | null;
   /** Null when not allowed, or where the client has no tabs to share. Absent in 4.0.0-beta.4. */
   tabs?: RemoteTab[] | null;
+  /** What it can give right now; null when not allowed or not possible there. */
+  senses?: Senses | null;
 }
+
+export interface Senses { microphone: boolean; camera: boolean; speaker: boolean }
+
+/** `say`: 16-bit mono at 16 kHz, base64, up to half a second. */
+export type Voice = { voice: "ring" | "stop" } | { voice: "say"; sound: string };
+
+/** `after` of the next question is `next` of the last answer. */
+export type Sense =
+  | { sense: "listen"; after?: number | null; stop?: boolean }
+  | { sense: "look"; after?: number; front?: boolean; stop?: boolean };
+
+/** 16-bit mono, base64. */
+export interface Sound { rate: number; next: number; sound: string }
+/** JPEG, base64, to be turned clockwise. No picture: nothing newer yet. */
+export interface Picture { next: number; turn?: number; picture?: string }
 
 export type MediaCommand =
   | { act: "play" | "pause" | "next" | "previous" }
   | { act: "seek" | "volume"; value: number };
 
 /** What Android still has to be told by the person. */
-export interface Needs { titles: boolean; battery: boolean }
+export interface Needs { titles: boolean; battery: boolean; senses: boolean }
 
 export const devicesStatus = (): Promise<DevicesStatus> => invoke("devices_status");
 export const devicesStart = (): Promise<DevicesStatus> => invoke("devices_start");
@@ -90,6 +107,10 @@ export const deviceMirror = (
   tab: number,
   question: { viewer: string; epoch: string; seq: number; acts: Act[]; want: number[] },
 ): Promise<Answer> => invoke("devices_ask", { id, action: { do: "mirror", tab, question } });
+export const deviceVoice = (id: string, voice: Voice): Promise<void> =>
+  invoke("devices_ask", { id, action: { do: "voice", voice } });
+export const deviceSense = <T>(id: string, question: Sense): Promise<T> =>
+  invoke("devices_ask", { id, action: { do: "sense", question } });
 /** Android: what is missing; with `open`, the system's page for it opens. */
 export const devicesNeeds = (open?: keyof Needs): Promise<Needs> =>
   invoke("devices_settings", { open: open ?? null });

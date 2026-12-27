@@ -39,6 +39,25 @@ pub(crate) fn restrict(webview: &tauri::Webview, devices: Devices) -> AppResult<
     answer_devices(webview, devices)
 }
 
+/// The client's own page may use the microphone: to speak out loud on another
+/// device, see `modules/devices`. The other systems ask the person themselves.
+#[cfg(target_os = "linux")]
+pub fn allow_microphone(shell: &tauri::Webview) -> AppResult<()> {
+    shell
+        .with_webview(|platform| {
+            use webkit2gtk::{SettingsExt, WebViewExt};
+            if let Some(settings) = WebViewExt::settings(&platform.inner()) {
+                settings.set_enable_media_stream(true);
+            }
+        })
+        .map_err(|error| AppError::Internal(error.to_string()))?;
+    let devices = Devices {
+        microphone: true,
+        ..Devices::default()
+    };
+    answer_devices(shell, devices)
+}
+
 /// Called with what a page was given.
 pub type Used = Box<dyn Fn(&[Permission]) + Send>;
 

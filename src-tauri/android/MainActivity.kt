@@ -29,6 +29,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onPause() {
+    DeviceSenses.paused(this)
     NodeViewPlugin.activityPaused()
     super.onPause()
   }
@@ -36,6 +37,7 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     NodeViewPlugin.activityResumed()
+    DeviceSenses.resumed(this)
   }
 
   override fun onPictureInPictureModeChanged(
@@ -59,6 +61,7 @@ class MainActivity : TauriActivity() {
         grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED },
       )
     }
+    if (requestCode == DeviceSenses.PERMISSION_REQUEST) DeviceSenses.permissionResult(this)
     if (requestCode == NodeViewPlugin.LOCATION_PERMISSION_REQUEST) {
       // Coarse alone is enough.
       NodeViewPlugin.locationPermissionResult(

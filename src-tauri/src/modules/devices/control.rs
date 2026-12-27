@@ -67,6 +67,54 @@ pub enum TabCommand {
     Close,
 }
 
+/// What a device can do right now for whoever looks for it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Senses {
+    pub microphone: bool,
+    pub camera: bool,
+    pub speaker: bool,
+}
+
+/// Out loud on the device, whatever its volume.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "voice", rename_all = "snake_case")]
+pub enum Voice {
+    /// For half a minute.
+    Ring,
+    /// The next piece of what a person says: 16-bit mono at 16 kHz, base64.
+    Say {
+        sound: String,
+    },
+    Stop,
+}
+
+/// A question about what is around the device. Capturing starts with the first
+/// one and ends by `stop`, or by itself when they no longer come. `after` is
+/// `next` of the last answer.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(tag = "sense", rename_all = "snake_case")]
+pub enum Sense {
+    /// The sound since `after`: `rate`, `next` and `sound`, 16-bit mono.
+    Listen {
+        #[serde(default)]
+        after: Option<u64>,
+        #[serde(default)]
+        stop: bool,
+    },
+    /// The last picture, if newer: `next`, `picture` (JPEG) and `turn`, the
+    /// degrees to turn it clockwise.
+    Look {
+        #[serde(default)]
+        after: u64,
+        /// The camera on the side of the screen.
+        #[serde(default)]
+        front: bool,
+        #[serde(default)]
+        stop: bool,
+    },
+}
+
 /// Blocking: called away from the async threads.
 pub trait Control: Send + Sync {
     fn info(&self) -> AppResult<Info>;
@@ -84,6 +132,17 @@ pub trait Control: Send + Sync {
     /// looks, for the device to tell its person.
     fn tab_run(&self, _tab: u32, _script: &str, _viewer: &str) -> AppResult<Value> {
         Err(failed("На том устройстве вкладками пока нельзя управлять"))
+    }
+    /// None where the client cannot share them.
+    fn senses(&self) -> AppResult<Option<Senses>> {
+        Ok(None)
+    }
+    /// `viewer` is told to the person of the device for as long as it goes on.
+    fn sense(&self, _question: Sense, _viewer: &str) -> AppResult<Value> {
+        Err(failed("То устройство пока не делится микрофоном и камерой"))
+    }
+    fn voice(&self, _voice: Voice, _viewer: &str) -> AppResult<()> {
+        Err(failed("На том устройстве пока нельзя позвонить"))
     }
 }
 
@@ -161,6 +220,18 @@ impl Control for ThisDevice {
 
     fn tab_run(&self, tab: u32, script: &str, viewer: &str) -> AppResult<Value> {
         crate::mobile_node::device_tab_run(&self.app, tab, script, viewer)
+    }
+
+    fn senses(&self) -> AppResult<Option<Senses>> {
+        crate::mobile_node::device_senses(&self.app).map(Some)
+    }
+
+    fn sense(&self, question: Sense, viewer: &str) -> AppResult<Value> {
+        crate::mobile_node::device_sense(&self.app, question, viewer)
+    }
+
+    fn voice(&self, voice: Voice, viewer: &str) -> AppResult<()> {
+        crate::mobile_node::device_voice(&self.app, voice, viewer)
     }
 }
 

@@ -75,6 +75,7 @@ internal object BackgroundModules {
   fun holdDevices(context: Context, stopped: (() -> Unit)?) {
     main.post {
       devicesStopped = stopped
+      if (stopped == null) DeviceVoice.stop()
       DeviceControl.keepWifi(context, stopped != null)
       ModuleBackgroundService.update(context)
     }
@@ -103,6 +104,7 @@ internal object BackgroundModules {
   fun stopAll(context: Context) {
     val stopped = devicesStopped
     devicesStopped = null
+    DeviceVoice.stop()
     DeviceControl.keepWifi(context, false)
     close(null)
     ModuleBackgroundService.update(context)
@@ -276,7 +278,9 @@ class ModuleBackgroundService : Service() {
     } else {
       startForeground(NOTIFICATION_ID, notification)
     }
-    if (intent?.action == ACTION_STOP) {
+    if (intent?.action == ACTION_QUIET) {
+      Handler(Looper.getMainLooper()).post { DeviceVoice.quiet() }
+    } else if (intent?.action == ACTION_STOP) {
       Handler(Looper.getMainLooper()).post { BackgroundModules.stopAll(this) }
     } else if (BackgroundModules.isEmpty()) {
       finish()
@@ -298,6 +302,7 @@ class ModuleBackgroundService : Service() {
     private const val CHANNEL = "netsanctum_modules"
     private const val NOTIFICATION_ID = 4301
     private const val ACTION_STOP = "dev.netsanctum.desktop.STOP_BACKGROUND_MODULES"
+    private const val ACTION_QUIET = "dev.netsanctum.desktop.QUIET_DEVICE_VOICE"
 
     /** Started, told of a change, or stopped when nothing is left. */
     internal fun update(context: Context) {
@@ -337,10 +342,17 @@ class ModuleBackgroundService : Service() {
         PendingIntent.getActivity(context, 0, it, PendingIntent.FLAG_IMMUTABLE)
       }
       val titles = BackgroundModules.titles().joinToString(", ")
+      val quiet = PendingIntent.getService(
+        context,
+        1,
+        Intent(context, ModuleBackgroundService::class.java).setAction(ACTION_QUIET),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+      )
       return NotificationCompat.Builder(context, CHANNEL)
         .setSmallIcon(context.applicationInfo.icon)
         .setContentTitle(
-          BackgroundModules.viewer()?.let { tr("Вкладку смотрят с «$it»", "“$it” is looking at a tab") }
+          DeviceVoice.source()?.let { tr("Вас зовут с «$it»", "Someone calls you from “$it”") }
+            ?: BackgroundModules.viewer()?.let { tr("Вкладку смотрят с «$it»", "“$it” is looking at a tab") }
             ?: tr("Модули работают в фоне", "Modules are working in the background"),
         )
         .setContentText(titles)
@@ -348,6 +360,7 @@ class ModuleBackgroundService : Service() {
         .setOnlyAlertOnce(true)
         .setSilent(true)
         .setContentIntent(open)
+        .apply { if (DeviceVoice.source() != null) addAction(0, tr("Тихо", "Quiet"), quiet) }
         .addAction(0, tr("Остановить", "Stop"), stop)
         .build()
     }

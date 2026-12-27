@@ -504,6 +504,10 @@ pub fn run() {
                     }
                     _ => {}
                 });
+                #[cfg(target_os = "linux")]
+                if let Some(shell) = app.get_webview("main") {
+                    offline_view::allow_microphone(&shell)?;
+                }
             }
             Ok(())
         })

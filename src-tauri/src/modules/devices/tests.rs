@@ -1,13 +1,17 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::control::{Control, Info, Media, MediaCommand};
+use super::control::{Control, Info, Media, MediaCommand, Sense, Senses, Voice};
 use super::link::Action;
 use super::store::{Right, Store};
 use super::*;
 
 #[derive(Default)]
-struct Fake(Mutex<Vec<MediaCommand>>, Mutex<Vec<String>>);
+struct Fake(
+    Mutex<Vec<MediaCommand>>,
+    Mutex<Vec<String>>,
+    Mutex<Vec<String>>,
+);
 
 impl Control for Fake {
     fn info(&self) -> AppResult<Info> {
@@ -28,6 +32,24 @@ impl Control for Fake {
     fn command(&self, command: MediaCommand) -> AppResult<()> {
         self.0.lock().unwrap().push(command);
         Ok(())
+    }
+
+    fn senses(&self) -> AppResult<Option<Senses>> {
+        Ok(Some(Senses {
+            microphone: true,
+            camera: true,
+            speaker: true,
+        }))
+    }
+
+    fn voice(&self, voice: Voice, viewer: &str) -> AppResult<()> {
+        self.2.lock().unwrap().push(format!("{viewer}: {voice:?}"));
+        Ok(())
+    }
+
+    fn sense(&self, _: Sense, viewer: &str) -> AppResult<Value> {
+        self.2.lock().unwrap().push(viewer.into());
+        Ok(serde_json::json!({ "next": 1 }))
     }
 
     /// A page without the script at first, then with a megabyte in it.
@@ -231,4 +253,71 @@ async fn a_page_longer_than_a_message_arrives_whole_if_allowed() {
     assert_eq!(*b.fake.1.lock().unwrap(), ["Комп"; 3]);
     // The link is as good as before.
     a.inner.ask(&b.id, Action::State).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_microphone_and_the_camera_are_allowed_apart() {
+    let (a, b) = paired().await;
+    let listen = Action::Sense {
+        question: Sense::Listen {
+            after: None,
+            stop: false,
+        },
+    };
+    let look = Action::Sense {
+        question: Sense::Look {
+            after: 0,
+            front: false,
+            stop: false,
+        },
+    };
+    // Everything else allowed gives neither.
+    for right in [Right::Info, Right::Media, Right::Tabs] {
+        b.inner.store.allow(&a.id, right, true).unwrap();
+    }
+    assert!(a.inner.ask(&b.id, listen.clone()).await.is_err());
+    assert!(a.inner.ask(&b.id, look.clone()).await.is_err());
+    let state = a.inner.ask(&b.id, Action::State).await.unwrap();
+    assert!(state["senses"].is_null());
+    assert!(!b.inner.store.gives(Right::Microphone));
+
+    b.inner.store.allow(&a.id, Right::Microphone, true).unwrap();
+    assert!(b.inner.store.gives(Right::Microphone) && !b.inner.store.gives(Right::Camera));
+    a.inner.ask(&b.id, listen.clone()).await.unwrap();
+    assert!(a.inner.ask(&b.id, look.clone()).await.is_err());
+    let state = a.inner.ask(&b.id, Action::State).await.unwrap();
+    assert_eq!(state["senses"]["microphone"], true);
+    assert_eq!(state["senses"]["camera"], false);
+
+    b.inner.store.allow(&a.id, Right::Camera, true).unwrap();
+    a.inner.ask(&b.id, look.clone()).await.unwrap();
+    // The device can say who it is.
+    assert_eq!(*b.fake.2.lock().unwrap(), ["Комп"; 2]);
+
+    b.inner
+        .store
+        .allow(&a.id, Right::Microphone, false)
+        .unwrap();
+    assert!(a.inner.ask(&b.id, listen).await.is_err());
+}
+
+#[tokio::test]
+async fn a_voice_is_heard_only_where_it_was_allowed() {
+    let (a, b) = paired().await;
+    // Half a second, the longest piece the interface sends.
+    let say = Action::Voice {
+        voice: Voice::Say {
+            sound: "A".repeat(21_336),
+        },
+    };
+    b.inner.store.allow(&a.id, Right::Microphone, true).unwrap();
+    assert!(a.inner.ask(&b.id, say.clone()).await.is_err());
+    assert!(b.fake.2.lock().unwrap().is_empty());
+
+    b.inner.store.allow(&a.id, Right::Speaker, true).unwrap();
+    a.inner.ask(&b.id, say).await.unwrap();
+    let ring = Action::Voice { voice: Voice::Ring };
+    a.inner.ask(&b.id, ring).await.unwrap();
+    let heard = b.fake.2.lock().unwrap();
+    assert!(heard[0].starts_with("Комп: Say") && heard[1] == "Комп: Ring");
 }

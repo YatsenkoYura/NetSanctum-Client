@@ -27,7 +27,7 @@
   let busy = false;
   let timer: number | undefined;
   let closed = false;
-  let needs: Needs = { titles: false, battery: false };
+  let needs: Needs = { titles: false, battery: false, senses: false };
   let name = "";
   let renaming = false;
 
@@ -144,6 +144,15 @@
               <small>{$t("Чтобы связь не пропадала с выключенным экраном, найдите в списке клиент и снимите ограничение")}</small>
             </div>
             <button type="button" class="btn sm" on:click={() => run(() => devicesNeeds("battery"))}>{$t("Открыть настройки")}</button>
+          </div>
+        {/if}
+        {#if needs.senses}
+          <div class="card-row">
+            <div class="card-title">
+              <b>{$t("Микрофон и камера не наготове")}</b>
+              <small>{$t("Вы разрешили их другому устройству, но Android их не даёт или вы остановили их в уведомлении. Нужен доступ к ним")}</small>
+            </div>
+            <button type="button" class="btn sm" on:click={() => run(() => devicesNeeds("senses"))}>{$t("Включить")}</button>
           </div>
         {/if}
         {#if needs.titles}

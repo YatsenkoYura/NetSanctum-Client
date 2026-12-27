@@ -25,6 +25,12 @@ pub enum Right {
     Media,
     /// See the open tabs with all that is in them, and use them.
     Tabs,
+    /// Hear what is around it, to find it.
+    Microphone,
+    /// See what is around it.
+    Camera,
+    /// Ring and speak out loud here.
+    Speaker,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -128,6 +134,12 @@ impl Store {
 
     pub fn trusted(&self) -> Vec<Trusted> {
         self.read(|stored| stored.trusted.clone())
+    }
+
+    /// Some device has this right.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub fn gives(&self, right: Right) -> bool {
+        self.read(|stored| stored.trusted.iter().any(|one| one.allows.contains(&right)))
     }
 
     pub fn find(&self, id: &str) -> Option<Trusted> {

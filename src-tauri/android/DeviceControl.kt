@@ -163,6 +163,7 @@ internal object DeviceControl {
     val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
     return JSObject().apply {
       put("titles", !seesTitles(context))
+      put("senses", DeviceSenses.needsPerson(context))
       put("battery", !power.isIgnoringBatteryOptimizations(context.packageName))
     }
   }

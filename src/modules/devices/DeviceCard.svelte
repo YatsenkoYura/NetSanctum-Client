@@ -2,6 +2,7 @@
   import { onDestroy } from "svelte";
   import { t } from "../../lib/i18n";
   import type { ModuleHost } from "../types";
+  import SenseView from "./SenseView.svelte";
   import {
     deviceMedia,
     deviceState,
@@ -21,9 +22,14 @@
   export let onChange: () => void;
   export let onLook: (tab: RemoteTab) => void;
 
-  const rights: { id: Right; title: string; detail: string }[] = [
+  $: rights = all.filter((right) => !right.phone || host.mobile);
+
+  const all: { id: Right; title: string; detail: string; phone?: boolean }[] = [
     { id: "media", title: "Управлять музыкой и видео", detail: "Видеть, что здесь играет, ставить на паузу, переключать, менять громкость" },
     { id: "tabs", title: "Видеть вкладки и управлять ими", detail: "Всё, что в них открыто, включая пакеты с паролем, и нажимать там за вас. Пароли в полях не передаются" },
+    { id: "speaker", phone: true, title: "Звонить и говорить отсюда вслух", detail: "Громко, даже в беззвучном режиме и с наушниками. В уведомлении видно, кто зовёт, и есть кнопка «Тихо»" },
+    { id: "microphone", phone: true, title: "Слушать микрофон", detail: "Чтобы найти это устройство по звукам вокруг. Уведомление о готовности висит всё время" },
+    { id: "camera", phone: true, title: "Смотреть через камеру", detail: "Чтобы увидеть, где оно лежит. Уведомление такое же" },
     { id: "info", title: "Видеть состояние", detail: "Модель, заряд и свободное место" },
   ];
 
@@ -190,6 +196,10 @@
         {/if}
       </div>
     {/if}
+  {/if}
+
+  {#if device.online && state?.senses}
+    <SenseView {device} senses={state.senses} allows={state.allows} {host} {visible} />
   {/if}
 
   {#if device.online && state?.tabs}

@@ -74,6 +74,16 @@ A lasting link between the person's own devices, in `src-tauri/src/modules/devic
   value; everything else in the page is sent, sealed packages included. Video, canvas
   and frames are left out. The notification on the device names who looks. So far
   only the tabs of Android are shared; any device can look.
+- `microphone` and `camera` are for finding a device, so far an Android one
+  (`DeviceSenses.kt`). Android gives them to an app out of sight only through a service
+  started from the screen, so it starts when some device gets the right and the client is
+  open, and its notification stays. Capturing starts with a question and goes on until
+  that question asks to stop, none comes for 10 seconds, the right is taken away or the
+  service ends. The notification names who listens or looks.
+- `speaker` rings and says out loud what a person speaks into another device
+  (`DeviceVoice.kt`, `speech.ts`), as an alarm and at full volume. A ring ends after 30
+  seconds, a voice 2.5 seconds after its last piece. «Тихо» refuses both for a minute.
+  The client's own page may use the microphone for this on Linux (`allow_microphone`).
 - The private key is not in the vault: a device has to answer while that is locked.
   Whoever can read the files of the client can pose as the device.
 - The announcement on the network has the id, so a device can be recognised there.

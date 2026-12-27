@@ -139,6 +139,32 @@ class DeviceTabArgs {
 }
 
 @InvokeArg
+class HoldSensesArgs {
+  var microphone: Boolean = false
+  var camera: Boolean = false
+  /** Needs nothing to be ready. */
+  var speaker: Boolean = false
+}
+
+@InvokeArg
+class DeviceSenseArgs {
+  /** `listen` or `look`. */
+  lateinit var sense: String
+  var viewer: String = ""
+  var after: Long? = null
+  var front: Boolean = false
+  var stop: Boolean = false
+}
+
+@InvokeArg
+class DeviceVoiceArgs {
+  /** `ring`, `say` or `stop`. */
+  lateinit var voice: String
+  var viewer: String = ""
+  var sound: String = ""
+}
+
+@InvokeArg
 class DeviceSettingsArgs {
   var open: String? = null
 }
@@ -805,11 +831,49 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  /** Some device is allowed the microphone or the camera, see [DeviceSenses]. */
+  @Command
+  fun holdSenses(invoke: Invoke) {
+    val args = invoke.parseArgs(HoldSensesArgs::class.java)
+    DeviceSenses.want(activity, args.microphone, args.camera)
+    invoke.resolve()
+  }
+
+  @Command
+  fun deviceSenses(invoke: Invoke) = onDevice(invoke) { DeviceSenses.state(activity) }
+
+  @Command
+  fun deviceSense(invoke: Invoke) {
+    val args = invoke.parseArgs(DeviceSenseArgs::class.java)
+    onDevice(invoke) {
+      when (args.sense) {
+        "listen" -> DeviceSenses.listen(activity, args.viewer, args.after, args.stop)
+        "look" -> DeviceSenses.look(activity, args.viewer, args.front, args.after ?: 0, args.stop)
+        else -> throw IllegalArgumentException("Неизвестная команда")
+      }
+    }
+  }
+
+  @Command
+  fun deviceVoice(invoke: Invoke) {
+    val args = invoke.parseArgs(DeviceVoiceArgs::class.java)
+    onDevice(invoke) {
+      when (args.voice) {
+        "ring" -> DeviceVoice.ring(activity, args.viewer)
+        "say" -> DeviceVoice.say(activity, args.viewer, args.sound)
+        "stop" -> DeviceVoice.stop()
+        else -> throw IllegalArgumentException("Неизвестная команда")
+      }
+      JSObject()
+    }
+  }
+
   @Command
   fun deviceSettings(invoke: Invoke) {
     val page = invoke.parseArgs(DeviceSettingsArgs::class.java).open
     onDevice(invoke) {
-      if (page != null) DeviceControl.openSettings(activity, page)
+      if (page == "senses") DeviceSenses.enable(activity)
+      else if (page != null) DeviceControl.openSettings(activity, page)
       DeviceControl.needs(activity)
     }
   }

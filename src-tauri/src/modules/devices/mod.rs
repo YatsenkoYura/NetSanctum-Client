@@ -33,7 +33,7 @@ use crate::modules::lan::discovery;
 use crate::state::AppState;
 use control::Control;
 #[cfg(target_os = "android")]
-pub use control::{Info, Media, MediaCommand, Tab, TabCommand};
+pub use control::{Info, Media, MediaCommand, Sense, Senses, Tab, TabCommand, Voice};
 use link::{Action, Link};
 use store::{Right, Store};
 
@@ -183,6 +183,9 @@ pub struct Needs {
     pub titles: bool,
     /// No battery optimisation, or the system ends the client.
     pub battery: bool,
+    /// Another device is allowed the microphone or the camera, but they are not
+    /// ready: no permission of the system, or stopped from the notification.
+    pub senses: bool,
 }
 
 #[derive(Serialize)]
@@ -429,6 +432,24 @@ impl Inner {
         }
         #[cfg(not(target_os = "android"))]
         let _ = (on, &self.app);
+        self.hold_senses();
+    }
+
+    /// Android: the microphone and the camera are made ready while the client is
+    /// on the screen, for as long as some device is allowed them.
+    fn hold_senses(&self) {
+        #[cfg(target_os = "android")]
+        if let Some(app) = &self.app {
+            let on = self.is_on();
+            crate::mobile_node::hold_senses(
+                app,
+                Senses {
+                    microphone: on && self.store.gives(Right::Microphone),
+                    camera: on && self.store.gives(Right::Camera),
+                    speaker: on && self.store.gives(Right::Speaker),
+                },
+            );
+        }
     }
 
     /// Run one connection to its end; `slot` is its place among the incoming.
@@ -497,6 +518,7 @@ impl Inner {
         if let Some(link) = self.links.lock().expect("links lock").get(id) {
             link.close();
         }
+        self.hold_senses();
         Ok(())
     }
 }
@@ -636,7 +658,9 @@ fn devices_allow(
     right: Right,
     allowed: bool,
 ) -> AppResult<()> {
-    devices.0.store.allow(&id, right, allowed)
+    devices.0.store.allow(&id, right, allowed)?;
+    devices.0.hold_senses();
+    Ok(())
 }
 
 #[tauri::command]

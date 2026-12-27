@@ -20,7 +20,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::Inner;
-use super::control::{MediaCommand, TabCommand, mirror};
+use super::control::{MediaCommand, Sense, Senses, TabCommand, Voice, mirror};
 use super::store::{Right, id_of};
 use crate::error::{AppError, AppResult};
 use crate::modules::lan::channel::{self, Frame};
@@ -85,6 +85,14 @@ pub enum Action {
     Mirror {
         tab: u32,
         question: Value,
+    },
+    /// What is heard or seen around the device.
+    Sense {
+        question: Sense,
+    },
+    /// Ring or speak there.
+    Voice {
+        voice: Voice,
     },
 }
 
@@ -521,6 +529,20 @@ async fn answer(inner: &Arc<Inner>, id: &str, action: Value) -> AppResult<Value>
                 } else {
                     None
                 };
+                let (hears, sees, speaks) = (
+                    allows.contains(&Right::Microphone),
+                    allows.contains(&Right::Camera),
+                    allows.contains(&Right::Speaker),
+                );
+                let senses = if hears || sees || speaks {
+                    control.senses()?.map(|ready| Senses {
+                        microphone: hears && ready.microphone,
+                        camera: sees && ready.camera,
+                        speaker: speaks && ready.speaker,
+                    })
+                } else {
+                    None
+                };
                 Ok(json!({
                     "platform": std::env::consts::OS,
                     "version": env!("CARGO_PKG_VERSION"),
@@ -528,6 +550,7 @@ async fn answer(inner: &Arc<Inner>, id: &str, action: Value) -> AppResult<Value>
                     "info": info,
                     "media": media,
                     "tabs": tabs,
+                    "senses": senses,
                 }))
             }
             Action::Media { command } => {
@@ -545,6 +568,23 @@ async fn answer(inner: &Arc<Inner>, id: &str, action: Value) -> AppResult<Value>
                 Ok(Value::Null)
             }
             Action::Mirror { tab, question } => mirror(&*control, tab, &question, &name),
+            Action::Sense { question } => {
+                let right = match question {
+                    Sense::Listen { .. } => Right::Microphone,
+                    Sense::Look { .. } => Right::Camera,
+                };
+                if !allows.contains(&right) {
+                    return Err(failed("На том устройстве это не разрешено"));
+                }
+                control.sense(question, &name)
+            }
+            Action::Voice { voice } => {
+                if !allows.contains(&Right::Speaker) {
+                    return Err(failed("На том устройстве это не разрешено"));
+                }
+                control.voice(voice, &name)?;
+                Ok(Value::Null)
+            }
         }
     };
     tokio::task::spawn_blocking(work).await.map_err(failed)?
