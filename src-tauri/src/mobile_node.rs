@@ -289,6 +289,20 @@ pub fn close_tabs<R: Runtime>(app: &AppHandle<R>, key: &str, prefix: &str) {
     }
 }
 
+/// Close a tab by the number the shell got.
+pub fn close_tab_id<R: Runtime>(app: &AppHandle<R>, id: u32) {
+    if let Some(plugin) = app.try_state::<MobileNodePlugin<R>>() {
+        let _ = plugin.0.run_mobile_plugin::<()>(
+            "closeTabs",
+            TabPayload {
+                key: "",
+                prefix: "",
+                id,
+            },
+        );
+    }
+}
+
 /// Whether the tab is in front of the person now.
 pub fn tab_shown<R: Runtime>(app: &AppHandle<R>, key: &str) -> bool {
     let Some(plugin) = app.try_state::<MobileNodePlugin<R>>() else {

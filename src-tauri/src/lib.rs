@@ -134,7 +134,7 @@ async fn connect_node(
         mobile_node::clear_vault_password(&app);
     }
     #[cfg(not(mobile))]
-    node_view::open(&app, &state)?;
+    node_view::open(&app, &state, None, false)?;
     #[cfg(target_os = "android")]
     mobile_node::open(&app, &state)?;
     #[cfg(all(mobile, not(target_os = "android")))]
@@ -161,7 +161,7 @@ async fn unlock_vault(
     let connection = state.unlock(password).await?;
     #[cfg(not(mobile))]
     if connection.is_connected() {
-        node_view::open(&app, &state)?;
+        node_view::open(&app, &state, None, false)?;
     }
     #[cfg(target_os = "android")]
     if connection.is_connected() {
@@ -184,7 +184,7 @@ async fn unlock_shortcut(
 fn open_node(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
     #[cfg(not(mobile))]
     {
-        node_view::open(&app, &state)
+        node_view::open(&app, &state, None, false)
     }
     #[cfg(target_os = "android")]
     {
@@ -210,25 +210,54 @@ fn open_node_module(
     {
         mobile_node::open_path(&app, &state, Some(&module_path), new_tab.unwrap_or(false))
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(mobile))]
     {
-        let _ = (module_path, new_tab);
-        node_view::open(&app, &state)
+        node_view::open(&app, &state, Some(&module_path), new_tab.unwrap_or(false))
+    }
+    #[cfg(all(mobile, not(target_os = "android")))]
+    {
+        let _ = (app, state, module_path, new_tab);
+        Err(crate::error::AppError::Internal(
+            "Live node browsing is not available on this platform yet.".into(),
+        ))
     }
 }
 
-/// Show an open tab by the number the shell got in `__NETSANCTUM_TABS__`.
+/// Show an open tab by the number the shell got with the list of tabs.
 #[tauri::command]
 fn focus_tab(app: AppHandle, id: u32) -> bool {
     #[cfg(target_os = "android")]
     {
         mobile_node::focus_tab(&app, "", id)
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(mobile))]
+    {
+        window_chrome::show_id(&app, id)
+    }
+    #[cfg(all(mobile, not(target_os = "android")))]
     {
         let _ = (app, id);
         false
     }
+}
+
+#[tauri::command]
+fn close_tab(app: AppHandle, id: u32) {
+    #[cfg(target_os = "android")]
+    mobile_node::close_tab_id(&app, id);
+    #[cfg(not(mobile))]
+    window_chrome::close(&app, id);
+    #[cfg(all(mobile, not(target_os = "android")))]
+    let _ = (app, id);
+}
+
+/// A button of the desktop strip: the same actions as the header of a page.
+#[tauri::command]
+fn chrome_action(app: AppHandle, action: String) {
+    #[cfg(not(mobile))]
+    window_chrome::handle_chrome_action(&app, &action, None);
+    #[cfg(mobile)]
+    let _ = (app, action);
 }
 
 #[tauri::command]
@@ -254,12 +283,8 @@ fn disconnect_node(app: AppHandle, state: State<'_, AppState>) -> AppResult<Conn
     }
     #[cfg(not(mobile))]
     {
-        for label in ["node", "offline"] {
-            if let Some(webview) = app.get_webview(label) {
-                let _ = webview.clear_all_browsing_data();
-                let _ = webview.close();
-            }
-        }
+        window_chrome::close_kind(&app, &window_chrome::Kind::Node);
+        window_chrome::close_kind(&app, &window_chrome::Kind::Package);
         window_chrome::show_home(&app);
     }
     #[cfg(mobile)]
@@ -276,10 +301,7 @@ fn lock_vault(app: AppHandle, state: State<'_, AppState>) -> ConnectionState {
     #[cfg(target_os = "android")]
     mobile_node::close_tabs(&app, "", "node:");
     #[cfg(not(mobile))]
-    if let Some(webview) = app.get_webview("node") {
-        let _ = webview.clear_all_browsing_data();
-        let _ = webview.close();
-    }
+    window_chrome::close_kind(&app, &window_chrome::Kind::Node);
     #[cfg(all(mobile, not(target_os = "android")))]
     let _ = app;
     connection
@@ -429,6 +451,8 @@ pub fn run() {
         open_node,
         open_node_module,
         focus_tab,
+        close_tab,
+        chrome_action,
         show_tabs,
         disconnect_node,
         lock_vault,
@@ -456,6 +480,7 @@ pub fn run() {
             modules::setup(app.handle(), &data_dir);
             #[cfg(not(mobile))]
             {
+                app.manage(window_chrome::Tabs::default());
                 let tray_available = window_chrome::install_tray(app).is_ok();
                 app.state::<AppState>().set_tray_available(tray_available);
                 let app_handle = app.handle().clone();

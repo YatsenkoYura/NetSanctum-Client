@@ -21,7 +21,7 @@ pub mod records;
 pub mod sync;
 pub mod web;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -406,7 +406,7 @@ pub async fn set_module_permission(
     allowed: bool,
 ) -> AppResult<()> {
     if permission == Permission::Web && !allowed {
-        web::close_all(&app);
+        web::close_for(&app, &id);
     }
     let data_dir = state.data_dir().to_owned();
     let grants = grants.inner().clone();
@@ -501,23 +501,19 @@ pub enum View {
     },
 }
 
-/// The module whose page is in the view, so that coming back to it does not
-/// start it anew. On Android leaving the view closes it.
+/// The modules whose pages are open, each in a tab of its own, so that coming
+/// back to one does not start it anew. The value: it may use the microphone,
+/// the camera or the location.
 #[derive(Default)]
-pub struct Shown(Mutex<Option<Opened>>);
-
-struct Opened {
-    id: String,
-    /// It may use the microphone, the camera or the location.
-    devices: bool,
-}
+pub struct Shown(Mutex<HashMap<String, bool>>);
 
 impl Shown {
     #[cfg(not(mobile))]
     fn show_again(&self, app: &AppHandle, id: &str) -> bool {
+        let label = crate::window_chrome::module_label(id);
         self.is(id)
-            && app.get_webview("offline").is_some()
-            && crate::window_chrome::show_content(app, crate::state::ActiveView::Offline).is_ok()
+            && crate::window_chrome::has(app, &label)
+            && crate::window_chrome::show(app, &label).is_ok()
     }
 
     /// Its tab, if it has one: a module open in a tab is not started again.
@@ -531,64 +527,39 @@ impl Shown {
         false
     }
 
-    /// The view is about to hold something else.
-    pub fn clear(&self, app: &AppHandle) {
-        *self.0.lock().expect("shown module lock") = None;
-        web::close_all(app);
+    /// Its tab is closed: the web pages it opened go with it.
+    #[cfg_attr(mobile, allow(dead_code))]
+    fn closed(&self, app: &AppHandle, id: &str) {
+        self.0.lock().expect("shown module lock").remove(id);
+        web::close_for(app, id);
     }
 
+    /// End its page, wherever it is.
     fn forget(&self, app: &AppHandle, id: &str) {
-        // On a phone every module has a tab of its own, shown or not.
         #[cfg(target_os = "android")]
         crate::mobile_node::close_tabs(app, &crate::mobile_node::module_tab(id), "");
-        if self.is(id) {
-            self.clear(app);
-            end_page(app);
-        }
+        #[cfg(not(mobile))]
+        crate::window_chrome::close_label(app, &crate::window_chrome::module_label(id));
+        self.closed(app, id);
     }
 
     pub(crate) fn is(&self, id: &str) -> bool {
-        let shown = self.0.lock().expect("shown module lock");
-        shown.as_ref().is_some_and(|opened| opened.id == id)
-    }
-
-    /// The view is about to be hidden. A page that may hear the microphone, see
-    /// through the camera or know the location does not stay behind: it would go
-    /// on. True if it was ended.
-    #[cfg(not(mobile))]
-    pub fn leave(&self, app: &AppHandle) -> bool {
-        let shown = self.0.lock().expect("shown module lock");
-        let listens = shown.as_ref().is_some_and(|opened| opened.devices);
-        drop(shown);
-        if listens {
-            self.clear(app);
-            end_page(app);
-        }
-        listens
+        self.0.lock().expect("shown module lock").contains_key(id)
     }
 
     fn set(&self, id: &str, devices: bool) {
-        *self.0.lock().expect("shown module lock") = Some(Opened {
-            id: id.to_owned(),
-            devices,
-        });
+        self.0
+            .lock()
+            .expect("shown module lock")
+            .insert(id.to_owned(), devices);
     }
 }
 
-/// End the page. The view itself stays, hidden, until the next one opens. Not at
-/// once, because this may be called by the view itself.
+/// A module's tab was closed in the window.
 #[cfg(not(mobile))]
-fn end_page(app: &AppHandle) {
-    if let Some(view) = app.get_webview("offline") {
-        let _ = view.hide();
-        tauri::async_runtime::spawn(async move {
-            let _ = view.navigate("about:blank".parse().expect("valid static URL"));
-        });
-    }
+pub fn tab_closed(app: &AppHandle, id: &str) {
+    app.state::<Shown>().closed(app, id);
 }
-
-#[cfg(mobile)]
-fn end_page(_app: &AppHandle) {}
 
 async fn start(
     app: &AppHandle,

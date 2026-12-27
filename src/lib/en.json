@@ -655,5 +655,9 @@
   "Страница ещё не готова": "The page is not ready yet",
   "Эту вкладку уже смотрят с других устройств": "Other devices are looking at this tab already",
   "Вкладку уже закрыли": "The tab has been closed",
-  "Вкладка спит: откройте её": "The tab is asleep: open it"
+  "Вкладка спит: откройте её": "The tab is asleep: open it",
+  "Домой": "Home",
+  "Закрыть вкладку": "Close the tab",
+  "Новая вкладка": "New tab",
+  "Забыть ключи sealed-пакетов": "Forget the keys of sealed packages"
 }

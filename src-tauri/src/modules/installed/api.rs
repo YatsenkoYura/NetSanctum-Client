@@ -122,11 +122,8 @@ impl ModuleApi {
         }
         #[cfg(not(mobile))]
         {
-            if !app.state::<super::Shown>().is(&self.manifest.id) {
-                return false;
-            }
-            let shown = app.state::<crate::state::AppState>().active_view()
-                == crate::state::ActiveView::Offline;
+            let shown = crate::window_chrome::active_label(app)
+                == Some(crate::window_chrome::module_label(&self.manifest.id));
             let window = app.get_window("main");
             let visible = window.is_some_and(|window| {
                 window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)

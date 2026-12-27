@@ -9,7 +9,8 @@ use crate::modules::installed::permissions::Permission;
 use crate::offline_gateway::{OfflineAccess, SESSION_COOKIE};
 use crate::state::AppState;
 
-const OFFLINE_WEBVIEW_LABEL: &str = "offline";
+const PACKAGE_WEBVIEW_LABEL: &str = "offline";
+static NEXT_COOKIE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 const HOME_NAVIGATION_HOST: &str = "desktop.invalid";
 
 /// Turn off in the engine what an installed module must not have. Its page
@@ -136,7 +137,7 @@ pub async fn open_access(
     app: &AppHandle,
     access: OfflineAccess,
     module_id: &str,
-    label: &str,
+    title: &str,
     view: View,
 ) -> AppResult<()> {
     let restricted = view != View::Package;
@@ -159,7 +160,12 @@ pub async fn open_access(
     let main_window = app
         .get_window("main")
         .ok_or_else(|| AppError::Internal("главное окно не найдено".into()))?;
-    if let Some(existing) = app.get_webview(OFFLINE_WEBVIEW_LABEL) {
+    // A module has a tab of its own; packages share one, as one is open at a time.
+    let webview_label = match view {
+        View::Module { .. } => crate::window_chrome::module_label(module_id),
+        View::Package => PACKAGE_WEBVIEW_LABEL.to_owned(),
+    };
+    if let Some(existing) = app.get_webview(&webview_label) {
         existing
             .close()
             .map_err(|error| AppError::Internal(error.to_string()))?;
@@ -168,10 +174,10 @@ pub async fn open_access(
     let theme = crate::theme::ThemeStore::new(app.state::<AppState>().data_dir()).load();
     let theme_json =
         serde_json::to_string(&theme).map_err(|error| AppError::Internal(error.to_string()))?;
-    let label_json =
-        serde_json::to_string(label).map_err(|error| AppError::Internal(error.to_string()))?;
+    // The shell's strip is the header now: the page keeps the theme and the keys.
     let initialization_script = r#"
       (() => {
+        __TAB_KEYS__
         addEventListener("DOMContentLoaded", () => {
           // Wear the theme the node last had, not the one saved with the package.
           const theme = __THEME__;
@@ -180,79 +186,28 @@ pub async fn open_access(
           for (const [name, value] of Object.entries(theme.vars)) root.style.setProperty(name, value);
           const serverNav = document.querySelector("body > nav");
           if (serverNav) serverNav.style.display = "none";
-          const style = document.createElement("style");
-          style.textContent = `
-            #netsanctum-desktop-chrome { height:40px;display:flex;align-items:stretch;position:sticky;top:0;z-index:2147483647;border-bottom:1px solid rgb(var(--ns-zinc-800, 31 52 49));background:rgb(var(--ns-zinc-950, 5 8 7));color:rgb(var(--ns-zinc-500, 116 130 127));font:700 var(--ns-text-9, 9px)/1 var(--ns-font-system-mono, ui-monospace, monospace);letter-spacing:calc(.09em * var(--ns-tracking-scale, 1));user-select:none }
-            #netsanctum-desktop-chrome button { min-width:40px;padding:0 11px;border:0;border-right:1px solid rgb(var(--ns-zinc-800, 22 40 37));background:transparent;color:rgb(var(--ns-zinc-500, 119 133 130));font:inherit;text-transform:var(--ns-uppercase, uppercase);cursor:pointer;box-shadow:none }
-            #netsanctum-desktop-chrome button:hover { color:rgb(var(--ns-teal-400, 45 212 191));background:rgb(var(--ns-zinc-900, 13 28 25)) }
-            #netsanctum-desktop-chrome .nsd-label { display:flex;align-items:center;padding:0 14px;border-right:1px solid rgb(var(--ns-zinc-800, 22 40 37));color:rgb(var(--ns-teal-400, 45 212 191));letter-spacing:calc(.14em * var(--ns-tracking-scale, 1)) }
-            #netsanctum-desktop-chrome .nsd-drag { flex:1 }
-            #netsanctum-desktop-chrome .nsd-controls { display:flex }
-            #netsanctum-desktop-chrome .nsd-controls button { border-right:0;border-left:1px solid rgb(var(--ns-zinc-800, 22 40 37)) }
-            #netsanctum-desktop-chrome .nsd-close:hover { color:#fb7185;background:#211011 }
-            :fullscreen #netsanctum-desktop-chrome, :-webkit-full-screen #netsanctum-desktop-chrome, :fullscreen ~ #netsanctum-desktop-chrome { display:none !important }
-          `;
-          document.head.appendChild(style);
-          const chrome = document.createElement("div");
-          chrome.id = "netsanctum-desktop-chrome";
-          const action = (name) => location.href = `https://desktop.invalid/chrome-action?action=${encodeURIComponent(name)}`;
-          const button = (text, title, callback, className = "") => {
-            const element = document.createElement("button");
-            element.type = "button";
-            element.textContent = text;
-            element.title = title;
-            element.className = className;
-            element.addEventListener("click", callback);
-            return element;
-          };
-          chrome.append(button("←", "__TIP_BACK__", () => action("back")));
-          chrome.append(button("NC", "Client Home", () => action("home")));
-          if (__LOCKABLE__) chrome.append(button("LOCK", "__TIP_FORGET__", () => action("lock-sealed")));
-          const label = document.createElement("div");
-          label.className = "nsd-label";
-          label.textContent = __LABEL__;
-          chrome.append(label);
-          const drag = document.createElement("div");
-          drag.className = "nsd-drag";
-          drag.addEventListener("mousedown", (event) => { if (event.button === 0) action("drag"); });
-          drag.addEventListener("dblclick", () => action("maximize"));
-          chrome.append(drag);
-          const controls = document.createElement("div");
-          controls.className = "nsd-controls";
-          controls.append(button("−", "__TIP_MINIMIZE__", () => action("minimize")));
-          controls.append(button("□", "__TIP_MAXIMIZE__", () => action("maximize")));
-          controls.append(button("×", "__TIP_HIDE__", () => action("hide"), "nsd-close"));
-          chrome.append(controls);
-          document.body.prepend(chrome);
         }, { once: true });
       })();
     "#
-    .replace("__LOCKABLE__", if restricted { "false" } else { "true" })
-    .replace("__THEME__", &theme_json)
-    .replace("__TIP_BACK__", crate::i18n::tr("Назад", "Back"))
-    .replace("__TIP_MINIMIZE__", crate::i18n::tr("Свернуть", "Minimize"))
-    .replace("__TIP_MAXIMIZE__", crate::i18n::tr("Развернуть", "Maximize"))
-    .replace("__TIP_HIDE__", crate::i18n::tr("Скрыть в tray", "Hide to tray"))
-    .replace("__TIP_FORGET__", crate::i18n::tr("Забыть ключи sealed-пакетов", "Forget the keys of sealed packages"))
-    // Last: the label is the only text that came from a package.
-    .replace("__LABEL__", &label_json);
+    .replace("__TAB_KEYS__", crate::window_chrome::TAB_KEYS_SCRIPT)
+    .replace("__THEME__", &theme_json);
+    let from = webview_label.clone();
     let builder = WebviewBuilder::new(
-        OFFLINE_WEBVIEW_LABEL,
+        &webview_label,
         WebviewUrl::External("about:blank".parse().expect("valid static URL")),
     )
     .incognito(true)
     .initialization_script(&initialization_script)
     .on_navigation(move |url| {
         if url.host_str() == Some(HOME_NAVIGATION_HOST) {
-            if url.path() == "/chrome-action"
-                && let Some(action) = url
-                    .query_pairs()
-                    .find_map(|(key, value)| (key == "action").then(|| value.into_owned()))
-            {
-                crate::window_chrome::handle_chrome_action(&navigation_app, &action);
-            } else {
-                crate::window_chrome::show_home(&navigation_app);
-            }
+            let action = (url.path() == "/chrome-action")
+                .then(|| {
+                    url.query_pairs()
+                        .find_map(|(key, value)| (key == "action").then(|| value.into_owned()))
+                })
+                .flatten()
+                .unwrap_or_else(|| "home".to_owned());
+            crate::window_chrome::chrome_action_later(&navigation_app, action, Some(from.clone()));
             return false;
         }
         url.as_str() == "about:blank" || url.origin().ascii_serialization() == allowed_origin
@@ -300,7 +255,13 @@ pub async fn open_access(
         };
         restrict(&offline_webview, devices)?;
     }
-    let cookie = Cookie::build((SESSION_COOKIE, access.token))
+    // Cookies tell neither ports nor, on Windows, private views apart: each
+    // opening names its own (see `offline_gateway::is_session_cookie`).
+    let cookie_name = format!(
+        "{SESSION_COOKIE}_t{}",
+        NEXT_COOKIE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let cookie = Cookie::build((cookie_name, access.token))
         .domain("127.0.0.1")
         .path("/")
         .http_only(true)
@@ -312,11 +273,19 @@ pub async fn open_access(
     offline_webview
         .navigate(target)
         .map_err(|error| AppError::Internal(error.to_string()))?;
-    if let Some(node) = app.get_webview("node") {
-        let _ = node.hide();
-    }
-    crate::window_chrome::show_content(app, crate::state::ActiveView::Offline)?;
-    Ok(())
+    let (kind, ends_when_left) = match view {
+        View::Module {
+            microphone,
+            camera,
+            location,
+            ..
+        } => (
+            crate::window_chrome::Kind::Module(module_id.to_owned()),
+            microphone || camera || location,
+        ),
+        View::Package => (crate::window_chrome::Kind::Package, false),
+    };
+    crate::window_chrome::add(app, &webview_label, kind, title, ends_when_left)
 }
 
 /// The hidden copy of a module (`background`): a view of its own that is never

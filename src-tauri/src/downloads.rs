@@ -1364,7 +1364,7 @@ async fn open_offline_access(
         app,
         record.module_id.as_deref().unwrap_or(""),
         record.module_title.as_deref().unwrap_or(""),
-        "OFFLINE PACKAGE",
+        crate::i18n::tr("Пакет", "Package"),
         View::Package,
         access,
     )
@@ -1382,11 +1382,14 @@ pub(crate) async fn show_offline(
     view: View,
     access: crate::offline_gateway::OfflineAccess,
 ) -> AppResult<()> {
-    app.state::<crate::modules::installed::Shown>().clear(app);
     #[cfg(not(mobile))]
     {
-        let _ = module_title;
-        crate::offline_view::open_access(app, access, module_id, label, view).await
+        // The tab's title: the module's, or the package's section of the node.
+        let title = match view {
+            View::Package if !module_title.is_empty() => module_title,
+            _ => label,
+        };
+        crate::offline_view::open_access(app, access, module_id, title, view).await
     }
     #[cfg(target_os = "android")]
     {

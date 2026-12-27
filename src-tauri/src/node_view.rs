@@ -4,35 +4,57 @@ use tauri::{AppHandle, Emitter, Manager, WebviewBuilder, WebviewUrl, webview::Co
 use crate::error::{AppError, AppResult};
 use crate::state::{AppState, NodeViewSession};
 
-const NODE_WEBVIEW_LABEL: &str = "node";
 const HOME_NAVIGATION_HOST: &str = "desktop.invalid";
 
-pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
+/// Show the node: its tab if one is open, at `path` if given, or a new tab.
+pub fn open(app: &AppHandle, state: &AppState, path: Option<&str>, new_tab: bool) -> AppResult<()> {
     let NodeViewSession {
         node_url,
         cookie_value,
     } = state.node_view_session()?;
+    let target = match path {
+        Some(path) => {
+            if !path.starts_with('/') || path.starts_with("//") || path.contains('#') {
+                return Err(AppError::InvalidPackage("invalid module path".into()));
+            }
+            let target = node_url
+                .join(path)
+                .map_err(|error| AppError::InvalidNodeUrl(error.to_string()))?;
+            if target.origin() != node_url.origin() {
+                return Err(AppError::InvalidNodeUrl(
+                    "module path leaves the node origin".into(),
+                ));
+            }
+            Some(target)
+        }
+        None => None,
+    };
+    if !new_tab
+        && let Some(label) = crate::window_chrome::node_label(app)
+        && let Some(existing) = app.get_webview(&label)
+    {
+        if let Some(target) = target {
+            existing
+                .navigate(target)
+                .map_err(|error| AppError::Internal(error.to_string()))?;
+        }
+        return crate::window_chrome::show(app, &label);
+    }
+    let label = crate::window_chrome::new_node_label(app);
     let main_window = app
         .get_window("main")
         .ok_or_else(|| AppError::Internal("главное окно не найдено".into()))?;
-    if let Some(existing) = app.get_webview(NODE_WEBVIEW_LABEL) {
-        existing
-            .close()
-            .map_err(|error| AppError::Internal(error.to_string()))?;
-    }
 
     let allowed_origin = node_url.origin().ascii_serialization();
     let script_origin = serde_json::to_string(&allowed_origin)
         .map_err(|error| AppError::Internal(error.to_string()))?;
-    let tip_back = crate::i18n::tr("Назад", "Back");
-    let tip_minimize = crate::i18n::tr("Свернуть", "Minimize");
-    let tip_maximize = crate::i18n::tr("Развернуть", "Maximize");
-    let tip_hide = crate::i18n::tr("Скрыть в tray", "Hide to tray");
+    let tab_keys = crate::window_chrome::TAB_KEYS_SCRIPT;
     let tip_language = crate::i18n::tr("Сменить язык", "Change the node's language");
     let initialization_script = format!(
         r#"
         (() => {{
           if (location.origin !== {script_origin}) return;
+          {tab_keys}
           Object.defineProperty(window, "__NETSANCTUM_DESKTOP__", {{
             value: Object.freeze({{
               version: 1,
@@ -93,7 +115,7 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
               if (serverNav) serverNav.style.display = "none";
               const style = document.createElement("style");
               style.textContent = `
-                #netsanctum-desktop-chrome {{ height:40px;display:flex;align-items:stretch;position:sticky;top:0;z-index:2147483647;border-bottom:1px solid rgb(var(--ns-zinc-800, 31 52 49));background:rgb(var(--ns-zinc-950, 5 8 7));color:rgb(var(--ns-zinc-500, 116 130 127));font:700 var(--ns-text-9, 9px)/1 var(--ns-font-system-mono, ui-monospace, monospace);letter-spacing:calc(.09em * var(--ns-tracking-scale, 1));user-select:none }}
+                #netsanctum-desktop-chrome {{ height:34px;display:flex;align-items:stretch;position:sticky;top:0;z-index:2147483647;border-bottom:1px solid rgb(var(--ns-zinc-800, 31 52 49));background:rgb(var(--ns-zinc-950, 5 8 7));color:rgb(var(--ns-zinc-500, 116 130 127));font:700 var(--ns-text-9, 9px)/1 var(--ns-font-system-mono, ui-monospace, monospace);letter-spacing:calc(.09em * var(--ns-tracking-scale, 1));user-select:none }}
                 #netsanctum-desktop-chrome button {{ min-width:40px;padding:0 11px;border:0;border-right:1px solid rgb(var(--ns-zinc-800, 22 40 37));background:transparent;color:rgb(var(--ns-zinc-500, 119 133 130));font:inherit;text-transform:var(--ns-uppercase, uppercase);white-space:nowrap;cursor:pointer;box-shadow:none }}
                 #netsanctum-desktop-chrome button:hover,#netsanctum-desktop-chrome button.active {{ color:rgb(var(--ns-teal-400, 45 212 191));background:rgb(var(--ns-zinc-900, 13 28 25)) }}
                 #netsanctum-desktop-chrome .nsd-brand {{ display:flex;align-items:center;padding:0 14px;border-right:1px solid rgb(var(--ns-zinc-800, 22 40 37));color:rgb(var(--ns-teal-400, 45 212 191));letter-spacing:calc(.14em * var(--ns-tracking-scale, 1));text-transform:var(--ns-uppercase, uppercase);white-space:nowrap }}
@@ -121,12 +143,6 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
                 parent.appendChild(button);
                 return button;
               }};
-              addButton(chrome, "←", "{tip_back}", () => action("back"));
-              addButton(chrome, "NC", "Client Home", () => action("home"));
-              const brand = document.createElement("div");
-              brand.className = "nsd-brand";
-              brand.textContent = "NETSANCTUM CLIENT";
-              chrome.appendChild(brand);
               const modules = document.createElement("div");
               modules.className = "nsd-modules";
               if (moduleSelect) {{
@@ -138,13 +154,6 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
                   }});
               }}
               chrome.appendChild(modules);
-              const drag = document.createElement("div");
-              drag.className = "nsd-drag";
-              drag.addEventListener("mousedown", (event) => {{
-                if (event.button === 0) action("drag");
-              }});
-              drag.addEventListener("dblclick", () => action("maximize"));
-              chrome.appendChild(drag);
               const controls = document.createElement("div");
               controls.className = "nsd-controls";
               if (languageSelect) {{
@@ -168,9 +177,6 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
                 }});
                 controls.appendChild(picker);
               }}
-              addButton(controls, "−", "{tip_minimize}", () => action("minimize"));
-              addButton(controls, "□", "{tip_maximize}", () => action("maximize"));
-              addButton(controls, "×", "{tip_hide}", () => action("hide"), "nsd-close");
               chrome.appendChild(controls);
               document.body.prepend(chrome);
             }}
@@ -181,11 +187,15 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
 
     let navigation_app = app.clone();
     let navigation_origin = allowed_origin.clone();
+    let (from, titles, title_label) = (label.clone(), app.clone(), label.clone());
     let builder = WebviewBuilder::new(
-        NODE_WEBVIEW_LABEL,
+        &label,
         WebviewUrl::External("about:blank".parse().expect("valid static URL")),
     )
     .initialization_script(initialization_script)
+    .on_document_title_changed(move |_, title| {
+        crate::window_chrome::retitle(&titles, &title_label, &title);
+    })
     .on_navigation(move |url| {
         if url.host_str() == Some(HOME_NAVIGATION_HOST) {
             if url.path() == "/chrome-action" {
@@ -193,7 +203,11 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
                     .query_pairs()
                     .find_map(|(key, value)| (key == "action").then(|| value.into_owned()))
                 {
-                    crate::window_chrome::handle_chrome_action(&navigation_app, &action);
+                    crate::window_chrome::chrome_action_later(
+                        &navigation_app,
+                        action,
+                        Some(from.clone()),
+                    );
                 }
                 return false;
             }
@@ -232,7 +246,7 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
                 }
                 return false;
             }
-            crate::window_chrome::show_home(&navigation_app);
+            crate::window_chrome::chrome_action_later(&navigation_app, "home".to_owned(), None);
             return false;
         }
         let is_node_origin = url.origin().ascii_serialization() == navigation_origin;
@@ -264,17 +278,23 @@ pub fn open(app: &AppHandle, state: &AppState) -> AppResult<()> {
     node_webview
         .set_cookie(cookie)
         .map_err(|error| AppError::Internal(error.to_string()))?;
+    let title = node_url.host_str().unwrap_or("node").to_owned();
     node_webview
-        .navigate(node_url)
+        .navigate(target.unwrap_or(node_url))
         .map_err(|error| AppError::Internal(error.to_string()))?;
-    crate::window_chrome::show_content(app, crate::state::ActiveView::Node)?;
-    Ok(())
+    crate::window_chrome::add(app, &label, crate::window_chrome::Kind::Node, &title, false)
 }
 
+/// The node sent a page to its login: the session is over, for every tab of it.
+/// Called from a page's navigation, so its view is closed a moment later.
 fn expire_session(app: &AppHandle) {
-    let connection = app.state::<AppState>().lock_vault();
-    crate::window_chrome::show_home(app);
-    let _ = app.emit_to("main", "node-session-expired", connection);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let connection = app.state::<AppState>().lock_vault();
+        crate::window_chrome::close_kind(&app, &crate::window_chrome::Kind::Node);
+        crate::window_chrome::show_home(&app);
+        let _ = app.emit_to("main", "node-session-expired", connection);
+    });
 }
 
 /// The node's Drive page asks to bind one of its workspaces to a folder: that is

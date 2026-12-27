@@ -106,13 +106,29 @@ export function openNodeModule(modulePath: string, newTab = false): Promise<void
   return invoke("open_node_module", { modulePath, newTab });
 }
 
-/** A tab of the node view on Android, as the plugin lists them. */
+/** An open tab: on Android of the node view, on the desktop of the window. */
 export interface OpenTab {
   id: number;
   title: string;
+  /** On the desktop `node`, `package` or `module`; on Android already in words. */
   kind: string;
   shown: boolean;
   asleep: boolean;
+}
+
+/** The desktop's tabs, and the one in front if a page is shown. */
+export interface TabListing {
+  tabs: OpenTab[];
+  active: number | null;
+}
+
+export function closeTab(id: number): Promise<void> {
+  return invoke("close_tab", { id });
+}
+
+/** What a button of a page's header does, from the shell's tab strip. */
+export function chromeAction(action: string): Promise<void> {
+  return invoke("chrome_action", { action });
 }
 
 export function openTabs(): OpenTab[] {
