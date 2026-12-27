@@ -107,7 +107,7 @@ git push origin main v2.0.1
 A beta is `X.Y.Z-beta.N`. It is published as a pre-release: it does not become
 "latest" and does not go to the pacman repository.
 
-The tag must exactly match the version in `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`. GitHub Actions builds every installer into a draft and publishes the release only after all jobs succeed.
+The tag must exactly match the version in `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`. GitHub Actions builds the installers into a draft and publishes the release once Linux, Windows and Android have succeeded. The macOS files are added when they are ready, also after that; if GitHub had no macOS machine, re-run the failed jobs.
 
 ## Repository Layout
 
