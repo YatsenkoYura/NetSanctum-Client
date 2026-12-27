@@ -131,6 +131,14 @@ class DeviceMediaArgs {
 }
 
 @InvokeArg
+class DeviceTabArgs {
+  var id: Int = 0
+  var command: String? = null
+  var script: String = ""
+  var viewer: String = ""
+}
+
+@InvokeArg
 class DeviceSettingsArgs {
   var open: String? = null
 }
@@ -754,6 +762,44 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     onDevice(invoke) {
       DeviceControl.command(activity, mediaSession?.controller, args.act, args.value)
       JSObject()
+    }
+  }
+
+  @Command
+  fun deviceTabs(invoke: Invoke) = onDevice(invoke) { JSObject().apply { put("tabs", tabList()) } }
+
+  @Command
+  fun deviceTabCommand(invoke: Invoke) {
+    val args = invoke.parseArgs(DeviceTabArgs::class.java)
+    onDevice(invoke) {
+      val tab = tabs.find { it.id == args.id } ?: throw IllegalStateException("Вкладку уже закрыли")
+      when (args.command) {
+        "show" -> showTab(tab)
+        "close" -> {
+          val wasShown = tab === shownTab
+          closeTab(tab)
+          if (wasShown) goHome()
+        }
+      }
+      JSObject()
+    }
+  }
+
+  /** A trusted device looks at a tab: run its question in the page. */
+  @Command
+  fun deviceTabRun(invoke: Invoke) {
+    val args = invoke.parseArgs(DeviceTabArgs::class.java)
+    activity.runOnUiThread {
+      val tab = tabs.find { it.id == args.id }
+      val webView = tab?.view?.webView
+      if (webView == null) {
+        invoke.reject(if (tab == null) "Вкладку уже закрыли" else "Вкладка спит: откройте её")
+        return@runOnUiThread
+      }
+      BackgroundModules.watched(activity.applicationContext, args.viewer)
+      webView.evaluateJavascript(args.script) { value ->
+        invoke.resolve(JSObject().apply { put("value", value ?: "null") })
+      }
     }
   }
 
@@ -1654,8 +1700,7 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
     for (tab in tabs) tab.view?.tabsButton?.text = tabs.size.toString()
   }
 
-  /** The shell lists them on its home screen. */
-  private fun publishTabs() {
+  private fun tabList(): JSArray {
     val list = JSArray()
     for (tab in tabs) {
       list.put(
@@ -1668,6 +1713,12 @@ class NodeViewPlugin(private val activity: Activity) : Plugin(activity) {
         },
       )
     }
+    return list
+  }
+
+  /** The shell lists them on its home screen. */
+  private fun publishTabs() {
+    val list = tabList()
     val script = "(()=>{window.__NETSANCTUM_TABS__=$list;dispatchEvent(new CustomEvent('netsanctum-tabs'))})()"
     shellWebView?.post { shellWebView?.evaluateJavascript(script, null) }
   }

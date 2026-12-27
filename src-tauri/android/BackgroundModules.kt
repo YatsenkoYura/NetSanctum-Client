@@ -80,6 +80,25 @@ internal object BackgroundModules {
     }
   }
 
+  /** The device that looks at a tab now, for the notification to say so. */
+  private var viewer: String? = null
+  private val unwatched = Runnable {
+    viewer = null
+    appContext?.let { ModuleBackgroundService.update(it) }
+  }
+
+  fun viewer(): String? = viewer
+
+  /** At every question of [name]; it looks no more when they stop. */
+  fun watched(context: Context, name: String) {
+    appContext = context
+    main.removeCallbacks(unwatched)
+    main.postDelayed(unwatched, 10_000)
+    if (viewer == name) return
+    viewer = name
+    ModuleBackgroundService.update(context)
+  }
+
   /** The button of the notification. */
   fun stopAll(context: Context) {
     val stopped = devicesStopped
@@ -320,7 +339,10 @@ class ModuleBackgroundService : Service() {
       val titles = BackgroundModules.titles().joinToString(", ")
       return NotificationCompat.Builder(context, CHANNEL)
         .setSmallIcon(context.applicationInfo.icon)
-        .setContentTitle(tr("Модули работают в фоне", "Modules are working in the background"))
+        .setContentTitle(
+          BackgroundModules.viewer()?.let { tr("Вкладку смотрят с «$it»", "“$it” is looking at a tab") }
+            ?: tr("Модули работают в фоне", "Modules are working in the background"),
+        )
         .setContentText(titles)
         .setOngoing(true)
         .setOnlyAlertOnce(true)

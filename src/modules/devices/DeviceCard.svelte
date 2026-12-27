@@ -5,11 +5,13 @@
   import {
     deviceMedia,
     deviceState,
+    deviceTab,
     devicesAllow,
     devicesForget,
     type Device,
     type MediaCommand,
     type RemoteState,
+    type RemoteTab,
     type Right,
   } from "./api";
 
@@ -17,9 +19,11 @@
   export let host: ModuleHost;
   export let visible: boolean;
   export let onChange: () => void;
+  export let onLook: (tab: RemoteTab) => void;
 
   const rights: { id: Right; title: string; detail: string }[] = [
     { id: "media", title: "Управлять музыкой и видео", detail: "Видеть, что здесь играет, ставить на паузу, переключать, менять громкость" },
+    { id: "tabs", title: "Видеть вкладки и управлять ими", detail: "Всё, что в них открыто, включая пакеты с паролем, и нажимать там за вас. Пароли в полях не передаются" },
     { id: "info", title: "Видеть состояние", detail: "Модель, заряд и свободное место" },
   ];
 
@@ -78,6 +82,17 @@
       error = host.describeError(cause);
     }
     onChange();
+  }
+
+  async function tabDo(tab: RemoteTab, command: "show" | "close", look = false) {
+    error = "";
+    try {
+      await deviceTab(device.id, tab.id, command);
+      if (look) onLook(tab);
+      else await ask();
+    } catch (cause) {
+      error = host.describeError(cause);
+    }
   }
 
   function slide(act: "seek" | "volume", input: HTMLInputElement) {
@@ -175,6 +190,25 @@
         {/if}
       </div>
     {/if}
+  {/if}
+
+  {#if device.online && state?.tabs}
+    {#each state.tabs as tab (tab.id)}
+      <div class="card-row">
+        <div class="card-title">
+          <b>{tab.title}</b>
+          <small>{tab.kind}{tab.shown ? ` · ${$t("на экране")}` : tab.asleep ? ` · ${$t("спит")}` : ""}</small>
+        </div>
+        <div class="row-actions">
+          <!-- One asleep has no page to look at until it is shown there. -->
+          <button type="button" class="btn sm" on:click={() => (tab.asleep ? tabDo(tab, "show", true) : onLook(tab))}>{$t("Открыть здесь")}</button>
+          {#if !tab.shown}<button type="button" class="btn sm" on:click={() => tabDo(tab, "show")}>{$t("Показать там")}</button>{/if}
+          <button type="button" class="btn sm" on:click={() => tabDo(tab, "close")}>{$t("Закрыть")}</button>
+        </div>
+      </div>
+    {:else}
+      <div class="card-body small muted">{$t("Открытых вкладок там нет")}</div>
+    {/each}
   {/if}
 
   {#if opened}

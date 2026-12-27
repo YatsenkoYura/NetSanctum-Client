@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { Act, Answer } from "./mirror";
 
 /** What a trusted device may do here. The core decides by it, `store.rs`. */
-export type Right = "info" | "media";
+export type Right = "info" | "media" | "tabs";
 
 export interface Device {
   id: string;
@@ -34,6 +35,15 @@ export interface Media {
   volume: number | null;
 }
 
+export interface RemoteTab {
+  id: number;
+  title: string;
+  kind: string;
+  /** On the screen there. */
+  shown: boolean;
+  asleep: boolean;
+}
+
 export interface RemoteState {
   platform: string;
   version: string;
@@ -47,6 +57,8 @@ export interface RemoteState {
     storage_total: number | null;
   } | null;
   media: Media | null;
+  /** Null when not allowed, or where the client has no tabs to share. Absent in 4.0.0-beta.4. */
+  tabs?: RemoteTab[] | null;
 }
 
 export type MediaCommand =
@@ -71,6 +83,13 @@ export const deviceState = (id: string): Promise<RemoteState> =>
   invoke("devices_ask", { id, action: { do: "state" } });
 export const deviceMedia = (id: string, command: MediaCommand): Promise<void> =>
   invoke("devices_ask", { id, action: { do: "media", command } });
+export const deviceTab = (id: string, tab: number, command: "show" | "close"): Promise<void> =>
+  invoke("devices_ask", { id, action: { do: "tab", tab, command } });
+export const deviceMirror = (
+  id: string,
+  tab: number,
+  question: { viewer: string; epoch: string; seq: number; acts: Act[]; want: number[] },
+): Promise<Answer> => invoke("devices_ask", { id, action: { do: "mirror", tab, question } });
 /** Android: what is missing; with `open`, the system's page for it opens. */
 export const devicesNeeds = (open?: keyof Needs): Promise<Needs> =>
   invoke("devices_settings", { open: open ?? null });

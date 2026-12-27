@@ -7,7 +7,7 @@ use super::store::{Right, Store};
 use super::*;
 
 #[derive(Default)]
-struct Fake(Mutex<Vec<MediaCommand>>);
+struct Fake(Mutex<Vec<MediaCommand>>, Mutex<Vec<String>>);
 
 impl Control for Fake {
     fn info(&self) -> AppResult<Info> {
@@ -28,6 +28,19 @@ impl Control for Fake {
     fn command(&self, command: MediaCommand) -> AppResult<()> {
         self.0.lock().unwrap().push(command);
         Ok(())
+    }
+
+    /// A page without the script at first, then with a megabyte in it.
+    fn tab_run(&self, _: u32, script: &str, viewer: &str) -> AppResult<Value> {
+        let mut scripts = self.1.lock().unwrap();
+        scripts.push(viewer.into());
+        if scripts.len() == 1 {
+            return Ok(Value::Null);
+        }
+        assert!(script.contains("new MutationObserver") || scripts.len() > 2);
+        Ok(serde_json::json!({ "page": "я".repeat(500_000) })
+            .to_string()
+            .into())
     }
 }
 
@@ -120,20 +133,20 @@ async fn a_trusted_device_gets_what_it_was_allowed_and_no_more() {
     let next = Action::Media {
         command: MediaCommand::Next,
     };
-    assert!(a.inner.ask(&b.id, next).await.is_err());
+    assert!(a.inner.ask(&b.id, next.clone()).await.is_err());
     assert!(b.fake.0.lock().unwrap().is_empty());
 
     b.inner.store.allow(&a.id, Right::Media, true).unwrap();
     let state = a.inner.ask(&b.id, Action::State).await.unwrap();
     assert!(state["info"].is_null());
     assert_eq!(state["media"]["title"], "Песня");
-    a.inner.ask(&b.id, next).await.unwrap();
+    a.inner.ask(&b.id, next.clone()).await.unwrap();
     assert_eq!(*b.fake.0.lock().unwrap(), [MediaCommand::Next]);
     // It is one way: the other device was allowed nothing.
-    assert!(b.inner.ask(&a.id, next).await.is_err());
+    assert!(b.inner.ask(&a.id, next.clone()).await.is_err());
 
     b.inner.store.allow(&a.id, Right::Media, false).unwrap();
-    assert!(a.inner.ask(&b.id, next).await.is_err());
+    assert!(a.inner.ask(&b.id, next.clone()).await.is_err());
 }
 
 #[tokio::test]
@@ -196,4 +209,26 @@ async fn another_device_at_the_address_is_not_taken_for_the_expected_one() {
     a.inner.dial(&b.id, "127.0.0.1", port).await.unwrap();
     wait(|| a.inner.notice.lock().unwrap().is_some()).await;
     assert!(a.code().is_none() && !a.linked(&c));
+}
+
+#[tokio::test]
+async fn a_page_longer_than_a_message_arrives_whole_if_allowed() {
+    let (a, b) = paired().await;
+    b.inner.store.allow(&a.id, Right::Media, true).unwrap();
+    let look = Action::Mirror {
+        tab: 1,
+        question: serde_json::json!({ "viewer": "x" }),
+    };
+    assert!(a.inner.ask(&b.id, look.clone()).await.is_err());
+    assert!(b.fake.1.lock().unwrap().is_empty());
+
+    b.inner.store.allow(&a.id, Right::Tabs, true).unwrap();
+    for _ in 0..2 {
+        let page = a.inner.ask(&b.id, look.clone()).await.unwrap();
+        assert_eq!(page["page"].as_str().unwrap().chars().count(), 500_000);
+    }
+    // The device can say who looks.
+    assert_eq!(*b.fake.1.lock().unwrap(), ["Комп"; 3]);
+    // The link is as good as before.
+    a.inner.ask(&b.id, Action::State).await.unwrap();
 }

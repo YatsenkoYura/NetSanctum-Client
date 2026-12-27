@@ -33,7 +33,7 @@ use crate::modules::lan::discovery;
 use crate::state::AppState;
 use control::Control;
 #[cfg(target_os = "android")]
-pub use control::{Info, Media, MediaCommand};
+pub use control::{Info, Media, MediaCommand, Tab, TabCommand};
 use link::{Action, Link};
 use store::{Right, Store};
 

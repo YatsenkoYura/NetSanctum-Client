@@ -20,7 +20,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::Inner;
-use super::control::MediaCommand;
+use super::control::{MediaCommand, TabCommand, mirror};
 use super::store::{Right, id_of};
 use crate::error::{AppError, AppResult};
 use crate::modules::lan::channel::{self, Frame};
@@ -34,6 +34,12 @@ const PAIRING: Duration = Duration::from_secs(120);
 const PING_EVERY: Duration = Duration::from_secs(15);
 const SILENCE: Duration = Duration::from_secs(50);
 const ANSWER: Duration = Duration::from_secs(8);
+/// A page with its pictures over a slow Wi-Fi.
+const PAGE: Duration = Duration::from_secs(25);
+/// Of one answer, put together from its parts.
+const MAX_ANSWER: usize = 16 * 1024 * 1024;
+/// In front of a part: the question's number, and 1 on the last one.
+const PART_HEAD: usize = 9;
 /// Questions of one device answered at a time.
 const AT_ONCE: usize = 4;
 
@@ -63,7 +69,7 @@ enum Wire {
     },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Action {
     /// What the asking device is allowed, and what it may see by that.
@@ -71,6 +77,21 @@ pub enum Action {
     Media {
         command: MediaCommand,
     },
+    Tab {
+        tab: u32,
+        command: TabCommand,
+    },
+    /// What is in the page of a tab, and what to press there, see `mirror.js`.
+    Mirror {
+        tab: u32,
+        question: Value,
+    },
+}
+
+/// What goes out: a message, or a part of an answer too long for one.
+enum Out {
+    Message(Vec<u8>),
+    Part(Vec<u8>),
 }
 
 type Waiting = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
@@ -79,7 +100,7 @@ type Waiting = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 #[derive(Clone)]
 pub struct Link {
     pub serial: u64,
-    outgoing: mpsc::Sender<Vec<u8>>,
+    outgoing: mpsc::Sender<Out>,
     waiting: Waiting,
     next: Arc<AtomicU64>,
     /// Dropping the last copy of the link's list entry does not end it; this does.
@@ -93,12 +114,16 @@ impl Link {
 
     pub async fn ask(&self, action: Action) -> AppResult<Value> {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
+        let limit = match action {
+            Action::Mirror { .. } => PAGE,
+            _ => ANSWER,
+        };
         let action = serde_json::to_value(action).map_err(failed)?;
         let (sender, receiver) = oneshot::channel();
         self.waiting.lock().expect("waiting lock").insert(n, sender);
         let answered = async {
             send(&self.outgoing, &Wire::Ask { n, action })?;
-            match tokio::time::timeout(ANSWER, receiver).await {
+            match tokio::time::timeout(limit, receiver).await {
                 Ok(Ok(Ok(value))) => Ok(value),
                 Ok(Ok(Err(error))) => Err(failed(error)),
                 Ok(Err(_)) => Err(failed("Устройство закрыло связь")),
@@ -115,14 +140,75 @@ fn failed(reason: impl std::fmt::Display) -> AppError {
     AppError::Internal(reason.to_string())
 }
 
-fn send(outgoing: &mpsc::Sender<Vec<u8>>, wire: &Wire) -> AppResult<()> {
+fn send(outgoing: &mpsc::Sender<Out>, wire: &Wire) -> AppResult<()> {
     let bytes = serde_json::to_vec(wire).map_err(failed)?;
     if bytes.len() > channel::MAX_CHUNK {
         return Err(failed("Слишком большое сообщение"));
     }
     outgoing
-        .try_send(bytes)
+        .try_send(Out::Message(bytes))
         .map_err(|_| failed("Устройство не успевает отвечать"))
+}
+
+/// An answer of any length: in one message, or in parts that wait their turn.
+async fn send_answer(outgoing: &mpsc::Sender<Out>, n: u64, result: AppResult<Value>) {
+    let long = result
+        .as_ref()
+        .ok()
+        .and_then(|value| serde_json::to_vec(value).ok())
+        .filter(|bytes| bytes.len() > channel::MAX_CHUNK / 2);
+    let Some(bytes) = long else {
+        let _ = send(outgoing, &answer_of(n, result));
+        return;
+    };
+    if bytes.len() > MAX_ANSWER {
+        let _ = send(
+            outgoing,
+            &answer_of(n, Err(failed("Слишком большое сообщение"))),
+        );
+        return;
+    }
+    let mut parts = bytes.chunks(channel::MAX_CHUNK - PART_HEAD).peekable();
+    while let Some(part) = parts.next() {
+        let mut framed = Vec::with_capacity(PART_HEAD + part.len());
+        framed.extend_from_slice(&n.to_be_bytes());
+        framed.push(u8::from(parts.peek().is_none()));
+        framed.extend_from_slice(part);
+        if outgoing.send(Out::Part(framed)).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Puts the parts of long answers together, of awaited questions only.
+#[derive(Default)]
+struct Parts(HashMap<u64, Vec<u8>>);
+
+impl Parts {
+    fn take(&mut self, part: &[u8], waiting: &Waiting) -> AppResult<()> {
+        let Some((head, body)) = part.split_first_chunk::<PART_HEAD>() else {
+            return Err(failed("неожиданное сообщение"));
+        };
+        let (number, last) = head.split_at(8);
+        let n = u64::from_be_bytes(number.try_into().map_err(failed)?);
+        let mut waiting = waiting.lock().expect("waiting lock");
+        self.0.retain(|n, _| waiting.contains_key(n));
+        if !waiting.contains_key(&n) {
+            return Ok(());
+        }
+        let whole = self.0.entry(n).or_default();
+        if whole.len() + body.len() > MAX_ANSWER {
+            return Err(failed("Слишком большое сообщение"));
+        }
+        whole.extend_from_slice(body);
+        if last == [1] {
+            let whole = self.0.remove(&n).unwrap_or_default();
+            if let Some(asked) = waiting.remove(&n) {
+                let _ = asked.send(serde_json::from_slice(&whole).map_err(|e| e.to_string()));
+            }
+        }
+        Ok(())
+    }
 }
 
 async fn write(
@@ -297,7 +383,7 @@ pub async fn run(
         inner.store.trust(&id, &name)?;
     }
 
-    let (outgoing, mut to_send) = mpsc::channel::<Vec<u8>>(64);
+    let (outgoing, mut to_send) = mpsc::channel::<Out>(64);
     let waiting = Waiting::default();
     let end = Arc::new(tokio::sync::Notify::new());
     let _listed = inner.list_link(
@@ -314,6 +400,7 @@ pub async fn run(
     let slots = Arc::new(Semaphore::new(AT_ONCE));
     let mut ping = tokio::time::interval(PING_EVERY);
     let mut heard = Instant::now();
+    let mut parts = Parts::default();
     loop {
         tokio::select! {
             () = end.notified() => return Ok(()),
@@ -325,7 +412,10 @@ pub async fn run(
             }
             plain = to_send.recv() => {
                 let Some(plain) = plain else { return Ok(()) };
-                let sealed = channel::seal_control(&mut transport, &plain)?;
+                let sealed = match plain {
+                    Out::Message(plain) => channel::seal_control(&mut transport, &plain)?,
+                    Out::Part(plain) => channel::seal_data(&mut transport, &plain)?,
+                };
                 // A full socket of a device that is gone must not hold the loop.
                 tokio::time::timeout(HANDSHAKE, channel::write_raw(&mut writing, &sealed))
                     .await
@@ -333,8 +423,14 @@ pub async fn run(
             }
             frame = incoming.recv() => {
                 let frame = frame.ok_or_else(|| failed("Устройство закрыло связь"))?;
-                let Frame::Control(plain) = channel::open(&mut transport, &frame)? else { continue };
                 heard = Instant::now();
+                let plain = match channel::open(&mut transport, &frame)? {
+                    Frame::Control(plain) => plain,
+                    Frame::Data(part) => {
+                        parts.take(&part, &waiting)?;
+                        continue;
+                    }
+                };
                 match serde_json::from_slice::<Wire>(&plain) {
                     Ok(Wire::Ping) => { let _ = send(&outgoing, &Wire::Pong); }
                     Ok(Wire::Ask { n, action }) => {
@@ -345,7 +441,7 @@ pub async fn run(
                         let (inner, id, outgoing) = (inner.clone(), id.clone(), outgoing.clone());
                         tokio::spawn(async move {
                             let result = answer(&inner, &id, action).await;
-                            let _ = send(&outgoing, &answer_of(n, result));
+                            send_answer(&outgoing, n, result).await;
                             drop(slot);
                         });
                     }
@@ -403,11 +499,10 @@ async fn answer(inner: &Arc<Inner>, id: &str, action: Value) -> AppResult<Value>
             "Это устройство так ещё не умеет: обновите на нём клиент",
         ));
     };
-    let allows = inner
+    let super::store::Trusted { allows, name, .. } = inner
         .store
         .find(id)
-        .ok_or_else(|| failed("Незнакомое устройство"))?
-        .allows;
+        .ok_or_else(|| failed("Незнакомое устройство"))?;
     let control = inner.control.clone();
     let work = move || -> AppResult<Value> {
         match action {
@@ -421,12 +516,18 @@ async fn answer(inner: &Arc<Inner>, id: &str, action: Value) -> AppResult<Value>
                 } else {
                     None
                 };
+                let tabs = if allows.contains(&Right::Tabs) {
+                    control.tabs()?
+                } else {
+                    None
+                };
                 Ok(json!({
                     "platform": std::env::consts::OS,
                     "version": env!("CARGO_PKG_VERSION"),
                     "allows": allows,
                     "info": info,
                     "media": media,
+                    "tabs": tabs,
                 }))
             }
             Action::Media { command } => {
@@ -436,6 +537,14 @@ async fn answer(inner: &Arc<Inner>, id: &str, action: Value) -> AppResult<Value>
                 control.command(command)?;
                 Ok(Value::Null)
             }
+            Action::Tab { .. } | Action::Mirror { .. } if !allows.contains(&Right::Tabs) => {
+                Err(failed("На том устройстве это не разрешено"))
+            }
+            Action::Tab { tab, command } => {
+                control.tab_command(tab, command)?;
+                Ok(Value::Null)
+            }
+            Action::Mirror { tab, question } => mirror(&*control, tab, &question, &name),
         }
     };
     tokio::task::spawn_blocking(work).await.map_err(failed)?

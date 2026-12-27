@@ -3,6 +3,7 @@
 //! only the free part of `Info` so far.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::{AppError, AppResult};
 
@@ -46,12 +47,70 @@ pub enum MediaCommand {
     Volume(u8),
 }
 
+/// A tab of the client: a section of the node, an offline package or a module.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Tab {
+    pub id: u32,
+    pub title: String,
+    pub kind: String,
+    /// On the screen of the device.
+    pub shown: bool,
+    /// Has no page now: it loads when shown.
+    pub asleep: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabCommand {
+    Show,
+    Close,
+}
+
 /// Blocking: called away from the async threads.
 pub trait Control: Send + Sync {
     fn info(&self) -> AppResult<Info>;
     /// None when there is nothing to control.
     fn media(&self) -> AppResult<Option<Media>>;
     fn command(&self, command: MediaCommand) -> AppResult<()>;
+    /// None where the client has no tabs to share.
+    fn tabs(&self) -> AppResult<Option<Vec<Tab>>> {
+        Ok(None)
+    }
+    fn tab_command(&self, _tab: u32, _command: TabCommand) -> AppResult<()> {
+        Err(failed("На том устройстве вкладками пока нельзя управлять"))
+    }
+    /// Run a script in the page of a tab and return its value. `viewer` is who
+    /// looks, for the device to tell its person.
+    fn tab_run(&self, _tab: u32, _script: &str, _viewer: &str) -> AppResult<Value> {
+        Err(failed("На том устройстве вкладками пока нельзя управлять"))
+    }
+}
+
+const MIRROR: &str = include_str!("mirror.js");
+
+/// Ask the page of a tab what is in it, see `mirror.js`, which is put there at
+/// the first question and again after the page has gone somewhere else.
+pub fn mirror(control: &dyn Control, tab: u32, question: &Value, viewer: &str) -> AppResult<Value> {
+    // JSON is an expression of JavaScript, these two characters included since 2019;
+    // an older engine takes them for the end of a line.
+    let question = question
+        .to_string()
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let ask = format!("window.__NETSANCTUM_MIRROR__?.({question}) ?? null");
+    let mut answer = control.tab_run(tab, &ask, viewer)?;
+    if answer.is_null() {
+        answer = control.tab_run(tab, &format!("{MIRROR}\n{ask}"), viewer)?;
+    }
+    let text = answer
+        .as_str()
+        .ok_or_else(|| failed("Страница ещё не готова"))?;
+    let answer: Value = serde_json::from_str(text).map_err(failed)?;
+    if answer.get("error").is_some() {
+        return Err(failed("Эту вкладку уже смотрят с других устройств"));
+    }
+    Ok(answer)
 }
 
 /// Titles come from pages and other programs, and go into one message.
@@ -90,6 +149,18 @@ impl Control for ThisDevice {
 
     fn command(&self, command: MediaCommand) -> AppResult<()> {
         crate::mobile_node::device_media_command(&self.app, command)
+    }
+
+    fn tabs(&self) -> AppResult<Option<Vec<Tab>>> {
+        crate::mobile_node::device_tabs(&self.app).map(Some)
+    }
+
+    fn tab_command(&self, tab: u32, command: TabCommand) -> AppResult<()> {
+        crate::mobile_node::device_tab_command(&self.app, tab, command)
+    }
+
+    fn tab_run(&self, tab: u32, script: &str, viewer: &str) -> AppResult<Value> {
+        crate::mobile_node::device_tab_run(&self.app, tab, script, viewer)
     }
 }
 

@@ -4,6 +4,12 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+### Added
+
+- «Мои устройства»: the tabs open on an Android device, with its permission. They can
+  be shown, closed, and opened here as a live copy of the page: pressing, typing and
+  scrolling happen in the tab itself. Video, canvas and other apps are not copied.
+
 ## [4.0.0-beta.4] - 2026-12-27
 
 ### Added

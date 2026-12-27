@@ -3,6 +3,7 @@
   import { t, tm } from "../../lib/i18n";
   import type { ModuleHost } from "../types";
   import DeviceCard from "./DeviceCard.svelte";
+  import MirrorView from "./MirrorView.svelte";
   import {
     devicesAdd,
     devicesConfirm,
@@ -13,7 +14,9 @@
     devicesStart,
     devicesStatus,
     devicesStop,
+    type Device,
     type Needs,
+    type RemoteTab,
   } from "./api";
   import { devicesState } from "./state";
 
@@ -29,6 +32,9 @@
   let renaming = false;
 
   $: status = $devicesState;
+
+  let looking: { device: Device; tab: RemoteTab } | null = null;
+  $: if (!status?.on) looking = null;
 
   /** The section stays mounted behind the others; only one in sight asks devices. */
   let visible = false;
@@ -88,6 +94,11 @@
 
 <div bind:this={root}>
   <div class="head"><h1>{$t("Мои устройства")}</h1></div>
+  {#if looking}
+    <div class="section">
+      <MirrorView device={looking.device} tab={looking.tab} {host} {visible} onClose={() => (looking = null)} />
+    </div>
+  {:else}
   <div class="section cards">
     {#if error}
       <div class="alert" role="alert">{error}</div>
@@ -167,7 +178,7 @@
       {/if}
 
       {#each status.devices as device (device.id)}
-        <DeviceCard {device} {host} {visible} onChange={refresh} />
+        <DeviceCard {device} {host} {visible} onChange={refresh} onLook={(tab) => (looking = { device, tab })} />
       {/each}
 
       {#if !status.pairing}
@@ -198,6 +209,7 @@
       {/if}
     {/if}
   </div>
+  {/if}
 </div>
 
 <style>

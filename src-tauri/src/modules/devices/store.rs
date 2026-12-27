@@ -23,6 +23,8 @@ pub enum Right {
     Info,
     /// See what is playing and control it, the volume included.
     Media,
+    /// See the open tabs with all that is in them, and use them.
+    Tabs,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

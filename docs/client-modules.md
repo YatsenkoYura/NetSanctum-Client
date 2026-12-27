@@ -56,7 +56,8 @@ A lasting link between the person's own devices, in `src-tauri/src/modules/devic
 | --- | --- |
 | `store.rs` | `devices.json`: this device's key, the trusted ones and what each may do |
 | `link.rs` | the handshake, the code at the first meeting, questions and answers |
-| `control.rs` | the state of this device and its player, for each platform |
+| `control.rs` | the state of this device, its player and its tabs, for each platform |
+| `mirror.js` | runs in a tab that is looked at |
 | `mod.rs` | finding the devices, keeping the links, the commands |
 
 - A device is its key (Noise XX, X25519); its id is the hash of the public half. Two
@@ -65,6 +66,14 @@ A lasting link between the person's own devices, in `src-tauri/src/modules/devic
 - A right is given on the device it is about, to one other device, and is checked
   there at every question (`answer` in `link.rs`), so taking it away works at once.
   To add one: a variant of `Right`, an `Action`, its check in `answer`.
+- `tabs` shows a tab of another device as a page, not a picture. `mirror.js` runs in
+  that tab and answers questions with its nodes and what changed in them;
+  `mirror.ts` builds them again in a sandboxed frame without scripts, handlers and
+  addresses, at the width it has here. A press goes back as the number of a node.
+  With no questions nothing runs there. Password fields are sent without their
+  value; everything else in the page is sent, sealed packages included. Video, canvas
+  and frames are left out. The notification on the device names who looks. So far
+  only the tabs of Android are shared; any device can look.
 - The private key is not in the vault: a device has to answer while that is locked.
   Whoever can read the files of the client can pose as the device.
 - The announcement on the network has the id, so a device can be recognised there.

@@ -699,3 +699,57 @@ pub fn device_settings<R: Runtime>(
 ) -> AppResult<crate::modules::devices::Needs> {
     ask_device(app, "deviceSettings", DeviceSettingsPayload { open })
 }
+
+#[derive(Deserialize)]
+struct DeviceTabs {
+    tabs: Vec<crate::modules::devices::Tab>,
+}
+
+#[derive(Serialize)]
+struct DeviceTabPayload<'a> {
+    id: u32,
+    command: Option<crate::modules::devices::TabCommand>,
+    script: &'a str,
+    viewer: &'a str,
+}
+
+#[derive(Deserialize)]
+struct ScriptValue {
+    /// JSON, as the engine gives it.
+    value: String,
+}
+
+pub fn device_tabs<R: Runtime>(app: &AppHandle<R>) -> AppResult<Vec<crate::modules::devices::Tab>> {
+    ask_device::<_, DeviceTabs>(app, "deviceTabs", ()).map(|answer| answer.tabs)
+}
+
+pub fn device_tab_command<R: Runtime>(
+    app: &AppHandle<R>,
+    id: u32,
+    command: crate::modules::devices::TabCommand,
+) -> AppResult<()> {
+    let payload = DeviceTabPayload {
+        id,
+        command: Some(command),
+        script: "",
+        viewer: "",
+    };
+    ask_device::<_, serde_json::Value>(app, "deviceTabCommand", payload).map(drop)
+}
+
+/// The value of `script` in the page of a tab.
+pub fn device_tab_run<R: Runtime>(
+    app: &AppHandle<R>,
+    id: u32,
+    script: &str,
+    viewer: &str,
+) -> AppResult<serde_json::Value> {
+    let payload = DeviceTabPayload {
+        id,
+        command: None,
+        script,
+        viewer,
+    };
+    let answer: ScriptValue = ask_device(app, "deviceTabRun", payload)?;
+    serde_json::from_str(&answer.value).map_err(|error| AppError::Internal(error.to_string()))
+}
