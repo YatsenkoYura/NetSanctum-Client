@@ -4,6 +4,8 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+## [4.0.0-beta.6] - 2026-12-27
+
 ### Added
 
 - Desktop: tabs. The node (in as many tabs as you like), an offline package and each
