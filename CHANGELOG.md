@@ -4,6 +4,15 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+## [4.0.0-beta.9] - 2026-12-27
+
+### Fixed
+
+- «Мои устройства»: devices that know each other connect again sooner after a restart.
+  The last address is kept, and one that has just appeared is tried at once.
+- «Мои устройства»: an offline device says whether it is looked for, being connected or
+  refused, and has a «Искать сейчас» button.
+
 ## [4.0.0-beta.8] - 2026-12-27
 
 ### Added
