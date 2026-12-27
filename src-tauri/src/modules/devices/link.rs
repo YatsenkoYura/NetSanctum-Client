@@ -108,6 +108,9 @@ type Waiting = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 #[derive(Clone)]
 pub struct Link {
     pub serial: u64,
+    /// Dialled by the device with the smaller id, see `Inner::list_link`.
+    pub preferred: bool,
+    pub since: Instant,
     outgoing: mpsc::Sender<Out>,
     waiting: Waiting,
     next: Arc<AtomicU64>,
@@ -295,7 +298,14 @@ async fn meet(
     let Ok(Wire::Hello {
         name,
         known: knows_us,
-    }) = serde_json::from_slice(&read(stream, &mut transport).await?)
+    }) = serde_json::from_slice(&read(stream, &mut transport).await.map_err(|error| {
+        // A stranger is hung up on without a word, so this is how it looks.
+        if known {
+            failed("Устройство закрыло связь. Если там нет этого устройства в списке, добавьте его заново")
+        } else {
+            error
+        }
+    })?)
     else {
         return Err(failed("неожиданное сообщение"));
     };
@@ -326,6 +336,7 @@ pub async fn run(
     expected: Option<String>,
 ) -> AppResult<()> {
     let _ = stream.set_nodelay(true);
+    let address = stream.peer_addr().ok();
     let met = tokio::time::timeout(
         HANDSHAKE,
         meet(&inner, &mut stream, initiator, expected.as_deref()),
@@ -394,16 +405,26 @@ pub async fn run(
     let (outgoing, mut to_send) = mpsc::channel::<Out>(64);
     let waiting = Waiting::default();
     let end = Arc::new(tokio::sync::Notify::new());
-    let _listed = inner.list_link(
+    let own = inner.store.identity()?.1;
+    let Some(_listed) = inner.list_link(
         &id,
         Link {
             serial: inner.next_serial(),
+            preferred: initiator == (own < id),
+            since: Instant::now(),
             outgoing: outgoing.clone(),
             waiting: waiting.clone(),
             next: Arc::new(AtomicU64::new(1)),
             end: end.clone(),
         },
-    );
+    ) else {
+        return Ok(());
+    };
+    // Of an incoming one the port is not where it listens.
+    if initiator && let Some(address) = address {
+        let ip = address.ip().to_string();
+        inner.store.set_place(&id, &ip, address.port())?;
+    }
     let _unanswered = ForgetOnDrop(waiting.clone());
     let slots = Arc::new(Semaphore::new(AT_ONCE));
     let mut ping = tokio::time::interval(PING_EVERY);

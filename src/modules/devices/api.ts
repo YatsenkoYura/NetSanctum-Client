@@ -10,6 +10,10 @@ export interface Device {
   /** What this device lets it do. */
   allows: Right[];
   online: boolean;
+  /** It announces itself on the network now. */
+  heard: boolean;
+  /** Why there is no link, as far as is known. */
+  trouble: string | null;
 }
 
 export interface DevicesStatus {
@@ -86,6 +90,8 @@ export type MediaCommand =
 export interface Needs { titles: boolean; battery: boolean; senses: boolean }
 
 export const devicesStatus = (): Promise<DevicesStatus> => invoke("devices_status");
+/** Try every device again now. */
+export const devicesLook = (): Promise<void> => invoke("devices_look");
 export const devicesStart = (): Promise<DevicesStatus> => invoke("devices_start");
 export const devicesStop = (): Promise<void> => invoke("devices_stop");
 export const devicesAdd = (on: boolean): Promise<void> => invoke("devices_add", { on });

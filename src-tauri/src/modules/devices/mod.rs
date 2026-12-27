@@ -42,8 +42,15 @@ const ID: &str = "devices";
 const SERVICE: &str = "netsanctum-devices";
 /// How long this device takes strangers after the person asked for it.
 const ADDING: Duration = Duration::from_secs(180);
-const LOOK_EVERY: Duration = Duration::from_secs(3);
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// To dial again a device that is not heard: it may only be asleep.
 const RETRY: Duration = Duration::from_secs(12);
+/// And one that is heard.
+const RETRY_HEARD: Duration = Duration::from_secs(5);
+/// A head start for the side that dials first.
+const HEAD_START: Duration = Duration::from_secs(2);
+/// Two links made within this time are two devices dialling each other at once.
+const CROSSED: Duration = Duration::from_secs(10);
 const CONNECT: Duration = Duration::from_secs(5);
 /// Connections that have not shown yet who they are, or are leaving.
 const MAX_INCOMING: usize = 24;
@@ -92,6 +99,7 @@ impl ClientModule for DevicesModule {
     fn handle(&self, invoke: Invoke<Wry>) -> bool {
         let handler: fn(Invoke<Wry>) -> bool = tauri::generate_handler![
             devices_status,
+            devices_look,
             devices_start,
             devices_stop,
             devices_add,
@@ -147,8 +155,10 @@ pub(crate) struct Inner {
     links: Mutex<HashMap<String, Link>>,
     adding: Mutex<Option<Instant>>,
     pairing: Mutex<Option<Pairing>>,
-    /// Where a device was last, for one that sleeps and does not announce itself.
-    seen: Mutex<HashMap<String, (String, u16)>>,
+    /// Dialled, and not linked yet.
+    dialing: Mutex<HashMap<String, u64>>,
+    /// Why the last attempt to reach a device failed.
+    trouble: Mutex<HashMap<String, String>>,
     /// When to dial a device again.
     retry: Mutex<HashMap<String, Instant>>,
     serial: AtomicU64,
@@ -166,6 +176,10 @@ struct Device {
     #[serde(flatten)]
     trusted: store::Trusted,
     online: bool,
+    /// It announces itself on the network now.
+    heard: bool,
+    /// Why there is no link, as far as is known.
+    trouble: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -229,6 +243,29 @@ impl Drop for Listed {
     }
 }
 
+/// One attempt to reach a device; over with its connection.
+struct Dialing(Arc<Inner>, String, u64);
+
+impl Dialing {
+    /// It never came to a link.
+    fn failed(&self, error: &AppError) {
+        let dialing = self.0.dialing.lock().expect("dialing lock");
+        if dialing.get(&self.1) == Some(&self.2) {
+            let mut trouble = self.0.trouble.lock().expect("trouble lock");
+            trouble.insert(self.1.clone(), error.to_string());
+        }
+    }
+}
+
+impl Drop for Dialing {
+    fn drop(&mut self) {
+        let mut dialing = self.0.dialing.lock().expect("dialing lock");
+        if dialing.get(&self.1) == Some(&self.2) {
+            dialing.remove(&self.1);
+        }
+    }
+}
+
 impl Inner {
     fn new(store: Store, control: Arc<dyn Control>, app: Option<AppHandle>) -> Self {
         Self {
@@ -240,7 +277,8 @@ impl Inner {
             links: Mutex::default(),
             adding: Mutex::default(),
             pairing: Mutex::default(),
-            seen: Mutex::default(),
+            dialing: Mutex::default(),
+            trouble: Mutex::default(),
             retry: Mutex::default(),
             serial: AtomicU64::new(1),
             notice: Mutex::default(),
@@ -301,40 +339,53 @@ impl Inner {
     }
 
     /// The newest link is the live one: the old may be from before the Wi-Fi went.
-    fn list_link(self: &Arc<Self>, id: &str, link: Link) -> Listed {
+    /// But when both dialled at once, each side could keep a different one and
+    /// close the other, so of two such the preferred stays. None: not needed.
+    fn list_link(self: &Arc<Self>, id: &str, link: Link) -> Option<Listed> {
         let serial = link.serial;
-        let old = self
-            .links
-            .lock()
-            .expect("links lock")
-            .insert(id.into(), link);
-        if let Some(old) = old {
+        let mut links = self.links.lock().expect("links lock");
+        if let Some(old) = links.get(id) {
+            if old.preferred && !link.preferred && old.since.elapsed() < CROSSED {
+                return None;
+            }
             old.close();
         }
-        Listed(self.clone(), id.into(), serial)
+        links.insert(id.into(), link);
+        drop(links);
+        self.dialing.lock().expect("dialing lock").remove(id);
+        self.trouble.lock().expect("trouble lock").remove(id);
+        Some(Listed(self.clone(), id.into(), serial))
+    }
+
+    /// Every device again at once, with nothing held against it.
+    fn look_now(&self) {
+        self.retry.lock().expect("retry lock").clear();
+        self.trouble.lock().expect("trouble lock").clear();
     }
 
     fn status(&self) -> Status {
         let adding = self.is_adding();
         let trusted = self.store.trusted();
-        let nearby = match &*self.running.lock().expect("devices lock") {
-            Some(running) if adding => running
-                .peers
-                .list()
-                .into_iter()
-                .filter(|peer| trusted.iter().all(|one| one.id != peer.id))
-                .map(|peer| Nearby {
-                    id: peer.id,
-                    name: peer.name,
-                })
-                .collect(),
-            _ => Vec::new(),
+        let peers = match &*self.running.lock().expect("devices lock") {
+            Some(running) => running.peers.list(),
+            None => Vec::new(),
         };
+        let nearby = peers
+            .iter()
+            .filter(|peer| adding && trusted.iter().all(|one| one.id != peer.id))
+            .map(|peer| Nearby {
+                id: peer.id.clone(),
+                name: peer.name.clone(),
+            })
+            .collect();
+        let trouble = self.trouble.lock().expect("trouble lock").clone();
         let links = self.links.lock().expect("links lock");
         let devices = trusted
             .into_iter()
             .map(|trusted| Device {
                 online: links.contains_key(&trusted.id),
+                heard: peers.iter().any(|peer| peer.id == trusted.id),
+                trouble: trouble.get(&trusted.id).cloned(),
                 trusted,
             })
             .collect();
@@ -368,10 +419,13 @@ impl Inner {
             self.store.set_name(self.name())?;
         }
         let (_, id) = self.store.identity()?;
-        let listener = TcpListener::bind((interface, 0))
+        let listener = listen(interface, self.store.port())
             .await
             .map_err(|error| failed(format!("Не удалось открыть порт: {error}")))?;
         let port = listener.local_addr().map_err(failed)?.port();
+        if self.store.port() != Some(port) {
+            self.store.set_port(port)?;
+        }
         let peers = Arc::new(discovery::Peers::default());
         let mut tasks = Vec::new();
         if announce {
@@ -413,7 +467,7 @@ impl Inner {
             connection.abort();
         }
         self.end_adding();
-        self.retry.lock().expect("retry lock").clear();
+        self.look_now();
         self.notice.lock().expect("notice lock").take();
         self.hold(false);
     }
@@ -459,6 +513,7 @@ impl Inner {
         initiator: bool,
         expected: Option<String>,
         slot: Option<tokio::sync::OwnedSemaphorePermit>,
+        dialing: Option<Dialing>,
     ) {
         let inner = self.clone();
         let mut connections = self.connections.lock().expect("connections lock");
@@ -466,12 +521,15 @@ impl Inner {
         connections.push(tokio::spawn(async move {
             let adding = inner.is_adding();
             let outcome = link::run(inner.clone(), stream, initiator, expected).await;
-            if let Err(error) = outcome
-                && adding
-            {
-                *inner.notice.lock().expect("notice lock") = Some(error.to_string());
+            if let Err(error) = outcome {
+                if let Some(dialing) = &dialing {
+                    dialing.failed(&error);
+                }
+                if adding {
+                    *inner.notice.lock().expect("notice lock") = Some(error.to_string());
+                }
             }
-            drop(slot);
+            drop((slot, dialing));
         }));
     }
 
@@ -480,12 +538,20 @@ impl Inner {
         if !discovery::is_local(ip) {
             return Err(failed("Устройство не в локальной сети"));
         }
-        let stream = tokio::time::timeout(CONNECT, TcpStream::connect((ip, port)))
-            .await
-            .map_err(|_| failed("Устройство не отвечает"))?
-            .map_err(|_| failed("Устройство не отвечает"))?;
+        let serial = self.next_serial();
+        self.dialing
+            .lock()
+            .expect("dialing lock")
+            .insert(id.into(), serial);
+        let dialing = Dialing(self.clone(), id.into(), serial);
+        let Ok(Ok(stream)) = tokio::time::timeout(CONNECT, TcpStream::connect((ip, port))).await
+        else {
+            let error = failed("Устройство не отвечает");
+            dialing.failed(&error);
+            return Err(error);
+        };
         if self.is_on() {
-            self.take(stream, true, Some(id.into()), None);
+            self.take(stream, true, Some(id.into()), None, Some(dialing));
         }
         Ok(())
     }
@@ -514,13 +580,28 @@ impl Inner {
 
     fn forget(&self, id: &str) -> AppResult<()> {
         self.store.forget(id)?;
-        self.seen.lock().expect("seen lock").remove(id);
+        self.trouble.lock().expect("trouble lock").remove(id);
         if let Some(link) = self.links.lock().expect("links lock").get(id) {
             link.close();
         }
         self.hold_senses();
         Ok(())
     }
+}
+
+/// On the port of the last time if it is free, so a device that remembers this
+/// one needs no announcement to find it.
+async fn listen(interface: Ipv4Addr, last: Option<u16>) -> std::io::Result<TcpListener> {
+    if let Some(port) = last {
+        // Right after a stop the old listener may take a moment to go.
+        for _ in 0..10 {
+            if let Ok(listener) = TcpListener::bind((interface, port)).await {
+                return Ok(listener);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    TcpListener::bind((interface, 0)).await
 }
 
 async fn accept(inner: std::sync::Weak<Inner>, listener: TcpListener) {
@@ -535,7 +616,7 @@ async fn accept(inner: std::sync::Weak<Inner>, listener: TcpListener) {
         if discovery::is_local(from.ip())
             && let Ok(slot) = room.clone().try_acquire_owned()
         {
-            inner.take(stream, false, None, Some(slot));
+            inner.take(stream, false, None, Some(slot), None);
         }
     }
 }
@@ -543,54 +624,67 @@ async fn accept(inner: std::sync::Weak<Inner>, listener: TcpListener) {
 /// Keep a link to every trusted device in reach. The one with the smaller id
 /// dials first, so two do not meet halfway; the other tries when that failed.
 async fn look(inner: std::sync::Weak<Inner>, own: String, peers: Arc<discovery::Peers>) {
+    let mut heard: HashMap<String, (String, u16)> = HashMap::new();
     loop {
         tokio::time::sleep(LOOK_EVERY).await;
         let Some(inner) = inner.upgrade() else { break };
         let now = Instant::now();
+        let before = std::mem::take(&mut heard);
         for peer in peers.list() {
-            if inner.store.find(&peer.id).is_some() {
-                let mut seen = inner.seen.lock().expect("seen lock");
-                seen.insert(peer.id, (peer.address, peer.port));
-            }
-        }
-        for device in inner.store.trusted() {
-            if inner
-                .links
-                .lock()
-                .expect("links lock")
-                .contains_key(&device.id)
-            {
-                inner.retry.lock().expect("retry lock").remove(&device.id);
+            if inner.store.find(&peer.id).is_none() {
                 continue;
             }
-            let seen = inner
-                .seen
+            let place = (peer.address, peer.port);
+            if let Err(error) = inner.store.set_place(&peer.id, &place.0, place.1) {
+                eprintln!("devices: {error}");
+            }
+            // It has just come, or has moved: what failed before says nothing.
+            if before.get(&peer.id) != Some(&place) {
+                inner.retry.lock().expect("retry lock").remove(&peer.id);
+                inner.trouble.lock().expect("trouble lock").remove(&peer.id);
+            }
+            heard.insert(peer.id, place);
+        }
+        for device in inner.store.trusted() {
+            let id = device.id;
+            if inner.links.lock().expect("links lock").contains_key(&id) {
+                inner.retry.lock().expect("retry lock").remove(&id);
+                continue;
+            }
+            if inner
+                .dialing
                 .lock()
-                .expect("seen lock")
-                .get(&device.id)
-                .cloned();
-            let Some((address, port)) = seen else {
+                .expect("dialing lock")
+                .contains_key(&id)
+            {
+                continue;
+            }
+            let is_heard = heard.contains_key(&id);
+            let place = heard.get(&id).cloned().or_else(|| inner.store.place(&id));
+            let Some((address, port)) = place else {
                 continue;
             };
             {
                 let mut retry = inner.retry.lock().expect("retry lock");
-                let first = if own < device.id {
-                    now
-                } else {
-                    now + RETRY / 2
-                };
-                let due = retry.entry(device.id.clone()).or_insert(first);
+                let first = if own < id { now } else { now + HEAD_START };
+                let due = retry.entry(id.clone()).or_insert(first);
                 if now < *due {
                     continue;
                 }
-                *due = now + RETRY;
+                *due = now + if is_heard { RETRY_HEARD } else { RETRY };
             }
             let inner = inner.clone();
             tokio::spawn(async move {
-                let _ = inner.dial(&device.id, &address, port).await;
+                let _ = inner.dial(&id, &address, port).await;
             });
         }
     }
+}
+
+/// The person does not want to wait for the next attempt.
+#[tauri::command]
+fn devices_look(devices: State<'_, Devices>) {
+    devices.0.look_now();
 }
 
 #[tauri::command]

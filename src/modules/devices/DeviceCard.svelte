@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import { t } from "../../lib/i18n";
+  import { t, tm } from "../../lib/i18n";
   import type { ModuleHost } from "../types";
   import SenseView from "./SenseView.svelte";
   import {
@@ -9,6 +9,7 @@
     deviceTab,
     devicesAllow,
     devicesForget,
+    devicesLook,
     type Device,
     type MediaCommand,
     type RemoteState,
@@ -131,13 +132,26 @@
   <div class="card-head">
     <div class="card-title">
       <b>{device.name}</b>
-      <small>{!device.online ? $t("не на связи") : about || $t("на связи")}</small>
+      <small>{device.online ? about || $t("на связи") : !device.heard ? $t("не на связи, ищу…") : device.trouble ? $t("видно в сети, но не подключается") : $t("нашлось, подключаюсь…")}</small>
     </div>
     <button type="button" class="btn sm" aria-expanded={opened} on:click={() => { opened = !opened; forgetting = false; }}>{$t("Доступ")}</button>
   </div>
 
   {#if error}
     <div class="card-body small" role="alert">{error}</div>
+  {/if}
+
+  {#if !device.online && (device.trouble || !device.heard)}
+    <div class="card-row">
+      <div class="card-title">
+        <small role="status">
+          {device.heard && device.trouble
+            ? $tm(device.trouble)
+            : $t("Откройте клиент на «{name}» и проверьте, что связь там включена и сеть та же. Подключится само", { name: device.name })}
+        </small>
+      </div>
+      <button type="button" class="btn sm" on:click={() => run(devicesLook)}>{$t("Искать сейчас")}</button>
+    </div>
   {/if}
 
   {#if device.online && state}

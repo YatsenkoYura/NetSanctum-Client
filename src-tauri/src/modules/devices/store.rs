@@ -2,7 +2,7 @@
 //! readable by the user alone. The private key is in it: the vault may be
 //! locked when a trusted device calls.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -52,6 +52,12 @@ struct Stored {
     public: String,
     #[serde(default)]
     trusted: Vec<Trusted>,
+    /// Where this one listens, kept so the others find it again after a restart.
+    #[serde(default)]
+    port: Option<u16>,
+    /// Where each trusted device was last.
+    #[serde(default)]
+    places: BTreeMap<String, (String, u16)>,
 }
 
 pub struct Store {
@@ -132,6 +138,29 @@ impl Store {
         self.change(|stored| stored.name = Some(name))
     }
 
+    pub fn port(&self) -> Option<u16> {
+        self.read(|stored| stored.port)
+    }
+
+    pub fn set_port(&self, port: u16) -> AppResult<()> {
+        self.change(|stored| stored.port = Some(port))
+    }
+
+    pub fn place(&self, id: &str) -> Option<(String, u16)> {
+        self.read(|stored| stored.places.get(id).cloned())
+    }
+
+    /// Of a trusted device only; written when it has changed.
+    pub fn set_place(&self, id: &str, address: &str, port: u16) -> AppResult<()> {
+        let place = (address.to_owned(), port);
+        if self.find(id).is_none() || self.place(id).as_ref() == Some(&place) {
+            return Ok(());
+        }
+        self.change(|stored| {
+            stored.places.insert(id.into(), place);
+        })
+    }
+
     pub fn trusted(&self) -> Vec<Trusted> {
         self.read(|stored| stored.trusted.clone())
     }
@@ -161,7 +190,10 @@ impl Store {
     }
 
     pub fn forget(&self, id: &str) -> AppResult<()> {
-        self.change(|stored| stored.trusted.retain(|one| one.id != id))
+        self.change(|stored| {
+            stored.trusted.retain(|one| one.id != id);
+            stored.places.remove(id);
+        })
     }
 
     pub fn allow(&self, id: &str, right: Right, allowed: bool) -> AppResult<()> {

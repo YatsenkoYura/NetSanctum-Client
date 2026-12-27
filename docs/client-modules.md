@@ -86,6 +86,10 @@ A lasting link between the person's own devices, in `src-tauri/src/modules/devic
   The client's own page may use the microphone for this on Linux (`allow_microphone`).
 - The private key is not in the vault: a device has to answer while that is locked.
   Whoever can read the files of the client can pose as the device.
+- A device listens on the port of the last time when it is free, and the last address of
+  each trusted one is kept, so they meet again without an announcement. One that is heard
+  is dialled at once and then every 5 seconds, a silent one every 12. When both dial at
+  the same moment, the link made by the smaller id stays (`list_link`).
 - The announcement on the network has the id, so a device can be recognised there.
 - On Android `ModuleBackgroundService` keeps the process, with its notification. For
   the titles of other apps' players the person gives access to notifications;

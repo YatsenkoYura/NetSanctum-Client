@@ -108,6 +108,12 @@ impl Side {
         pairing.as_ref().map(|one| one.code.clone())
     }
 
+    /// Connections that have not ended.
+    fn open(&self) -> usize {
+        let connections = self.inner.connections.lock().unwrap();
+        connections.iter().filter(|one| !one.is_finished()).count()
+    }
+
     fn linked(&self, other: &Side) -> bool {
         self.inner.links.lock().unwrap().contains_key(&other.id)
     }
@@ -320,4 +326,46 @@ async fn a_voice_is_heard_only_where_it_was_allowed() {
     a.inner.ask(&b.id, ring).await.unwrap();
     let heard = b.fake.2.lock().unwrap();
     assert!(heard[0].starts_with("Комп: Say") && heard[1] == "Комп: Ring");
+}
+
+#[tokio::test]
+async fn a_device_that_was_restarted_is_found_without_an_announcement() {
+    let (a, b) = paired().await;
+    let port = b.port();
+    b.inner.stop();
+    wait(|| !a.linked(&b) && !b.linked(&a)).await;
+    b.inner.start_on(Ipv4Addr::LOCALHOST, false).await.unwrap();
+    assert_eq!(b.port(), port);
+    // Nobody dials by hand here.
+    let started = Instant::now();
+    while !(a.linked(&b) && b.linked(&a)) {
+        assert!(started.elapsed() < RETRY + CONNECT, "not found again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    a.inner.ask(&b.id, Action::State).await.unwrap();
+    assert!(a.inner.status().devices[0].trouble.is_none());
+}
+
+#[tokio::test]
+async fn two_that_dial_at_once_keep_the_same_link() {
+    let (a, b) = paired().await;
+    for _ in 0..5 {
+        tokio::join!(a.dial(&b), b.dial(&a));
+        // Until every attempt has ended but the one that stays, if any does.
+        wait(|| a.open() <= 1 && b.open() <= 1).await;
+        assert!(a.linked(&b) && b.linked(&a));
+        a.inner.ask(&b.id, Action::State).await.unwrap();
+        b.inner.ask(&a.id, Action::State).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn it_is_said_why_there_is_no_link() {
+    let (a, b) = paired().await;
+    b.inner.forget(&a.id).unwrap();
+    wait(|| !a.linked(&b)).await;
+    a.dial(&b).await;
+    wait(|| a.inner.status().devices[0].trouble.is_some()).await;
+    let trouble = a.inner.status().devices[0].trouble.clone().unwrap();
+    assert!(trouble.contains("добавьте его заново"), "{trouble}");
 }
