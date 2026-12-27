@@ -4,6 +4,8 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+## [4.0.0-beta.7] - 2026-12-27
+
 ### Added
 
 - Modules with `web` can save files from sites, if `packages.add` is allowed too. All
