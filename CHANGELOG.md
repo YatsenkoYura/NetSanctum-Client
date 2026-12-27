@@ -4,6 +4,14 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+### Added
+
+- Modules with `web` can save files from sites, if `packages.add` is allowed too. All
+  of them go into one NSP package of the library; files can be split off into other
+  packages, moved between them and saved to the disk one by one.
+- Sites in the web window are asked for pages in all languages of the system (Linux),
+  and see a full browser rather than an embedded view (Android, macOS).
+
 ## [4.0.0-beta.6] - 2026-12-27
 
 ### Added

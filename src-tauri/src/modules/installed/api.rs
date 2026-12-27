@@ -22,6 +22,7 @@ use super::package::Manifest;
 use super::packages;
 use super::permissions::{self, Permission};
 use super::records::{self, RecordStore};
+use super::saved;
 use super::sync::Syncing;
 use super::web;
 use crate::error::{AppError, AppResult};
@@ -202,6 +203,7 @@ pub async fn handle(api: &Arc<ModuleApi>, request: Request<Body>) -> Response<Bo
         }
         ["v1", "sync", rest @ ..] => handle_sync(api, request.method(), rest).await,
         ["v1", "web"] => handle_web(api, request).await,
+        ["v1", "web", "downloads"] => handle_downloads(api, request).await,
         ["v1", "folders", rest @ ..] => handle_folders(api, request, rest).await,
         ["v1", "packages", rest @ ..] => handle_packages(api, request, rest).await,
         ["v1", "node"] if request.method() == Method::GET => {
@@ -415,7 +417,10 @@ async fn handle_packages(
 
 /// Forget the key of a package that is open. The type is spelled out because
 /// the gateway is what calls this module.
-fn end_session(app: tauri::AppHandle, id: String) -> futures_util::future::BoxFuture<'static, ()> {
+pub(super) fn end_session(
+    app: tauri::AppHandle,
+    id: String,
+) -> futures_util::future::BoxFuture<'static, ()> {
     Box::pin(async move {
         use tauri::Manager;
         let state = app.state::<crate::state::AppState>();
@@ -475,11 +480,19 @@ async fn read_json<T: serde::de::DeserializeOwned>(
         .map_err(|error| refuse(StatusCode::BAD_REQUEST, &error.to_string()))
 }
 
-async fn handle_web(api: &ModuleApi, request: Request<Body>) -> Response<Body> {
+async fn handle_web(api: &Arc<ModuleApi>, request: Request<Body>) -> Response<Body> {
     let Some(app) = &api.app else {
         return refuse(StatusCode::NOT_IMPLEMENTED, "no window here");
     };
     let id = &api.manifest.id;
+    let (grants, asking) = (api.grants.clone(), id.clone());
+    let fingerprint = api.fingerprint.clone();
+    let allowed = move || {
+        [Permission::Web, Permission::PackagesAdd]
+            .iter()
+            .all(|permission| grants.allows(&asking, &fingerprint, *permission))
+    };
+    saved::attend(app, &saver(api), Arc::new(allowed));
     match *request.method() {
         Method::GET => respond(web::tabs(app, id).await),
         Method::POST => match read_json(request).await {
@@ -487,6 +500,131 @@ async fn handle_web(api: &ModuleApi, request: Request<Body>) -> Response<Body> {
             Err(refused) => refused,
         },
         _ => refuse(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+    }
+}
+
+fn saver(api: &ModuleApi) -> saved::Owner {
+    saved::Owner {
+        data_dir: api.data_dir.clone(),
+        module: api.manifest.id.clone(),
+        title: api.manifest.title.clone(),
+    }
+}
+
+/// The packages made of what the sites gave. Every command answers with the
+/// packages as they are after it.
+async fn handle_downloads(api: &Arc<ModuleApi>, request: Request<Body>) -> Response<Body> {
+    let owner = saver(api);
+    if *request.method() == Method::POST {
+        let command = match read_json(request).await {
+            Ok(command) => command,
+            Err(refused) => return refused,
+        };
+        if let Err(error) = change_downloads(api, &owner, command).await {
+            return respond::<()>(Err(error));
+        }
+    } else if *request.method() != Method::GET {
+        return refuse(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    respond(run(move || Ok(json!({ "packages": saved::list(&owner)? }))).await)
+}
+
+async fn change_downloads(
+    api: &Arc<ModuleApi>,
+    owner: &saved::Owner,
+    command: saved::Command,
+) -> AppResult<()> {
+    let rewritten = match &command {
+        saved::Command::Export { package, file } => {
+            return export_saved(api, owner, package, file).await;
+        }
+        saved::Command::Move { package, to, .. } => [Some(package.clone()), to.clone()]
+            .into_iter()
+            .flatten()
+            .collect(),
+        saved::Command::Remove { package, .. } => vec![package.clone()],
+    };
+    if let Some(app) = &api.app {
+        saved::close_sessions(app, owner, Some(rewritten)).await;
+    }
+    let owner = owner.clone();
+    run(move || match command {
+        saved::Command::Move {
+            package,
+            files,
+            to,
+            title,
+        } => saved::move_files(&owner, &package, &files, to.as_deref(), &title),
+        saved::Command::Remove { package, files } => saved::remove(&owner, &package, &files),
+        saved::Command::Export { .. } => Ok(()),
+    })
+    .await?;
+    library_changed(api);
+    Ok(())
+}
+
+/// One file out of its package. The person names the place, so it needs no
+/// permission for files; a phone puts it into Download/NetSanctum.
+async fn export_saved(
+    api: &Arc<ModuleApi>,
+    owner: &saved::Owner,
+    package: &str,
+    file: &str,
+) -> AppResult<()> {
+    let app = api.app.clone();
+    let app = app.ok_or_else(|| AppError::Internal("no window here".into()))?;
+    if !api.on_screen() {
+        return Err(AppError::InvalidModule("модуль не на экране".into()));
+    }
+    let Ok(_one) = api.choosing.try_lock() else {
+        return Err(AppError::Storage("окно выбора уже открыто".into()));
+    };
+    let (owner, package, file) = (owner.clone(), package.to_owned(), file.to_owned());
+    let name = {
+        let (owner, package, file) = (owner.clone(), package.clone(), file.clone());
+        run(move || saved::file_name(&owner, &package, &file)).await?
+    };
+    #[cfg(not(mobile))]
+    {
+        use tauri::Manager;
+        use tauri_plugin_dialog::DialogExt;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let mut dialog = app.dialog().file().set_file_name(&name);
+        if let Ok(downloads) = app.path().download_dir() {
+            dialog = dialog.set_directory(downloads);
+        }
+        if let Some(window) = app.get_window("main") {
+            dialog = dialog.set_parent(&window);
+        }
+        dialog.save_file(move |place| {
+            let _ = send.send(place);
+        });
+        let Some(place) = receive.await.ok().flatten() else {
+            return Ok(());
+        };
+        let place = place
+            .into_path()
+            .map_err(|error| AppError::Storage(error.to_string()))?;
+        run(move || saved::extract(&owner, &package, &file, &place)).await
+    }
+    #[cfg(target_os = "android")]
+    {
+        run(move || {
+            let staging = owner.data_dir.join(crate::downloads::EXPORT_STAGING_DIR);
+            std::fs::create_dir_all(&staging)
+                .map_err(|error| AppError::Storage(error.to_string()))?;
+            let staging = tempfile::tempdir_in(&staging)
+                .map_err(|error| AppError::Storage(error.to_string()))?;
+            let place = staging.path().join("file");
+            saved::extract(&owner, &package, &file, &place)?;
+            crate::mobile_node::publish_received_file(&app, &place, &name).map(|_| ())
+        })
+        .await
+    }
+    #[cfg(all(mobile, not(target_os = "android")))]
+    {
+        let _ = (app, owner, package, file, name);
+        Err(AppError::Internal("not supported on this platform".into()))
     }
 }
 

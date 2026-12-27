@@ -209,6 +209,8 @@ struct WebPayload {
     max_tabs: usize,
     /// A removed module, whose sites are to be forgotten.
     forget: String,
+    /// Where files from the sites go; empty when they are refused.
+    downloads: String,
 }
 
 /// Carry out a command of the web window and return its tabs.
@@ -218,6 +220,7 @@ pub async fn web<R: Runtime>(
     command: Option<&crate::modules::installed::web::Command>,
     max_tabs: usize,
     forget: &str,
+    downloads: String,
 ) -> AppResult<crate::modules::installed::web::Tabs> {
     let command = command
         .map(serde_json::to_string)
@@ -233,6 +236,7 @@ pub async fn web<R: Runtime>(
                 command,
                 max_tabs,
                 forget: forget.to_owned(),
+                downloads,
             },
         )
         .await

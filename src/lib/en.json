@@ -659,5 +659,13 @@
   "Домой": "Home",
   "Закрыть вкладку": "Close the tab",
   "Новая вкладка": "New tab",
-  "Забыть ключи sealed-пакетов": "Forget the keys of sealed packages"
+  "Забыть ключи sealed-пакетов": "Forget the keys of sealed packages",
+  "модуль не на экране": "the module is not on the screen",
+  "окно выбора уже открыто": "the dialog is already open",
+  "нет такого пакета загрузок": "there is no such package of downloads",
+  "нет такого файла": "there is no such file",
+  "неверное место файла": "wrong place for the file",
+  "Чтобы сохранять файлы, включите «Добавлять пакеты NSP»": "To save files, switch on “Add NSP packages”",
+  "Слишком много загрузок сразу": "Too many downloads at once",
+  "Связь с сайтом прервалась": "The connection to the site was lost"
 }
