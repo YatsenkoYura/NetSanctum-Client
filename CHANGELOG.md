@@ -4,6 +4,17 @@ All notable changes will be documented here. The project follows Semantic Versio
 
 ## [Unreleased]
 
+## [4.0.0-beta.8] - 2026-12-27
+
+### Added
+
+- «Мои устройства»: find an Android device by its microphone and camera, from any other
+  one. Each is allowed apart, on the device itself, and is off at first. A notification
+  stays while they are ready and names who listens or looks. Works on one network, as the link does.
+- «Мои устройства»: ring an Android device, or speak through it from another one. Loud
+  even in silent mode and from the loudspeaker with headphones on, when allowed there;
+  the notification says who calls and has a «Тихо» button.
+
 ## [4.0.0-beta.7] - 2026-12-27
 
 ### Added
