@@ -72,12 +72,6 @@ jobs:
           - name: Windows x86_64
             runner: windows-2025
             args: --bundles nsis,msi
-          - name: macOS Apple Silicon
-            runner: macos-15
-            args: --target aarch64-apple-darwin --bundles dmg
-          - name: macOS Intel
-            runner: macos-15
-            args: --target x86_64-apple-darwin --bundles dmg
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
@@ -104,7 +98,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          targets: ${{ contains(matrix.args, 'aarch64-apple-darwin') && 'aarch64-apple-darwin' || contains(matrix.args, 'x86_64-apple-darwin') && 'x86_64-apple-darwin' || '' }}
       - uses: Swatinem/rust-cache@63fed3e2fecf6f7b51dc6f043341b79ef82a9ae7 # v2.9.2
         with:
           workspaces: src-tauri -> target
@@ -113,7 +106,6 @@ jobs:
       - uses: tauri-apps/tauri-action@2d793bf2c8c505b9b76211601b09aab48922225d # v1.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && '-' || '' }}
         with:
           releaseId: ${{ needs.create-release.outputs.release-id }}
           tagName: ${{ github.ref_name }}
@@ -148,6 +140,53 @@ jobs:
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 \
             ./appimagetool.AppImage squashfs-root "$output"
           gh release upload "${GITHUB_REF_NAME}" "$output" --clobber
+
+  # Apart from `build`: GitHub is often short of macOS machines, and the release
+  # does not wait for them. Its files are added when they are ready, to the
+  # published release too. If no machine came, re-run the failed jobs.
+  macos:
+    name: Build ${{ matrix.name }}
+    needs: create-release
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS Apple Silicon
+            target: aarch64-apple-darwin
+          - name: macOS Intel
+            target: x86_64-apple-darwin
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@63fed3e2fecf6f7b51dc6f043341b79ef82a9ae7 # v2.9.2
+        with:
+          workspaces: src-tauri -> target
+          key: ${{ matrix.name }}
+      - run: npm ci
+      - uses: tauri-apps/tauri-action@2d793bf2c8c505b9b76211601b09aab48922225d # v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_SIGNING_IDENTITY: "-"
+        with:
+          releaseId: ${{ needs.create-release.outputs.release-id }}
+          tagName: ${{ github.ref_name }}
+          releaseDraft: true
+          uploadUpdaterJson: false
+          releaseAssetNamePattern: Netsanctum-Client_[version]_[platform]_[arch]_[bundle][ext]
+          args: --target ${{ matrix.target }} --bundles dmg -- --locked
 
   android:
     name: Build Android ARM64
